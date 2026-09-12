@@ -2,10 +2,10 @@ import { useEffect } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import { Topbar } from "../../shared/ui/Topbar";
 import { Metric } from "../../shared/ui/Metric";
-import { AddIcon, DownloadIcon, RefreshIcon, SyncIcon } from "../../shared/icons";
+import { AddIcon, ClockIcon, DownloadIcon, RefreshIcon, SyncIcon } from "../../shared/icons";
 import { useT } from "../../shared/i18n";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
-import { useAccounts, emptyAccount } from "../../entities/account";
+import { filterAccounts, useAccounts, emptyAccount } from "../../entities/account";
 import { AccountsDashboard } from "./AccountsDashboard";
 import { AccountTable } from "./AccountTable";
 import { AccountEditor } from "./AccountEditor";
@@ -14,6 +14,8 @@ import { BatchStatusDialog } from "./BatchStatusDialog";
 import { CookieCheckDialog } from "./CookieCheckDialog";
 import { BatchProxyDialog } from "./BatchProxyDialog";
 import { ExportDialog } from "./ExportDialog";
+import { useSchedules, warmingTaskFromScope, describeScope } from "../../entities/schedule";
+import { confirmModal } from "../../shared/lib/confirm";
 
 function AccountsToolbar() {
   const t = useT();
@@ -25,6 +27,36 @@ function AccountsToolbar() {
   const setBatchProxyOpen = useAccounts((s) => s.setBatchProxyOpen);
   const setExportOpen = useAccounts((s) => s.setExportOpen);
   const removeSelected = useAccounts((s) => s.removeSelected);
+  const accounts = useAccounts((s) => s.accounts);
+  const statusFilter = useAccounts((s) => s.statusFilter);
+  const platformFilter = useAccounts((s) => s.platformFilter);
+  const search = useAccounts((s) => s.search);
+
+  const createPlan = async () => {
+    const platforms = platformFilter === "all" ? [] : [platformFilter];
+    const statuses = statusFilter === "all" ? [] : [statusFilter];
+    const tags = search
+      .split(/[\s,，、;；]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const scope = { platforms, statuses, tags };
+    const matched = filterAccounts(accounts, statusFilter, platformFilter, search).length;
+    const label = describeScope(scope, t);
+    const ok = await confirmModal({
+      title: t("Create warming plan"),
+      message:
+        `${t("A daily 02:00 warming schedule will be created for the {n} accounts matching the current filter.", { n: matched })} ` +
+        `${t("New accounts are picked up automatically and banned accounts are always skipped.")} ` +
+        `${t("Scope")}: ${label} - ${t("edit it later in the Schedules page.")}`,
+      buttons: [
+        { label: t("Cancel"), value: false },
+        { label: t("Create"), value: true, primary: true },
+      ],
+    });
+    if (ok !== true) return;
+    const name = `${t("Warming plan")} · ${label}`;
+    await useSchedules.getState().save(warmingTaskFromScope(platforms, statuses, tags, name));
+  };
 
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -33,6 +65,16 @@ function AccountsToolbar() {
       </Button>
       <Button variant="neutral" mode="stroke" size="small" onClick={() => setImportOpen(true)}>
         {t("Register from profile")}
+      </Button>
+      <Button
+        variant="neutral"
+        mode="stroke"
+        size="small"
+        leftIcon={<ClockIcon className="size-4" />}
+        onClick={createPlan}
+        title={t("Create a daily warming schedule from the current account filter")}
+      >
+        {t("Create warming plan")}
       </Button>
       <Button variant="neutral" mode="stroke" size="small" leftIcon={<RefreshIcon className="size-4" />} onClick={() => setCookieCheckOpen(true)}>
         {t("Batch cookie check")}

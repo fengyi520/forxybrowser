@@ -358,6 +358,13 @@ export const zh: Record<string, string> = {
   "No platforms yet - add accounts on the Accounts page first.": "还没有平台——请先在账号池页登记账号。",
   "By status / platform / tags; environments resolve from the account pool at fire time - banned accounts are always skipped.": "按状态 / 平台 / 标签筛选；执行时从账号池动态解析环境——封禁账号始终自动跳过。",
   "Runs the cookies robot on accounts matching the pool filter when due - new accounts are picked up automatically": "到期自动给账号池中符合条件的账号跑一次 cookies 机器人——新登记的账号会自动纳入。",
+  "Create warming plan": "生成养号计划",
+  "Warming plan": "养号计划",
+  "Scope": "范围",
+  "Create a daily warming schedule from the current account filter": "按当前账号筛选创建一个每日养号计划",
+  "A daily 02:00 warming schedule will be created for the {n} accounts matching the current filter.": "将创建一个每日 02:00 的养号计划，作用于当前筛选匹配的 {n} 个账号。",
+  "New accounts are picked up automatically and banned accounts are always skipped.": "新登记的账号会自动纳入，封禁账号始终自动跳过。",
+  "edit it later in the Schedules page.": "之后可在定时任务页调整。",
 
 
   // ---- Extension library ----
