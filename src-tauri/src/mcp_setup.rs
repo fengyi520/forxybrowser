@@ -64,3 +64,41 @@ pub async fn download_mcp(dir: &Path) -> Result<PathBuf> {
     }
     Ok(dest)
 }
+
+/// The files the installer carries for the bundled MCP server.
+const BUILTIN_FILES: [&str; 3] = ["index.js", "package.json", "README.md"];
+
+/// Copy the MCP server that ships inside the app into `<dir>/mcp`.
+///
+/// Unlike `download_mcp` this never touches the network: the launcher carries
+/// the server in its own resources, so installing it works offline and cannot
+/// break because a CDN path moved.
+pub fn install_builtin(app: &tauri::AppHandle, dir: &Path) -> Result<PathBuf> {
+    use tauri::Manager;
+
+    let res = app
+        .path()
+        .resource_dir()
+        .context("Tauri resource dir unavailable")?;
+    // The bundle maps these files to `mcp/…`; an array-style resource map would
+    // land them under `_up_/mcp/`. Accept either.
+    let src = [res.join("mcp"), res.join("_up_").join("mcp")]
+        .into_iter()
+        .find(|p| p.is_dir())
+        .with_context(|| format!("bundled MCP server not found under {}", res.display()))?;
+
+    let dest = dir.join("mcp");
+    std::fs::create_dir_all(&dest)?;
+    let mut copied = 0usize;
+    for name in BUILTIN_FILES {
+        let from = src.join(name);
+        if from.is_file() {
+            std::fs::copy(&from, dest.join(name))?;
+            copied += 1;
+        }
+    }
+    if copied == 0 {
+        anyhow::bail!("bundled MCP server is empty ({})", src.display());
+    }
+    Ok(dest)
+}

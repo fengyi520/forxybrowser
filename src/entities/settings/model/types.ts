@@ -1,6 +1,8 @@
 export type Settings = {
   browser_path: string | null;
   theme: string;
+  /** UI language: "en" (default) or "zh". */
+  language?: string;
   geo_checker?: string | null;
   screen_resolution_mode?: string | null;
   api_enabled?: boolean;
@@ -16,6 +18,27 @@ export type Settings = {
   minimize_to_tray?: boolean;
   /** Appended to every launch, one per line. Applied last, so a repeat wins. */
   extra_args?: string;
+  /** Network environment for windows with no proxy of their own. */
+  network_mode?: string;
+  /** The custom upstream proxy, used when network_mode === "custom". */
+  network_proxy?: {
+    kind: string;
+    host: string;
+    port: number;
+    username: string;
+    password: string;
+  } | null;
+  /** API request logging (JSONL under <config_root>/api_logs). */
+  api_log_enabled?: boolean;
+  /** Show the environment dashboard (network/system/accounts/IP) as the first tab. */
+  first_screen_enabled?: boolean;
+  /** OpenAI-compatible gateway: upstream LLM + master switch. */
+  ai_gateway?: {
+    enabled: boolean;
+    base_url: string;
+    api_key: string;
+    model: string;
+  } | null;
 };
 
 /** Where profiles, user-data, extensions and the trash live. */
@@ -59,4 +82,11 @@ export type ApiInfo = {
   port: number;
   base_url: string;
   token: string;
+};
+
+/** Where the bundled MCP server landed, and a config to paste into a client. */
+export type McpInstall = {
+  path: string;
+  /** Pretty-printed JSON: the `mcpServers` block, token and URL already filled in. */
+  config: string;
 };

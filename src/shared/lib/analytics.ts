@@ -7,7 +7,7 @@ import { getVersion } from "@tauri-apps/api/app";
 // no cookie, no secure context and no third-party script to work.
 
 /** GA4 Web data stream. A measurement id is public by design. */
-const MEASUREMENT_ID = "G-PLHRZ45072";
+const MEASUREMENT_ID = ""; // forxybrowser: upstream GA4 telemetry disabled
 const ENDPOINT = "https://www.google-analytics.com/g/collect";
 /** Reported as the page: GA4 would otherwise log `tauri://localhost`. */
 const APP_URL = "https://launcher.proxyshard.com/";
@@ -116,7 +116,7 @@ export async function send(
     npa: "1",
     en: name,
     dl: section ? `${APP_URL}${section}` : APP_URL,
-    dt: section ? `ShardX Launcher — ${section}` : "ShardX Launcher",
+    dt: section ? `forxybrowser — ${section}` : "forxybrowser",
     ul: (navigator.language || "en").toLowerCase(),
     sr: `${screen.width}x${screen.height}`,
     "ep.app_version": version,

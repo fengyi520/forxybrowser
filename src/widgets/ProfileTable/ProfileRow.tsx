@@ -28,6 +28,8 @@ export function ProfileRow({ profile, proxy, onMenu }: {
   const toggleSelect = useProfile((s) => s.toggleSelect);
   const selectRangeTo = useProfile((s) => s.selectRangeTo);
   const setQuickEdit = useProfile((s) => s.setQuickEdit);
+  const setCookieEditor = useProfile((s) => s.setCookieEditor);
+  const setRobotDialog = useProfile((s) => s.setRobotDialog);
   const setFolderModal = useProfile((s) => s.setFolderModal);
   const setProfileFolder = useProfile((s) => s.setProfileFolder);
   const exportCookies = useProfile((s) => s.exportCookies);
@@ -51,6 +53,8 @@ export function ProfileRow({ profile, proxy, onMenu }: {
     { sep: true, label: "", onClick: () => {} },
     { label: "Export cookies", onClick: () => exportCookies(p) },
     { label: "Import cookies", onClick: () => importCookies(p) },
+    { label: "Edit cookies", onClick: () => setCookieEditor({ profile: p }) },
+    { label: "Cookies robot", onClick: () => setRobotDialog({ profile: p }) },
     { sep: true, label: "", onClick: () => {} },
     { label: "Delete", onClick: () => remove(p.id), danger: true },
   ];
@@ -122,7 +126,7 @@ export function ProfileRow({ profile, proxy, onMenu }: {
                 <PinIconApp className="size-3" />
               </span>
             )}
-            {p.name}
+            <span data-i18n-skip>{p.name}</span>
           </div>
           <div className="mono mt-0.5 overflow-hidden text-ellipsis whitespace-nowrap text-[10.5px] text-text-disabled-300">{p.id.slice(0, 8)}</div>
         </div>

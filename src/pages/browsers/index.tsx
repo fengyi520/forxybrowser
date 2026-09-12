@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { Topbar } from "../../shared/ui/Topbar";
+import { useT } from "../../shared/i18n";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
 import { useProfile } from "../../entities/profile";
 import { BrowsersMetrics } from "../../widgets/ProfileTable/BrowsersMetrics";
@@ -10,9 +11,13 @@ import {
   ProfileTemplatePicker,
   ProfileFolderModal,
   ProfileQuickEdit,
+  ProfileCookieEditor,
+  ProfileRobotDialog,
+  NewProfileDialog,
 } from "../../features/manage-profiles";
 
 export function BrowsersPage() {
+  const t = useT();
   const init = useProfile((s) => s.init);
   const reload = useProfile((s) => s.reload);
   const startProcessPolling = useProfile((s) => s.startProcessPolling);
@@ -33,7 +38,7 @@ export function BrowsersPage() {
 
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <div className="flex min-w-0 flex-1 flex-col gap-3.5">
-          <h1 className="m-0 text-title-h5 text-text-strong-950">Browsers</h1>
+          <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Browsers")}</h1>
           <FolderTabs />
         </div>
         <ProfileToolbar />
@@ -44,6 +49,9 @@ export function BrowsersPage() {
       <ProfileTemplatePicker />
       <ProfileFolderModal />
       <ProfileQuickEdit />
+      <ProfileCookieEditor />
+      <ProfileRobotDialog />
+      <NewProfileDialog />
     </section>
   );
 }

@@ -1,30 +1,91 @@
-import { useEffect, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Button, Input, Select, Switch, Textarea } from "@proxyshard/shardx-ui-kit";
-import { DownloadIcon } from "../../shared/icons";
+import { RefreshIcon } from "../../shared/icons";
+import { SettingsCard } from "../../shared/ui/SettingsCard";
+import type { RtUpdate } from "../../shared/types";
 import { Topbar } from "../../shared/ui/Topbar";
 import { CopyField } from "../../shared/ui/CopyField";
 import { toast } from "../../shared/model/toast";
-import { withUtm } from "../../shared/lib/utils";
 import type { Settings, ApiInfo } from "../../entities/settings";
 import { HELPER_KINDS } from "../../entities/settings";
-import { settingsGet, settingsSave, apiInfo, apiRegenerateToken, mcpDownload } from "../../entities/settings";
+import {
+  settingsGet,
+  settingsSave,
+  systemProxyDetect,
+  apiInfo,
+} from "../../entities/settings";
 import { DataRootCard } from "../../features/manage-profiles/ui/DataRootCard";
+import { useT } from "../../shared/i18n";
+import { useLang, type Lang } from "../../shared/i18n/store";
 
-function SettingsCard({ title, children }: { title: string; children: React.ReactNode }) {
+/// Current version and a manual update check. It lives on this page rather
+/// than the sidebar: it is a setting, not a section of its own.
+function VersionCard() {
+  const t = useT();
+  const [info, setInfo] = useState<RtUpdate | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  const check = () => {
+    setChecking(true);
+    invoke<RtUpdate>("launcher_update_check")
+      .then(setInfo)
+      .catch(() => setInfo(null))
+      .finally(() => setChecking(false));
+  };
+  useEffect(() => { check(); }, []);
+
   return (
-    <div className="mb-3.5 rounded-lg bg-bg-white-0 p-[18px] shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
-      <h3 className="m-0 mb-1.5 text-label-sm text-text-strong-950">{title}</h3>
-      {children}
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-col">
+        <span className="text-label-xs text-text-strong-950">
+          {info ? `forxybrowser v${info.current}` : "forxybrowser v\u2026"}
+        </span>
+        <span className="text-paragraph-xs text-text-soft-400">
+          {info === null
+            ? t("Checking\u2026")
+            : info.update_available
+              ? t("Update available \u2192 {v}", { v: String(info.latest) })
+              : info.latest
+                ? t("You are on the latest version.")
+                : t("Could not read the release feed.")}
+        </span>
+      </div>
+      <div className="flex items-center gap-2">
+        <Button
+          variant="neutral"
+          mode="stroke"
+          size="small"
+          leftIcon={<RefreshIcon className="size-4" />}
+          isLoading={checking}
+          onClick={check}
+        >
+          {t("Check for updates")}
+        </Button>
+        {info?.update_available && info.release_url && (
+          <Button
+            variant="primary"
+            mode="filled"
+            size="small"
+            onClick={() => { openUrl(info.release_url as string).catch(() => {}); }}
+          >
+            {t("Open release page")}
+          </Button>
+        )}
+      </div>
     </div>
   );
 }
 
 export function SettingsPage() {
+  const t = useT();
+  const lang = useLang((s) => s.lang);
+  const setLang = useLang((s) => s.setLang);
   const [s, setS] = useState<Settings>({
     browser_path: null,
     theme: "dark",
+    language: "en",
     geo_checker: "ip-api.com",
     screen_resolution_mode: "fingerprint",
     helper_enabled: true,
@@ -32,44 +93,310 @@ export function SettingsPage() {
     extra_args: "",
     api_enabled: true,
     api_port: 40325,
+    api_log_enabled: true,
+    first_screen_enabled: true,
   });
   const [api, setApi] = useState<ApiInfo | null>(null);
+  const [sysProxy, setSysProxy] = useState<string | null>(null);
   const refreshApi = () => apiInfo().then(setApi).catch(() => {});
-  useEffect(() => { settingsGet().then(setS); refreshApi(); }, []);
-  const regenToken = async () => {
-    try { setApi(await apiRegenerateToken()); toast.ok("Token regenerated"); }
-    catch (e) { toast.err(String(e)); }
-  };
 
-  const [mcpBusy, setMcpBusy] = useState(false);
-  // Download MCP server source; user manages install + client setup.
-  const downloadMcp = async () => {
-    const dir = await open({ directory: true, title: "Where to download the MCP server" });
-    if (typeof dir !== "string") return;
-    setMcpBusy(true);
-    try {
-      const path = await mcpDownload(dir);
-      toast.ok(`MCP downloaded to ${path}`);
-    } catch (e) { toast.err("MCP download failed: " + String(e)); }
-    finally { setMcpBusy(false); }
-  };
+  // Auto-save for the Network card. The launcher reads settings from disk on
+  // every window launch, so writing on change is all it takes for a new window
+  // to use the new connection — no Save click, no app restart. A window that
+  // is already open cannot swap its proxy: the engine takes it as a launch
+  // flag, which is why the card says so in plain words.
+  const netLoaded = useRef(false);
+  const netTimer = useRef<number | undefined>(undefined);
+  const [netSaving, setNetSaving] = useState(false);
+
+  useEffect(() => {
+    settingsGet().then((v) => {
+      setS(v);
+      // Let the resulting render settle before enabling auto-save, so the
+      // values just read back are not written straight out again.
+      requestAnimationFrame(() => { netLoaded.current = true; });
+    });
+    refreshApi();
+    systemProxyDetect().then(setSysProxy).catch(() => {});
+  }, []);
+
+  const netSig = JSON.stringify([s.network_mode, s.network_proxy]);
+  useEffect(() => {
+    if (!netLoaded.current) return;
+    setNetSaving(true);
+    window.clearTimeout(netTimer.current);
+    netTimer.current = window.setTimeout(() => {
+      settingsSave(s)
+        .then(() => setNetSaving(false))
+        .catch(() => setNetSaving(false));
+    }, 400);
+    return () => window.clearTimeout(netTimer.current);
+    // `s` is read inside the timer; the change signal is the network fields.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [netSig]);
+
   const save = async () => {
-    try { await settingsSave(s); toast.ok("Settings saved"); }
+    try { await settingsSave(s); toast.ok(t("Settings saved")); }
     catch (e) { toast.err(String(e)); }
   };
   return (
     <section className="flex flex-col">
       <Topbar crumbs={["System", "Settings"]} search="" onSearch={() => {}} />
       <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">Settings</h1>
+        <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Settings")}</h1>
       </div>
 
-      <SettingsCard title="Proxy geo checker">
+      <SettingsCard title={t("Language settings")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
-          Which free public IP-geo service to hit when you press the proxy <strong>Test</strong> button. All three are no-key, rate-limited.
+          {t("Switch the interface language. Applies immediately.")}
         </p>
         <Select
-          label="Provider"
+          label={t("Language")}
+          size="small"
+          value={lang}
+          onChange={(v) => {
+            const l = v as Lang;
+            setLang(l); // persists + re-renders the whole UI
+            setS((prev) => ({ ...prev, language: l })); // keep the form in sync
+          }}
+          options={[
+            { value: "en", label: "English" },
+            { value: "zh", label: "简体中文" },
+          ]}
+        />
+      </SettingsCard>
+
+      <SettingsCard title={t("Network settings")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("The prepend (upstream) proxy for windows that have no proxy of their own. A proxy bound to a profile always wins over this.")}
+          <br />
+          {t("A proxy with chaining enabled uses this as its prepend hop: traffic goes network environment → proxy → site.")}
+        </p>
+        <div className="flex flex-col gap-3">
+          <Select
+            label={t("Network environment")}
+            size="small"
+            value={s.network_mode ?? "direct"}
+            onChange={(v) => setS({ ...s, network_mode: v })}
+            options={[
+              { value: "direct", label: t("Local network (direct) — chaining off") },
+              { value: "system", label: t("System proxy") },
+              { value: "custom", label: t("Custom proxy") },
+            ]}
+          />
+          {(s.network_mode ?? "direct") === "system" && (
+            <p className="m-0 text-paragraph-xs text-text-soft-400">
+              {sysProxy
+                ? t("Detected OS proxy: {v}", { v: sysProxy })
+                : t("No OS proxy detected right now — windows will connect directly.")}
+            </p>
+          )}
+          {(s.network_mode ?? "direct") === "custom" && (
+            <div className="grid grid-cols-2 gap-3">
+              <Select
+                label={t("Type")}
+                size="small"
+                value={s.network_proxy?.kind ?? "socks5"}
+                onChange={(v) =>
+                  setS({
+                    ...s,
+                    network_proxy: {
+                      kind: v,
+                      host: s.network_proxy?.host ?? "",
+                      port: s.network_proxy?.port ?? 1080,
+                      username: s.network_proxy?.username ?? "",
+                      password: s.network_proxy?.password ?? "",
+                    },
+                  })
+                }
+                options={[
+                  { value: "socks5", label: "SOCKS5" },
+                  { value: "http", label: "HTTP" },
+                  { value: "https", label: "HTTPS" },
+                ]}
+              />
+              <Input
+                label={t("Host")}
+                inputSize="small"
+                value={s.network_proxy?.host ?? ""}
+                onChange={(e) =>
+                  setS({
+                    ...s,
+                    network_proxy: {
+                      kind: s.network_proxy?.kind ?? "socks5",
+                      host: e.target.value,
+                      port: s.network_proxy?.port ?? 1080,
+                      username: s.network_proxy?.username ?? "",
+                      password: s.network_proxy?.password ?? "",
+                    },
+                  })
+                }
+                placeholder="127.0.0.1"
+              />
+              <Input
+                label={t("Port")}
+                inputSize="small"
+                type="number"
+                value={s.network_proxy?.port ?? 1080}
+                onChange={(e) =>
+                  setS({
+                    ...s,
+                    network_proxy: {
+                      kind: s.network_proxy?.kind ?? "socks5",
+                      host: s.network_proxy?.host ?? "",
+                      port: Number(e.target.value) || 0,
+                      username: s.network_proxy?.username ?? "",
+                      password: s.network_proxy?.password ?? "",
+                    },
+                  })
+                }
+                placeholder="1080"
+              />
+              <Input
+                label={t("Username")}
+                inputSize="small"
+                value={s.network_proxy?.username ?? ""}
+                onChange={(e) =>
+                  setS({
+                    ...s,
+                    network_proxy: {
+                      kind: s.network_proxy?.kind ?? "socks5",
+                      host: s.network_proxy?.host ?? "",
+                      port: s.network_proxy?.port ?? 1080,
+                      username: e.target.value,
+                      password: s.network_proxy?.password ?? "",
+                    },
+                  })
+                }
+              />
+              <Input
+                label={t("Password")}
+                inputSize="small"
+                type="password"
+                value={s.network_proxy?.password ?? ""}
+                onChange={(e) =>
+                  setS({
+                    ...s,
+                    network_proxy: {
+                      kind: s.network_proxy?.kind ?? "socks5",
+                      host: s.network_proxy?.host ?? "",
+                      port: s.network_proxy?.port ?? 1080,
+                      username: s.network_proxy?.username ?? "",
+                      password: e.target.value,
+                    },
+                  })
+                }
+              />
+            </div>
+          )}
+          <p className="m-0 text-paragraph-xs text-text-soft-400">
+            {netSaving
+              ? t("Saving…")
+              : t("Saved automatically. New windows use it right away; a window that is already open keeps its connection until you reopen it.")}
+          </p>
+        </div>
+      </SettingsCard>
+
+      <SettingsCard title={t("AI gateway (OpenAI protocol)")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("Serves an OpenAI-compatible /v1/chat/completions whose built-in tools manage profiles and drive a CDP browser. Point any OpenAI-protocol client at this app — the gateway runs the tool loop server-side. The upstream is any chat-completions provider, e.g. your existing relay.")}
+        </p>
+        <div className="flex flex-col gap-3">
+          <Switch
+            label={t("Enable AI gateway")}
+            checked={s.ai_gateway?.enabled ?? false}
+            onChange={(checked) =>
+              setS({
+                ...s,
+                ai_gateway: {
+                  enabled: checked,
+                  base_url: s.ai_gateway?.base_url ?? "",
+                  api_key: s.ai_gateway?.api_key ?? "",
+                  model: s.ai_gateway?.model ?? "",
+                },
+              })
+            }
+          />
+          {(s.ai_gateway?.enabled ?? false) && (
+            <>
+              <Input
+                label={t("Upstream base URL")}
+                inputSize="small"
+                value={s.ai_gateway?.base_url ?? ""}
+                onChange={(e) =>
+                  setS({
+                    ...s,
+                    ai_gateway: {
+                      enabled: s.ai_gateway?.enabled ?? true,
+                      base_url: e.target.value,
+                      api_key: s.ai_gateway?.api_key ?? "",
+                      model: s.ai_gateway?.model ?? "",
+                    },
+                  })
+                }
+                placeholder="https://api.openai.com/v1"
+              />
+              <Input
+                label={t("Upstream API key")}
+                inputSize="small"
+                type="password"
+                value={s.ai_gateway?.api_key ?? ""}
+                onChange={(e) =>
+                  setS({
+                    ...s,
+                    ai_gateway: {
+                      enabled: s.ai_gateway?.enabled ?? true,
+                      base_url: s.ai_gateway?.base_url ?? "",
+                      api_key: e.target.value,
+                      model: s.ai_gateway?.model ?? "",
+                    },
+                  })
+                }
+                placeholder={t("Leave empty to keep the saved key")}
+              />
+              <Input
+                label={t("Model")}
+                inputSize="small"
+                value={s.ai_gateway?.model ?? ""}
+                onChange={(e) =>
+                  setS({
+                    ...s,
+                    ai_gateway: {
+                      enabled: s.ai_gateway?.enabled ?? true,
+                      base_url: s.ai_gateway?.base_url ?? "",
+                      api_key: s.ai_gateway?.api_key ?? "",
+                      model: e.target.value,
+                    },
+                  })
+                }
+                placeholder="gpt-4o-mini"
+              />
+            </>
+          )}
+          {api && (
+            <>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-label-xs text-text-sub-600">{t("Client base URL")}</span>
+                <CopyField value={`${api.base_url.replace(/\/$/, "")}/v1`} />
+              </label>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-label-xs text-text-sub-600">{t("Client API key")}</span>
+                <CopyField value={api.token} secret />
+              </label>
+              <p className="m-0 text-paragraph-xs text-text-soft-400">
+                {t("The client key is the same Bearer token as the Automation API; the model and upstream key come from this page.")}
+              </p>
+            </>
+          )}
+        </div>
+      </SettingsCard>
+
+      <SettingsCard title={t("Proxy geo checker")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("Which free public IP-geo service to hit when you press the proxy Test button. All three are no-key, rate-limited.")}
+        </p>
+        <Select
+          label={t("Provider")}
           size="small"
           value={s.geo_checker ?? "ip-api.com"}
           onChange={(v) => setS({ ...s, geo_checker: v })}
@@ -81,51 +408,63 @@ export function SettingsPage() {
         />
       </SettingsCard>
 
-      <SettingsCard title="Screen resolution">
+      <SettingsCard title={t("API request logging")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
-          <strong>From fingerprint</strong> reports the screen carried in the bound profile (recommended for anti-detect coherence).
-          <strong> Real</strong> lets ShardX expose the host monitor's actual size.
+          {t("Writes every local API request as a JSONL line under the config folder (api_logs). Keep it on while you debug automations: a failed call leaves a line with the exact method, route, status and error, and you can replay the sequence later.")}
+        </p>
+        <Switch
+          label={t("Log API requests")}
+          checked={s.api_log_enabled ?? true}
+          onChange={(checked) => setS({ ...s, api_log_enabled: checked })}
+        />
+      </SettingsCard>
+
+      <SettingsCard title={t("Startup first screen")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("When a profile window opens, show a dashboard first: software name and version, the active network environment, exit IP/geo, host system and the bound account cookies (domains and counts only). Close it or press the button to start browsing. Off lets windows restore their previous session directly.")}
+        </p>
+        <Switch
+          label={t("Show first screen on launch")}
+          checked={s.first_screen_enabled ?? true}
+          onChange={(checked) => setS({ ...s, first_screen_enabled: checked })}
+        />
+      </SettingsCard>
+
+      <SettingsCard title={t("Screen resolution")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("From fingerprint reports the screen carried in the bound profile (recommended for anti-detect coherence). Real lets forxybrowser expose the host monitor's actual size.")}
         </p>
         <Select
-          label="Mode"
+          label={t("Mode")}
           size="small"
           value={s.screen_resolution_mode ?? "fingerprint"}
           onChange={(v) => setS({ ...s, screen_resolution_mode: v })}
           options={[
-            { value: "fingerprint", label: "From fingerprint" },
-            { value: "real", label: "Real (host monitor)" },
+            { value: "fingerprint", label: t("From fingerprint") },
+            { value: "real", label: t("Real (host monitor)") },
           ]}
         />
       </SettingsCard>
 
-      <SettingsCard title="Shard Helper">
+      <SettingsCard title={t("Shard Helper")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
-          Watches each page for fields a generated identity fits — names, email,
-          phone, date of birth — and offers to fill them. It only ever
-          <strong> offers</strong>: nothing is typed until you press the button
-          on the panel that appears. Values come from the profile's own language,
-          and go in through the same human typing the rest of the browser uses.
+          {t("Watches each page for fields a generated identity fits — names, email, phone, date of birth — and offers to fill them. It only ever offers: nothing is typed until you press the button on the panel that appears. Values come from the profile's own language, and go in through the same human typing the rest of the browser uses.")}
           <br />
-          <strong>Never runs on a synchronised launch.</strong> In a group whatever
-          you type in one window is mirrored into the others already, so a helper
-          per window would find the same form ten times and offer ten prompts for
-          one page.
+          {t("Never runs on a synchronised launch. In a group whatever you type in one window is mirrored into the others already, so a helper per window would find the same form ten times and offer ten prompts for one page.")}
         </p>
         <div className="flex flex-col gap-3">
           <Switch
-            label="Enable Shard Helper"
+            label={t("Enable Shard Helper")}
             checked={s.helper_enabled ?? true}
             onChange={(checked) => setS({ ...s, helper_enabled: checked })}
           />
           {(s.helper_enabled ?? true) && (
             <div>
               <div className="mb-1.5 text-label-xs text-text-sub-600">
-                React to
+                {t("React to")}
               </div>
               <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
-                Nothing selected means every kind. Narrow it if the panel appears
-                on forms you do not care about — a login page with an email field
-                is still a form.
+                {t("Nothing selected means every kind. Narrow it if the panel appears on forms you do not care about — a login page with an email field is still a form.")}
               </p>
               <div className="flex flex-wrap gap-1.5">
                 {HELPER_KINDS.map((k) => {
@@ -149,7 +488,7 @@ export function SettingsPage() {
                           : "text-text-sub-600 ring-stroke-soft-200 hover:bg-bg-weak-50"
                       }`}
                     >
-                      {k.label}
+                      {t(k.label)}
                     </button>
                   );
                 })}
@@ -159,35 +498,26 @@ export function SettingsPage() {
         </div>
       </SettingsCard>
 
-      <SettingsCard title="Profile camera">
+      <SettingsCard title={t("Profile camera")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
-          The profile gets ShardX's camera instead of the machine's, and shows the
-          picture or clip you pick from the control left of the browser's app menu.
-          <strong> Leave this on.</strong> The profile's fingerprint already names a
-          particular camera, so handing a page the host's real one contradicts the
-          profile and identifies the machine behind every profile on it.
+          {t("The profile gets forxybrowser's camera instead of the machine's, and shows the picture or clip you pick from the control left of the browser's app menu. Leave this on. The profile's fingerprint already names a particular camera, so handing a page the host's real one contradicts the profile and identifies the machine behind every profile on it.")}
         </p>
         <Switch
-          label="Substitute the camera"
+          label={t("Substitute the camera")}
           checked={s.camera_enabled ?? true}
           onChange={(checked) => setS({ ...s, camera_enabled: checked })}
         />
       </SettingsCard>
 
-      <SettingsCard title="Profile data location">
+      <SettingsCard title={t("Profile data location")}>
         <DataRootCard />
       </SettingsCard>
 
-      <SettingsCard title="Extra launch arguments">
+      <SettingsCard title={t("Extra launch arguments")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
-          Appended to every profile launch, one per line or space-separated.
-          They go on <strong>last</strong>, so a switch repeated here is the one the
-          engine sees — which is also how you get to undo one of the launcher's own.
-          Quote a value with spaces.
+          {t("Appended to every profile launch, one per line or space-separated. They go on last, so a switch repeated here is the one the engine sees — which is also how you get to undo one of the launcher's own. Quote a value with spaces.")}
           <br />
-          Anything that changes what a page can measure belongs in the profile, not
-          here: a switch applied to every profile at once makes them all alike, which
-          is the opposite of what a profile is for.
+          {t("Anything that changes what a page can measure belongs in the profile, not here: a switch applied to every profile at once makes them all alike, which is the opposite of what a profile is for.")}
         </p>
         <Textarea
           rows={3}
@@ -198,77 +528,8 @@ export function SettingsPage() {
         />
       </SettingsCard>
 
-      <SettingsCard title="Automation API">
-        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
-          Local HTTP API (axum) for scripting — create/launch/close profiles
-          and get a CDP WebSocket URL. Binds <strong>127.0.0.1</strong> only,
-          JWT Bearer auth. Changes to enable/port apply after restarting the app.{" "}
-          <a
-            href="#"
-            className="text-primary-base hover:underline"
-            onClick={(e) => {
-              e.preventDefault();
-              openUrl(withUtm("https://docs.proxyshard.com/eng/shardx-launcher-api/binding-and-lifecycle?fallback=true")).catch(() => {});
-            }}
-          >
-            Full API reference →
-          </a>
-        </p>
-        <div className="flex flex-col gap-3">
-          <Switch
-            label="Enable API server"
-            checked={s.api_enabled ?? true}
-            onChange={(checked) => setS({ ...s, api_enabled: checked })}
-          />
-          <Input
-            label="Port"
-            inputSize="small"
-            type="number"
-            value={s.api_port ?? 40325}
-            onChange={(e) => setS({ ...s, api_port: Number(e.target.value) || 40325 })}
-          />
-          {api && (
-            <>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-label-xs text-text-sub-600">Base URL</span>
-                <CopyField value={api.base_url} />
-              </label>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-label-xs text-text-sub-600">Bearer token</span>
-                <CopyField value={api.token} secret />
-              </label>
-              <div className="mt-1 flex items-center gap-2.5">
-                <Button variant="neutral" mode="stroke" size="small" onClick={regenToken}>
-                  Regenerate token
-                </Button>
-                <span className="text-paragraph-xs text-text-soft-400">Invalidates the current token immediately.</span>
-              </div>
-              <p className="m-0 text-paragraph-xs text-text-soft-400">
-                Send it as <code>Authorization: Bearer &lt;token&gt;</code>.
-              </p>
-            </>
-          )}
-        </div>
-      </SettingsCard>
-
-      <SettingsCard title="MCP server">
-        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
-          Download the <strong>MCP</strong> server source (lets an AI client drive
-          profiles and a CDP browser) into a folder you choose. The app does not run
-          it — install its deps and register it with your MCP client per the included
-          README. Requires Node.js.
-        </p>
-        <Button
-          variant="neutral"
-          mode="stroke"
-          size="small"
-          leftIcon={<DownloadIcon className="size-4" />}
-          onClick={downloadMcp}
-          disabled={mcpBusy}
-          isLoading={mcpBusy}
-        >
-          {mcpBusy ? "Downloading…" : "Download MCP server"}
-        </Button>
+      <SettingsCard title={t("Version & updates")}>
+        <VersionCard />
       </SettingsCard>
 
       <div className="mt-3.5">
@@ -279,7 +540,7 @@ export function SettingsPage() {
       //    leftIcon={<ShardMini />}
           onClick={async () => { await save(); refreshApi(); }}
         >
-          Save settings
+          {t("Save settings")}
         </Button>
       </div>
     </section>

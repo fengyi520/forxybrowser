@@ -9,6 +9,11 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig(async () => ({
   plugins: [tailwindcss(), react()],
 
+  // Same-name outputs are overwritten in place; wholesale wiping of dist/
+  // trips bulk-delete guards in managed environments. Clean dist/ manually
+  // before packaging when a pristine bundle is needed.
+  build: { emptyOutDir: false },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

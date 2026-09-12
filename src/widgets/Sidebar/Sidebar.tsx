@@ -1,120 +1,59 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import { Button, cn } from "@proxyshard/shardx-ui-kit";
-import Badge from "../../shared/ui/Badge";
+import type { ReactNode } from "react";
+import { cn } from "@proxyshard/shardx-ui-kit";
 import {
   NavBrowsersIcon,
   RouteIcon,
-  NavShopIcon,
   NavFingerprintsIcon,
   NavSettingsIcon,
-  NavPatchLogIcon,
   NavExtensionsIcon,
   NavBookmarksIcon,
   NavTrashIcon,
-  CopyIcon,
-  DocsIcon,
+  NavApiIcon,
   ShardLogo,
-  ShardMini,
+  SyncIcon,
 } from "../../shared/icons";
-import { clip } from "../../shared/lib/clipboard";
-import { toast } from "../../shared/model/toast";
-import { withUtm } from "../../shared/lib/utils";
-import type { RtUpdate, Section } from "../../shared/types";
+import type { Section } from "../../shared/types";
 import { useNav } from "../../shared/model/navigation";
-import { DownloadMcp } from "../../features/DownloadMcp";
+import { useT } from "../../shared/i18n";
 import { ThemeSwitch } from "../../features/ThemeSwitch";
-
-function VersionPill() {
-  const [info, setInfo] = useState<RtUpdate | null>(null);
-  useEffect(() => {
-    invoke<RtUpdate>("launcher_update_check").then(setInfo).catch(() => {});
-  }, []);
-  const open = () => {
-    if (info?.release_url) openUrl(info.release_url).catch(() => {});
-  };
-  const clickable = !!info?.release_url;
-  return (
-    <button
-      type="button"
-      className={cn(
-        "flex w-full items-center gap-2.5 rounded-lg border border-transparent bg-transparent px-2.5 py-2 text-left text-text-strong-950 transition-colors",
-        info?.update_available
-          ? "cursor-pointer border-warning-base/40 bg-warning-alpha-16 hover:border-warning-base"
-          : "cursor-default hover:enabled:bg-bg-weak-50 disabled:opacity-85",
-      )}
-      onClick={open}
-      disabled={!clickable}
-      title={
-        info?.update_available
-          ? `New release ${info.latest} is available — click to open the Releases page.`
-          : info
-            ? `Running ${info.current}${info.latest ? `, GitHub: ${info.latest}` : ""}`
-            : "Checking for updates…"
-      }
-    >
-      <span className="text-icon-strong-950"><ShardMini /></span>
-      <div className="flex min-w-0 flex-col">
-        <div className="text-label-xs">ShardX Launcher v{info?.current ?? "…"}</div>
-        <div className="text-paragraph-xs text-text-soft-400">
-          {info === null
-            ? "checking for updates…"
-            : info.update_available
-              ? `Update available → ${info.latest}`
-              : info.latest
-                ? "up to date"
-                : "offline"}
-        </div>
-      </div>
-    </button>
-  );
-}
 
 export function Sidebar() {
   const section = useNav((s) => s.section);
   const setSection = useNav((s) => s.setSection);
+  const t = useT();
 
   const sections: { label: string; items: { id: Section; label: string; svg: ReactNode }[] }[] = [
     {
-      label: "Workspace",
+      label: t("Workspace"),
       items: [
-        { id: "browsers", label: "Browsers", svg: <NavBrowsersIcon className="size-[18px]" /> },
-        { id: "proxies", label: "Proxies", svg: <RouteIcon className="size-[18px]" /> },
-        { id: "proxyshard", label: "ProxyShard", svg: <NavShopIcon className="size-[18px]" /> },
+        { id: "browsers", label: t("Browsers"), svg: <NavBrowsersIcon className="size-[18px]" /> },
+        { id: "proxies", label: t("Proxies"), svg: <RouteIcon className="size-[18px]" /> },
+        { id: "sync", label: t("Window sync"), svg: <SyncIcon className="size-[18px]" /> },
       ],
     },
     {
-      label: "Library",
+      label: t("Library"),
       items: [
-        { id: "fingerprints", label: "Fingerprints", svg: <NavFingerprintsIcon className="size-[18px]" /> },
-        { id: "extensions", label: "Extensions", svg: <NavExtensionsIcon className="size-[18px]" /> },
-        { id: "bookmarks", label: "Bookmarks", svg: <NavBookmarksIcon className="size-[18px]" /> },
+        { id: "fingerprints", label: t("Fingerprints"), svg: <NavFingerprintsIcon className="size-[18px]" /> },
+        { id: "extensions", label: t("Extensions"), svg: <NavExtensionsIcon className="size-[18px]" /> },
+        { id: "bookmarks", label: t("Bookmarks"), svg: <NavBookmarksIcon className="size-[18px]" /> },
       ],
     },
     {
-      label: "System",
+      label: t("System"),
       items: [
-        { id: "trash", label: "Trash", svg: <NavTrashIcon className="size-[18px]" /> },
-        { id: "patchlog", label: "Patch log", svg: <NavPatchLogIcon className="size-[18px]" /> },
-        { id: "settings", label: "Settings", svg: <NavSettingsIcon className="size-[18px]" /> },
+        { id: "trash", label: t("Trash"), svg: <NavTrashIcon className="size-[18px]" /> },
+        { id: "api", label: t("API"), svg: <NavApiIcon className="size-[18px]" /> },
+        { id: "settings", label: t("Settings"), svg: <NavSettingsIcon className="size-[18px]" /> },
       ],
     },
   ];
-
-  // Automation/MCP quick widget (fills the sidebar's lower space).
-  const [autoUrl, setAutoUrl] = useState("");
-  useEffect(() => {
-    invoke<{ base_url: string; enabled: boolean }>("api_info")
-      .then((i) => setAutoUrl(i.enabled ? i.base_url : ""))
-      .catch(() => {});
-  }, []);
 
   return (
     <aside className="flex flex-col border-r border-stroke-soft-200 bg-bg-white-0 py-2.5 pl-5 pr-2.5">
       <div className="flex items-center gap-2.5 pb-3.5 pt-1.5 text-label-sm font-bold tracking-tight text-text-strong-950">
         <span className="text-primary-base"><ShardLogo /></span>
-        <span>ShardX</span>
+        <span>forxybrowser</span>
       </div>
       <nav>
         {sections.map((sec) => (
@@ -146,40 +85,7 @@ export function Sidebar() {
         ))}
       </nav>
       <div className="mt-auto border-t border-stroke-soft-200 pt-2">
-        <div className="mb-2.5 flex flex-col gap-[7px] rounded-xl bg-bg-weak-50 p-2.5 ring-1 ring-inset ring-stroke-soft-200">
-          <div className="flex items-center justify-between">
-            <span className="text-subheading-2xs text-text-soft-400">Automation API</span>
-            {autoUrl && <Badge color="success" variant="filled" size="small" dot>on</Badge>}
-          </div>
-          {autoUrl ? (
-            <button
-              className="flex w-full cursor-pointer items-center justify-between gap-1.5 rounded-lg bg-bg-white-0 px-2 py-[5px] text-paragraph-xs text-text-sub-600 ring-1 ring-inset ring-stroke-soft-200 transition-colors hover:text-text-strong-950 hover:ring-stroke-sub-300"
-              title="Copy API base URL"
-              onClick={() => { clip.write(autoUrl); toast.ok("Copied API URL"); }}
-            >
-              <span className="mono truncate">{autoUrl.replace(/^https?:\/\//, "")}</span>
-              <CopyIcon className="size-3.5 shrink-0" />
-            </button>
-          ) : (
-            <div className="text-paragraph-xs text-text-soft-400">API off — enable in Settings</div>
-          )}
-          <DownloadMcp />
-          <Button
-            variant="neutral"
-            mode="ghost"
-            size="xsmall"
-            className="w-full"
-            leftIcon={<DocsIcon className="size-4" />}
-            onClick={() => {
-              openUrl(withUtm("https://docs.proxyshard.com/eng/shardx-launcher-api/binding-and-lifecycle?fallback=true")).catch(() => {});
-            }}
-            title="Open the full Automation API reference on docs.proxyshard.com"
-          >
-            Documentation
-          </Button>
-        </div>
         <ThemeSwitch />
-        <VersionPill />
       </div>
     </aside>
   );

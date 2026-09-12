@@ -2,10 +2,12 @@ import { useEffect, useMemo, useState } from "react";
 import { Checkbox, DialogModal, SegmentControl, cn } from "@proxyshard/shardx-ui-kit";
 import { CSSelect } from "../../../shared/ui/CSSelect";
 import { useProxy } from "../../../entities/proxy";
+import { useT } from "../../../shared/i18n";
 
 /** Spreads the selected proxies over the chosen profiles, paired by position —
  *  which is why both lists are shown rather than just their counts. */
 export function ProxyDistributeModal({ onClose }: { onClose: () => void }) {
+  const t = useT();
   const proxies = useProxy((s) => s.proxies);
   const proxySel = useProxy((s) => s.proxySel);
   const profiles = useProxy((s) => s.profiles);
@@ -98,7 +100,7 @@ export function ProxyDistributeModal({ onClose }: { onClose: () => void }) {
 
         {scope === "all" && boundCount > 0 && (
           <p className="m-0 rounded-8 bg-warning-alpha-16 px-2.5 py-1.5 text-paragraph-xs text-text-sub-600 ring-1 ring-inset ring-warning-base/30">
-            {boundCount} of the profiles below already {boundCount === 1 ? "has a proxy" : "have proxies"} — binding replaces {boundCount === 1 ? "it" : "them"}.
+            {t("{n} of the profiles below already have a proxy — binding replaces it.", { n: boundCount })}
           </p>
         )}
 

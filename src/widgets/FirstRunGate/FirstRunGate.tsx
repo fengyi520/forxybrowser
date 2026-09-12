@@ -40,7 +40,9 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
       try {
         status = await invoke<RtStatus>("runtime_status");
       } catch (e: any) {
-        if (!cancelled) setErr(String(e));
+        // Show the overlay with the error. Leaving `installed` at null would
+        // render nothing at all — a blank window with no way to tell why.
+        if (!cancelled) { setInstalled(false); setErr(String(e)); }
         return;
       }
       if (cancelled) return;
@@ -78,9 +80,8 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  if (installed === null) {
-    return null;
-  }
+  // `null` (still querying the backend) paints the same overlay as an
+  // in-flight install: first paint is never a blank window.
   if (installed) {
     return <>{children}</>;
   }
@@ -88,7 +89,7 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
   return (
     <div className="fixed inset-0 z-1000 flex items-center justify-center bg-bg-weak-50 text-text-strong-950">
       <div className="w-[460px] px-9 py-8 text-center">
-        <div className="mb-2 text-title-h6">Setting up ShardX browser</div>
+        <div className="mb-2 text-title-h6">Setting up the browser engine</div>
         <div className="mb-6 text-paragraph-xs text-text-soft-400">
           First-run download from our CDN. Done once per install
           (~{prog?.total ? fmt(prog.total) : "150 MB"}).
@@ -106,7 +107,7 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
           </>
         )}
         {!prog && !err && (
-          <div className="text-paragraph-xs text-text-soft-400">Contacting CDN…</div>
+          <div className="text-paragraph-xs text-text-soft-400">Checking the browser engine…</div>
         )}
         {err && (
           <Alert status="error" variant="light" className="mt-3 text-left">

@@ -32,6 +32,11 @@ pub struct ProxyEntry {
     /// Free-form note.
     #[serde(default)]
     pub notes: String,
+    /// Chain: use Settings → Network environment as a prepend hop before this
+    /// proxy. When on, traffic goes browser → network env → this proxy → site;
+    /// setting the network environment to "Local (direct)" disables the hop.
+    #[serde(default)]
+    pub use_upstream: bool,
 }
 
 impl ProxyEntry {
@@ -229,6 +234,8 @@ pub fn parse_bulk(text: &str, default_kind: ProxyKind) -> Vec<ProxyEntry> {
         }
         if let Some(p) = parse_one(line, &default_kind) {
             out.push(p);
+        } else {
+            eprintln!("[proxy] parse_bulk: skipped unparseable line: {line}");
         }
     }
     out
@@ -241,6 +248,11 @@ fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
         None => (line, None),
     };
     let (kind, rest) = if let Some(r) = main.strip_prefix("socks5://") {
+        (ProxyKind::Socks5, r)
+    } else if let Some(r) = main.strip_prefix("socks5h://") {
+        // `socks5h` resolves DNS via the proxy; the launcher and geo probes
+        // already render Socks5 entries as socks5h, so accept the alias back
+        // on import instead of silently dropping the line.
         (ProxyKind::Socks5, r)
     } else if let Some(r) = main.strip_prefix("https://") {
         (ProxyKind::Https, r)
@@ -296,6 +308,7 @@ fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
         password: pass,
         country,
         notes,
+        use_upstream: false,
     })
 }
 
@@ -319,6 +332,139 @@ pub fn bulk_save(entries: Vec<ProxyEntry>) -> Result<usize> {
     }
     save(&store_data)?;
     Ok(added)
+}
+
+// ---- AI-assisted recognition ----
+//
+// Free-form paste -> structured entries. Any text the built-in parser can't
+// handle (URLs, "user pass @ host:port", JSON, "ip:port country=US", human
+// descriptions) is sent to the AI gateway configured in Settings -> AI Gateway.
+// The model returns strict JSON; we sanitise it into ProxyEntry exactly like
+// `parse_bulk` does, so the rest of the flow (preview, test, save) is unchanged.
+
+const AI_PARSE_SYSTEM: &str = "\
+You extract browser proxies from free-form user text and return strict JSON.
+
+Output ONLY a JSON array. No prose, no explanations, no markdown fences.
+
+One object per proxy, with exactly these fields:
+- \"kind\": \"socks5\", \"http\" or \"https\" — infer from the scheme if present (socks5://, http://, https://), otherwise \"socks5\".
+- \"host\": hostname or IP.
+- \"port\": port as a number.
+- \"username\": string or \"\" when none.
+- \"password\": string or \"\" when none.
+- \"country\": ISO 3166-1 alpha-2 country code (US, PL, DE, HK... ) only when the text states one, otherwise \"\".
+- \"name\": a short label when the text names this proxy, otherwise \"\".
+
+Recognise any layout: user:pass@host:port, host:port:user:pass, host:port@user:pass,
+socks5://..., http://..., https://..., JSON objects, or loose lines such as
+\"1.2.3.4:8080 country=US user pass\". Skip anything that has no usable host:port.";
+
+fn cap_ai(s: String) -> String {
+    const N: usize = 2000;
+    if s.chars().count() <= N {
+        s
+    } else {
+        let cut: String = s.chars().take(N).collect();
+        format!("{cut}… [truncated]")
+    }
+}
+
+/// Ask the configured AI gateway to convert free-form text into structured entries.
+pub async fn ai_parse(text: &str) -> Result<Vec<ProxyEntry>, String> {
+    let s = settings::load().map_err(|e| e.to_string())?;
+    let Some(gw) = s.ai_gateway.filter(|g| g.enabled) else {
+        return Err("AI gateway is not configured or is disabled — enable it in Settings → AI Gateway".into());
+    };
+    let client = crate::openai_api::upstream_client(&gw.base_url);
+    let url = format!("{}/chat/completions", gw.base_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "model": gw.model,
+        "temperature": 0,
+        "messages": [
+            { "role": "system", "content": AI_PARSE_SYSTEM },
+            { "role": "user", "content": text },
+        ],
+    });
+    let resp = client
+        .post(&url)
+        .bearer_auth(&gw.api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("AI upstream request failed: {e:?}"))?;
+    let status = resp.status();
+    let raw = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("AI upstream {status}: {}", cap_ai(raw)));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("AI upstream returned invalid JSON: {e}"))?;
+    let content = v
+        .pointer("/choices/0/message/content")
+        .and_then(|c| c.as_str())
+        .ok_or_else(|| format!("AI returned no message content: {}", cap_ai(raw)))?;
+    ai_parse_result(content)
+}
+
+/// Tolerate markdown-fenced responses; sanitise into ProxyEntry (skip junk).
+fn ai_parse_result(content: &str) -> Result<Vec<ProxyEntry>, String> {
+    let trimmed = content.trim();
+    let body = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|s| {
+            s.trim()
+                .strip_suffix("```")
+                .map(|t| t.trim())
+                .unwrap_or(s.trim())
+        })
+        .unwrap_or(trimmed);
+    let arr: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("AI returned non-JSON: {e}"))?;
+    let items = arr
+        .as_array()
+        .ok_or_else(|| "AI result is not a JSON array".to_string())?;
+
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else { continue };
+        let get = |k: &str| obj.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let host = get("host");
+        let port: u16 = obj
+            .get("port")
+            .and_then(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()))
+            .or_else(|| get("port").parse().ok())
+            .unwrap_or(0);
+        if host.is_empty() || port == 0 {
+            continue;
+        }
+        let kind = match get("kind").to_ascii_lowercase().as_str() {
+            "http" => ProxyKind::Http,
+            "https" => ProxyKind::Https,
+            _ => ProxyKind::Socks5,
+        };
+        let username = get("username");
+        let password = get("password");
+        let country = get("country").to_ascii_uppercase();
+        let name = get("name");
+        out.push(ProxyEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: if name.is_empty() { format!("{host}:{port}") } else { name },
+            kind,
+            host,
+            port,
+            username,
+            password,
+            country,
+            notes: String::new(),
+            use_upstream: false,
+        });
+    }
+    if out.is_empty() {
+        return Err("AI found no proxies in that text".into());
+    }
+    Ok(out)
 }
 
 // ---- UDP probe (SOCKS5 UDP_ASSOCIATE; RFC 1928 §7) ----
@@ -445,7 +591,7 @@ pub async fn probe_udp(entry: &ProxyEntry) -> Result<u128> {
 
 // ---- Geo lookup ----
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct GeoInfo {
     pub ip: String,
     pub country: String,
@@ -458,6 +604,24 @@ pub struct GeoInfo {
     pub latitude: f64,
     pub longitude: f64,
     pub provider: String,
+    // ---- IP purity / fraud risk (filled by ipwho.is security block and/or
+    //      the optional IPQualityScore key in Settings) ----
+    #[serde(default)]
+    pub proxy: Option<bool>,
+    /// "vpn" | "tor" | "hosting" | "datacenter" | ...
+    #[serde(default)]
+    pub proxy_type: Option<String>,
+    #[serde(default)]
+    pub is_vpn: Option<bool>,
+    #[serde(default)]
+    pub is_tor: Option<bool>,
+    #[serde(default)]
+    pub is_hosting: Option<bool>,
+    #[serde(default)]
+    pub fraud_score: Option<u32>,
+    /// "low" | "medium" | "high" | "unknown".
+    #[serde(default)]
+    pub risk: String,
 }
 
 /// Probe IP/country the world sees when traffic exits the proxy.
@@ -525,6 +689,7 @@ pub async fn geo_check_via(entry: Option<&ProxyEntry>, provider_override: Option
                 latitude: f(&body, "lat"),
                 longitude: f(&body, "lon"),
                 provider,
+                ..Default::default()
             }
         }
         "ipapi.co" => GeoInfo {
@@ -538,18 +703,41 @@ pub async fn geo_check_via(entry: Option<&ProxyEntry>, provider_override: Option
             latitude: f(&body, "latitude"),
             longitude: f(&body, "longitude"),
             provider,
+            ..Default::default()
         },
-        "ipwho.is" => GeoInfo {
-            ip: s(&body, "ip"),
-            country: s(&body, "country"),
-            country_code: s(&body, "country_code"),
-            region: s(&body, "region"),
-            city: s(&body, "city"),
-            isp: body.get("connection").and_then(|c| c.get("isp")).and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            timezone: body.get("timezone").and_then(|t| t.get("id")).and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            latitude: f(&body, "latitude"),
-            longitude: f(&body, "longitude"),
-            provider,
+        "ipwho.is" => {
+            // Free "security" block: proxy / vpn / tor / hosting flags.
+            let sec = body.get("security");
+            let b = |k: &str| sec.and_then(|x| x.get(k)).and_then(|v| v.as_bool());
+            let proxy = b("proxy");
+            let is_vpn = b("vpn");
+            let is_tor = b("tor");
+            let is_hosting = b("hosting");
+            let proxy_type = sec
+                .and_then(|x| x.get("service"))
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
+                .filter(|x| !x.is_empty())
+                .or_else(|| if is_hosting == Some(true) { Some("hosting".into()) } else { None });
+            GeoInfo {
+                ip: s(&body, "ip"),
+                country: s(&body, "country"),
+                country_code: s(&body, "country_code"),
+                region: s(&body, "region"),
+                city: s(&body, "city"),
+                isp: body.get("connection").and_then(|c| c.get("isp")).and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                timezone: body.get("timezone").and_then(|t| t.get("id")).and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                latitude: f(&body, "latitude"),
+                longitude: f(&body, "longitude"),
+                provider,
+                proxy,
+                proxy_type,
+                is_vpn,
+                is_tor,
+                is_hosting,
+                fraud_score: None,
+                risk: String::new(),
+            }
         },
         _ => GeoInfo {
             ip: s(&body, "query"),
@@ -562,9 +750,94 @@ pub async fn geo_check_via(entry: Option<&ProxyEntry>, provider_override: Option
             latitude: 0.0,
             longitude: 0.0,
             provider,
+            ..Default::default()
         },
     };
+    let mut info = info;
+    enrich_with_ipquality(entry, &mut info).await;
+    info.risk = risk_of(&info);
     Ok(info)
+}
+
+/// "low" | "medium" | "high" | "unknown" from the collected risk signals.
+fn risk_of(g: &GeoInfo) -> String {
+    let fraud = g.fraud_score.unwrap_or(0);
+    if g.is_tor.unwrap_or(false)
+        || g.proxy_type.as_deref() == Some("tor")
+        || fraud >= 80
+    {
+        "high".into()
+    } else if g.is_vpn.unwrap_or(false)
+        || g.is_hosting.unwrap_or(false)
+        || g.proxy.unwrap_or(false)
+        || fraud >= 40
+    {
+        "medium".into()
+    } else if g.proxy == Some(false)
+        && g.is_vpn == Some(false)
+        && g.is_tor == Some(false)
+        && g.is_hosting == Some(false)
+    {
+        "low".into()
+    } else {
+        "unknown".into()
+    }
+}
+
+/// Optional IPQualityScore enrichment: fraud_score + proxy/vpn/tor/hosting.
+/// Never fails — a missing key or a failed call just leaves the geo alone.
+async fn enrich_with_ipquality(entry: Option<&ProxyEntry>, geo: &mut GeoInfo) {
+    let key = settings::load()
+        .map(|s| s.ip_quality_key)
+        .unwrap_or_default();
+    if key.trim().is_empty() || geo.ip.trim().is_empty() {
+        return;
+    }
+    let url = format!(
+        "https://ipqualityscore.com/api/json/ip/{}/{}?strictness=1&allow_public_access_points=true",
+        key.trim(),
+        geo.ip
+    );
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6));
+    if let Some(entry) = entry {
+        let scheme = match entry.kind {
+            ProxyKind::Socks5 => "socks5h",
+            ProxyKind::Http => "http",
+            ProxyKind::Https => "https",
+        };
+        let proxy_url = if entry.username.is_empty() && entry.password.is_empty() {
+            format!("{scheme}://{}:{}", entry.host, entry.port)
+        } else {
+            let user = url::form_urlencoded::byte_serialize(entry.username.as_bytes()).collect::<String>();
+            let pass = url::form_urlencoded::byte_serialize(entry.password.as_bytes()).collect::<String>();
+            format!("{scheme}://{user}:{pass}@{}:{}", entry.host, entry.port)
+        };
+        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+            builder = builder.proxy(proxy);
+        }
+    } else {
+        builder = builder.no_proxy();
+    }
+    let Ok(client) = builder.build() else { return };
+    let Ok(resp) = client.get(url).send().await else {
+        return;
+    };
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    if body.get("success").and_then(|v| v.as_bool()) != Some(true) {
+        return;
+    }
+    geo.fraud_score = body.get("fraud_score").and_then(|v| v.as_u64()).map(|v| v as u32);
+    geo.proxy = body.get("proxy").and_then(|v| v.as_bool());
+    geo.is_vpn = body.get("vpn").and_then(|v| v.as_bool());
+    geo.is_tor = body.get("tor").and_then(|v| v.as_bool());
+    geo.is_hosting = body.get("hosting").and_then(|v| v.as_bool());
+    let t = body.get("proxy_type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !t.is_empty() {
+        geo.proxy_type = Some(t);
+    }
 }
 
 /// Map ISO-3166 alpha-2 to BCP-47 locale (coarse).
@@ -646,6 +919,20 @@ pub struct TestSnapshot {
     pub udp_ms: Option<u128>,
     pub udp_error: Option<String>,
     pub provider: String,
+    // ---- IP purity / fraud risk ----
+    #[serde(default)]
+    pub proxy_type: Option<String>,
+    #[serde(default)]
+    pub is_vpn: Option<bool>,
+    #[serde(default)]
+    pub is_tor: Option<bool>,
+    #[serde(default)]
+    pub is_hosting: Option<bool>,
+    #[serde(default)]
+    pub fraud_score: Option<u32>,
+    /// "low" | "medium" | "high" | "unknown".
+    #[serde(default)]
+    pub risk: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -741,16 +1028,9 @@ pub async fn full_test(entry: &ProxyEntry) -> Result<TestSnapshot> {
     // TCP failure → zero geo so snapshot reads "Failed, no IP".
     let tcp_failed = tcp_res.is_err();
     let (ip, country_code, country, region, city, isp, tz, lat, lng, provider) =
-        match (&geo_res, tcp_failed) {
-            (Ok(g), false) => (
-                g.ip.clone(), g.country_code.clone(), g.country.clone(),
-                g.region.clone(), g.city.clone(), g.isp.clone(),
-                g.timezone.clone(), g.latitude, g.longitude, g.provider.clone(),
-            ),
-            _ => (String::new(), String::new(), String::new(),
-                  String::new(), String::new(), String::new(),
-                  String::new(), 0.0, 0.0, String::new()),
-        };
+        chain_geo_fields(&geo_res, tcp_failed);
+    let (proxy_type, is_vpn, is_tor, is_hosting, fraud_score, risk) =
+        chain_geo_purity(&geo_res);
 
     let snap = TestSnapshot {
         first_seen: String::new(),
@@ -772,8 +1052,115 @@ pub async fn full_test(entry: &ProxyEntry) -> Result<TestSnapshot> {
             .as_ref()
             .and_then(|r| r.as_ref().err().map(|e| e.to_string())),
         provider,
+        proxy_type,
+        is_vpn,
+        is_tor,
+        is_hosting,
+        fraud_score,
+        risk,
     };
 
+    finish_record(entry, snap)
+}
+
+/// Full test for a chained proxy (prepend from Settings → Network + this
+/// entry): TCP + geo measured through the whole chain via a throwaway
+/// loopback forwarder. Chain mode has no UDP relay yet, so udp stays empty
+/// and the launcher forces QUIC off for the window.
+pub async fn full_test_chain(
+    entry: &ProxyEntry,
+    upstream: &settings::UpstreamProxy,
+) -> Result<TestSnapshot> {
+    let now = unix_now();
+
+    let chain = crate::chain::start(upstream, entry)
+        .await
+        .map_err(|e| anyhow::anyhow!("chain forwarder failed: {e}"))?;
+    let local = ProxyEntry {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        kind: ProxyKind::Socks5,
+        host: "127.0.0.1".into(),
+        port: chain.port,
+        username: String::new(),
+        password: String::new(),
+        country: entry.country.clone(),
+        notes: entry.notes.clone(),
+        use_upstream: false,
+    };
+    let tcp_res = probe(&local).await;
+    let geo_res = geo_check(&local, None).await;
+    chain.stop();
+
+    let tcp_failed = tcp_res.is_err();
+    let (ip, country_code, country, region, city, isp, tz, lat, lng, provider) =
+        chain_geo_fields(&geo_res, tcp_failed);
+    let (proxy_type, is_vpn, is_tor, is_hosting, fraud_score, risk) =
+        chain_geo_purity(&geo_res);
+
+    let snap = TestSnapshot {
+        first_seen: String::new(),
+        last_seen: now,
+        ip,
+        country_code,
+        country,
+        region,
+        city,
+        isp,
+        timezone: tz,
+        latitude: lat,
+        longitude: lng,
+        tcp_ms: tcp_res.ok(),
+        udp_ms: None,
+        udp_error: Some("chain mode: UDP relay not supported".into()),
+        provider,
+        proxy_type,
+        is_vpn,
+        is_tor,
+        is_hosting,
+        fraud_score,
+        risk,
+    };
+
+    finish_record(entry, snap)
+}
+
+/// Shared destructure of a geo result, zeroing fields when TCP failed.
+fn chain_geo_fields(
+    geo_res: &Result<GeoInfo>,
+    tcp_failed: bool,
+) -> (String, String, String, String, String, String, String, f64, f64, String) {
+    match (geo_res, tcp_failed) {
+        (Ok(g), false) => (
+            g.ip.clone(), g.country_code.clone(), g.country.clone(),
+            g.region.clone(), g.city.clone(), g.isp.clone(),
+            g.timezone.clone(), g.latitude, g.longitude, g.provider.clone(),
+        ),
+        _ => (String::new(), String::new(), String::new(),
+              String::new(), String::new(), String::new(),
+              String::new(), 0.0, 0.0, String::new()),
+    }
+}
+
+/// Purity/fraud fields carried from a geo result into a TestSnapshot.
+fn chain_geo_purity(
+    geo_res: &Result<GeoInfo>,
+) -> (Option<String>, Option<bool>, Option<bool>, Option<bool>, Option<u32>, String) {
+    match geo_res {
+        Ok(g) => (
+            g.proxy_type.clone(),
+            g.is_vpn,
+            g.is_tor,
+            g.is_hosting,
+            g.fraud_score,
+            g.risk.clone(),
+        ),
+        Err(_) => (None, None, None, None, None, String::new()),
+    }
+}
+
+/// Persist a snapshot into history and backfill the entry country tag.
+fn finish_record(entry: &ProxyEntry, snap: TestSnapshot) -> Result<TestSnapshot> {
     let recorded = record_test(&entry.id, snap)?;
 
     // Backfill empty country tag on the stored entry.
@@ -838,3 +1225,44 @@ pub fn country_to_timezone(cc: &str) -> &'static str {
         _ => "UTC",
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socks5h_alias_parses_as_socks5() {
+        let p = parse_one("socks5h://127.0.0.1:10809", &ProxyKind::Socks5)
+            .expect("socks5h:// must parse");
+        assert_eq!(p.kind, ProxyKind::Socks5);
+        assert_eq!(p.host, "127.0.0.1");
+        assert_eq!(p.port, 10809);
+        assert!(p.username.is_empty());
+        assert!(p.password.is_empty());
+    }
+
+    #[test]
+    fn socks5h_with_credentials_parses() {
+        let p = parse_one("socks5h://user:pass@proxy.example.com:1080", &ProxyKind::Socks5)
+            .expect("socks5h:// with credentials must parse");
+        assert_eq!(p.kind, ProxyKind::Socks5);
+        assert_eq!(p.host, "proxy.example.com");
+        assert_eq!(p.port, 1080);
+        assert_eq!(p.username, "user");
+        assert_eq!(p.password, "pass");
+    }
+
+    #[test]
+    fn parse_bulk_keeps_socks5h_lines() {
+        let out = parse_bulk(
+            "socks5://1.2.3.4:1080\nsocks5h://5.6.7.8:1081 # country=US\n",
+            ProxyKind::Socks5,
+        );
+        assert_eq!(out.len(), 2, "socks5h lines must not be dropped");
+        assert_eq!(out[1].host, "5.6.7.8");
+        assert_eq!(out[1].port, 1081);
+        assert_eq!(out[1].country, "US");
+    }
+}
+

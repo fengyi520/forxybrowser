@@ -59,8 +59,22 @@ fn paths_for(id: &str) -> Result<(PathBuf, PathBuf)> {
 
 /// Archive the profile, then delete the original. The archive holds the
 /// profile JSON verbatim plus the kept user-data files under `user-data/`.
-pub fn move_to_trash(id: &str) -> Result<TrashEntry> {
+pub fn move_to_trash(id: &str) -> Result<Option<TrashEntry>> {
+    // A temporary profile is torn down by the Tracker the moment its engine
+    // exits, so a follow-up DELETE usually arrives after `{id}.json` is already
+    // gone. That is a successful no-op, not a 500: report already-gone so the
+    // API can answer 200 instead of failing `load_raw` on a missing file.
+    let profile_path = profile::path_for(id)?;
+    if !profile_path.exists() {
+        return Ok(None);
+    }
     let stored = profile::load_raw(id)?;
+    if stored.meta.temporary {
+        // Ephemeral profiles are auto-deleted on close and must never reach the
+        // trash; drop any leftovers and treat the request as already-gone.
+        let _ = profile::delete(id);
+        return Ok(None);
+    }
     let (zip_path, meta_path) = paths_for(id)?;
 
     let file = fs::File::create(&zip_path).with_context(|| format!("create {}", zip_path.display()))?;
@@ -102,7 +116,7 @@ pub fn move_to_trash(id: &str) -> Result<TrashEntry> {
     fs::write(&meta_path, serde_json::to_string_pretty(&entry)?)?;
 
     profile::delete(id)?;
-    Ok(entry)
+    Ok(Some(entry))
 }
 
 fn add_file<W: Write + std::io::Seek>(
@@ -237,3 +251,61 @@ pub fn purge_expired() -> Result<usize> {
     }
     Ok(n)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("forxy-trash-test-{tag}-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn write_profile(id: &str, temporary: bool) {
+        let mut stored = profile::StoredProfile::default();
+        stored.meta.id = id.to_string();
+        stored.meta.temporary = temporary;
+        stored.config.insert("name".into(), serde_json::json!("Test"));
+        profile::save_raw(&mut stored).expect("save profile");
+    }
+
+    /// Missing file (Tracker already tore the temp profile down) and live
+    /// temporary profiles must both come back as already-gone, never an error;
+    /// a real profile still goes through the trash as before.
+    #[test]
+    fn already_gone_and_temporary_never_reach_trash() {
+        let dir = temp_root("one");
+        store::set_data_root(Some(dir.clone()));
+
+        // Case 1: JSON already removed by the Tracker -> Ok(None), no error.
+        let gone = uuid::Uuid::new_v4().to_string();
+        let entry = move_to_trash(&gone).expect("missing profile must not error");
+        assert!(entry.is_none(), "missing profile should report already-gone");
+
+        // Case 2: temporary profile -> Ok(None) and left out of the trash.
+        let tmp = uuid::Uuid::new_v4().to_string();
+        write_profile(&tmp, true);
+        let entry = move_to_trash(&tmp).expect("temporary profile must not error");
+        assert!(entry.is_none(), "temporary profile should never be archived");
+        assert!(
+            !profile::path_for(&tmp).unwrap().exists(),
+            "temp profile json should be gone"
+        );
+
+        // Case 3 (control): a real profile still goes through the trash.
+        let real = uuid::Uuid::new_v4().to_string();
+        write_profile(&real, false);
+        let entry = move_to_trash(&real).expect("real profile moves to trash");
+        assert!(entry.is_some(), "real profile should be archived");
+        let list = list().expect("trash list");
+        assert!(
+            list.iter().any(|e| e.id == real),
+            "trash holds the archived profile"
+        );
+
+        store::set_data_root(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

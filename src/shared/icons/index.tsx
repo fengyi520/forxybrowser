@@ -66,11 +66,13 @@ export const NavProxiesIcon = make(Route01Icon);
 export const NavShopIcon = make(ShoppingCart01Icon);
 export const NavFingerprintsIcon = make(FingerPrintIcon);
 export const NavSettingsIcon = make(Settings01Icon);
+export const NavApiIcon = make(Key01Icon);
 export const DocsIcon = make(BookOpen01Icon);
 export const NavPatchLogIcon = make(SparklesIcon);
 export const NavExtensionsIcon = make(PuzzleIcon);
 export const NavBookmarksIcon = make(Bookmark02Icon);
 export const NavTrashIcon = make(Delete03Icon);
+export const NavUpdaterIcon = make(ArrowReloadHorizontalIcon);
 
 /* ── OS logos ── */
 export const AppleOsIcon = make(AppleIcon);
@@ -107,6 +109,7 @@ export const MoreIcon = make(MoreVerticalIcon);
 export const SyncIcon = make(Link04Icon);
 export const RestoreIcon = make(ArchiveRestoreIcon);
 export const FilterIcon = make(HugeFilterIcon);
+export const SparkleIcon = make(SparklesIcon);
 export const CloseIcon = make(Cancel01Icon);
 export const PauseIcon = make(HugePauseIcon);
 

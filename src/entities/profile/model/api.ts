@@ -24,6 +24,7 @@ export type SyncStatus = { group: string; members: SyncMember[]; paused: boolean
 export type SyncLayout = "row" | "grid" | "cascade";
 
 export const syncStatus = (group: string) => invoke<SyncStatus>("sync_status", { group });
+export const syncGroups = () => invoke<SyncStatus[]>("sync_groups");
 export const syncSetPaused = (group: string, paused: boolean) =>
   invoke<void>("sync_set_paused", { group, paused });
 export const syncArrange = (group: string, layout: SyncLayout) =>
@@ -31,6 +32,9 @@ export const syncArrange = (group: string, layout: SyncLayout) =>
 export const syncStop = (group: string) => invoke<void>("sync_stop", { group });
 export const syncSetExcluded = (group: string, profile: string, excluded: boolean) =>
   invoke<void>("sync_set_excluded", { group, profile, excluded });
+export const syncSetTabs = (group: string, enabled: boolean) =>
+  invoke<void>("sync_set_tabs", { group, enabled });
+export const syncTabsEnabled = (group: string) => invoke<boolean>("sync_tabs_enabled", { group });
 export const syncClosePanel = () => invoke<void>("sync_close_panel");
 
 export type HelperField = { kind: string; select: boolean; x: number; y: number };
@@ -47,5 +51,53 @@ export const helperDismiss = (profile: string) => invoke<void>("helper_dismiss",
 export const folderDelete = (folder: string, deleteProfiles: boolean) => invoke<number>("folder_delete", { folder, deleteProfiles });
 export const cookiesExportToFile = (profileId: string, path: string) => invoke<number>("cookies_export_to_file", { profileId, path });
 export const cookiesImport = (profileId: string, cookies: any[]) => invoke<number>("cookies_import", { profileId, cookies });
+
+// ---- Bound account cookies (hot-applied to a running window) ----
+
+export type ProfileCookie = {
+  domain: string;
+  name: string;
+  value: string;
+  path: string;
+  /** Unix seconds; null = session cookie. */
+  expires: number | null;
+  secure: boolean;
+  http_only: boolean;
+  /** "Strict" | "Lax" | "None" | "unspecified". */
+  same_site: string | null;
+};
+
+export const cookiesList = (profileId: string) =>
+  invoke<ProfileCookie[]>("cookies_list", { profileId });
+export const cookiesSaveRuntime = (profileId: string, cookies: ProfileCookie[]) =>
+  invoke<number>("cookies_save_runtime", { profileId, cookies });
+export const cookiesDelete = (profileId: string, cookies: ProfileCookie[]) =>
+  invoke<number>("cookies_delete", { profileId, cookies });
+
+// ---- Cookies robot ----
+
+export type RobotConfig = {
+  enabled: boolean;
+  scroll_speed: number;
+  dwell_ms: number;
+  no_images: boolean;
+  no_videos: boolean;
+  close_after: boolean;
+  headless: boolean;
+  urls: string[];
+};
+
+export const robotConfigGet = (profileId: string) =>
+  invoke<RobotConfig>("robot_config_get", { profileId });
+export const robotConfigSave = (profileId: string, config: RobotConfig) =>
+  invoke<void>("robot_config_save", { profileId, config });
+export const robotStart = (profileId: string) =>
+  invoke<boolean>("robot_start", { profileId });
+export const robotStop = (profileId: string) =>
+  invoke<boolean>("robot_stop", { profileId });
+export const robotRunning = (profileId: string) =>
+  invoke<boolean>("robot_running", { profileId });
+export const robotRunningAll = () =>
+  invoke<string[]>("robot_running_all");
 export const enrichPicksForPreset = (presetId: string) => invoke<{ hardware_concurrency?: number; device_memory?: number; platform_version?: string }>("enrich_picks_for_preset", { presetId });
 export const hostPlatform = () => invoke<string>("host_platform");

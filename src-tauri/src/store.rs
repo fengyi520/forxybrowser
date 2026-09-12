@@ -1,18 +1,92 @@
-// $CONFIG/shardx-launcher/: settings.json, proxies.json, bookmarks.json, and
+// $CONFIG/forxybrowser/: settings.json, proxies.json, bookmarks.json, and
 // under data_root() — profiles/, user-data/, extensions/, trash/.
 //
 // data_root() is movable to another disk from Settings; the config files stay
 // put, since that is where the new location is recorded.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
 pub fn config_root() -> Result<PathBuf> {
     let base = dirs::config_dir().context("OS config dir unavailable")?;
-    let root = base.join("shardx-launcher");
+    let root = base.join("forxybrowser");
     std::fs::create_dir_all(&root)?;
     Ok(root)
+}
+
+/// The config directory this app used before the rebrand.
+///
+/// The product shipped as "ShardX Launcher" and kept everything under
+/// `%APPDATA%/shardx-launcher`; the rebrand moved it to `forxybrowser`. Anyone
+/// upgrading across that rename starts with an empty folder unless the old one
+/// is carried over.
+fn legacy_config_root() -> Option<PathBuf> {
+    dirs::config_dir().map(|base| base.join("shardx-launcher"))
+}
+
+/// Copy `src` over `dst` only when `dst` does not exist or holds nothing.
+fn copy_dir_if_empty(src: &Path, dst: &Path) {
+    if !src.is_dir() {
+        return;
+    }
+    let empty = std::fs::read_dir(dst)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(true);
+    if !empty {
+        return;
+    }
+    let _ = copy_tree(src, dst);
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_if_absent(src: &Path, dst: &Path) {
+    if src.is_file() && !dst.exists() {
+        let _ = std::fs::copy(src, dst);
+    }
+}
+
+/// One-shot import of the pre-rebrand data directory. Call this once, at
+/// startup, before anything reads the paths above.
+///
+/// Every item is copied only when the new copy is missing or empty, so a
+/// directory the user has already filled is never overwritten, and running
+/// this twice is harmless. `user-data/` is deliberately skipped: it is the
+/// per-profile browser state, by far the largest directory here, and it
+/// rebuilds itself the first time a profile is launched.
+pub fn adopt_legacy_dir() {
+    let (Ok(new_root), Some(old_root)) = (config_root(), legacy_config_root()) else {
+        return;
+    };
+    if old_root == new_root || !old_root.is_dir() {
+        return;
+    }
+    let marker = new_root.join(".adopted-shardx-data");
+    if marker.exists() {
+        return;
+    }
+
+    for name in ["proxies.json", "bookmarks.json", "psapi.json"] {
+        copy_file_if_absent(&old_root.join(name), &new_root.join(name));
+    }
+    for name in ["fingerprints", "profiles", "extensions", "trash"] {
+        copy_dir_if_empty(&old_root.join(name), &new_root.join(name));
+    }
+
+    let _ = std::fs::write(&marker, "1");
 }
 
 fn data_root_cell() -> &'static RwLock<Option<PathBuf>> {

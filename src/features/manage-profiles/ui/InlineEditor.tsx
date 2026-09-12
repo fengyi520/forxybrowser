@@ -28,7 +28,7 @@ function SectionHeading({ children }: { children: React.ReactNode }) {
 }
 
 export function InlineEditor({
-  draft, setDraft, proxies, fingerprints, onSave, onCancel,
+  draft, setDraft, proxies, fingerprints, onSave, onCancel, embedded,
 }: {
   draft: ProfileForm;
   setDraft: (f: ProfileForm) => void;
@@ -36,6 +36,9 @@ export function InlineEditor({
   fingerprints: FingerprintEntry[];
   onSave: () => void;
   onCancel: () => void;
+  /** Set when rendered inside a dialog: drops the row chrome (blue rail, own
+   *  background, top border) that only makes sense in the table. */
+  embedded?: boolean;
 }) {
   const f = draft;
   const u = <K extends keyof ProfileForm>(k: K, v: ProfileForm[K]) => setDraft({ ...f, [k]: v });
@@ -94,8 +97,14 @@ export function InlineEditor({
   };
 
   return (
-    <div className="inline-editor relative border-t border-stroke-soft-200 bg-bg-weak-50 px-[18px] py-3.5 pl-[22px]">
-      <div className="absolute left-0 top-0 h-full w-[3px] bg-primary-base" />
+    <div
+      className={
+        embedded
+          ? "px-1 pb-1 pt-2"
+          : "inline-editor relative border-t border-stroke-soft-200 bg-bg-weak-50 px-[18px] py-3.5 pl-[22px]"
+      }
+    >
+      {!embedded && <div className="absolute left-0 top-0 h-full w-[3px] bg-primary-base" />}
       <div className="grid grid-cols-3 gap-4">
         {/* ----- col 1: identity + hardware ----- */}
         <div className="flex flex-col gap-4">

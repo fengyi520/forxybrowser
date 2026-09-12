@@ -3,6 +3,7 @@ import { Modal } from "@proxyshard/shardx-ui-kit";
 import type { FingerprintEntry } from "../../../entities/fingerprint";
 import { fingerprintList } from "../../../entities/fingerprint";
 import { hostPlatform } from "../../../entities/profile";
+import { useT } from "../../../shared/i18n";
 
 export function TemplatePicker({
   fingerprints,
@@ -16,6 +17,7 @@ export function TemplatePicker({
   onClose: () => void;
 }) {
   const [lib, setLib] = useState<FingerprintEntry[]>(fingerprints ?? []);
+  const t = useT();
   const [host, setHost] = useState<string>("");
   useEffect(() => {
     if (!fingerprints) {
@@ -34,8 +36,7 @@ export function TemplatePicker({
     >
       {tpls.length === 0 ? (
         <div className="rounded-10 bg-bg-weak-50 px-4 py-8 text-center text-paragraph-sm text-text-sub-600">
-          No {host} fingerprints in the library yet. Add some on the
-          Fingerprints page (or drop JSONs into the library folder).
+          {t("No {host} fingerprints in the library yet. Add some on the Fingerprints page (or drop JSONs into the library folder).", { host })}
         </div>
       ) : (
         <div className="grid max-h-[60vh] grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3 overflow-y-auto">

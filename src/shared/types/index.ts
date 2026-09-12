@@ -6,8 +6,9 @@ export type Section =
   | "fingerprints"
   | "extensions"
   | "bookmarks"
+  | "sync"
   | "trash"
-  | "patchlog"
+  | "api"
   | "settings";
 
 export type ToastItem = { id: number; kind: "ok" | "err" | "info"; text: string };

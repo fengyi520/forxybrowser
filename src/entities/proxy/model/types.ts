@@ -8,6 +8,16 @@ export type ProxyEntry = {
   password: string;
   country: string;
   notes: string;
+  /// Chain: use Settings → Network environment as a prepend hop before this proxy.
+  use_upstream: boolean;
+};
+
+export type UpstreamProxy = {
+  kind: string;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
 };
 
 export type ProxyTestSnapshot = {

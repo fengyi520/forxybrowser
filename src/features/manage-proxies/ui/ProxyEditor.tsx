@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { DialogModal, Select } from "@proxyshard/shardx-ui-kit";
+import { DialogModal, Select, Switch } from "@proxyshard/shardx-ui-kit";
 import { Field } from "../../../shared/ui/Field";
 import { NumField } from "../../../shared/ui/NumField";
 import { CSSelect } from "../../../shared/ui/CSSelect";
@@ -7,6 +7,8 @@ import { toast } from "../../../shared/model/toast";
 import { PS_SIGNATURES } from "../../../entities/proxyshard";
 import type { ProxyEntry } from "../../../entities/proxy";
 import { proxySave } from "../../../entities/proxy";
+import { settingsGet } from "../../../entities/settings";
+import { useT } from "../../../shared/i18n";
 import { psActive, psSignatureSet } from "../../../entities/proxyshard";
 
 export function ProxyEditor({ initial, onClose, onSaved }: {
@@ -24,6 +26,8 @@ export function ProxyEditor({ initial, onClose, onSaved }: {
   }, [initial.notes]);
   const [sig, setSig] = useState("");
   const [curSig, setCurSig] = useState("");
+  const t = useT();
+  const [netInfo, setNetInfo] = useState<string>("");
   // Pull the IP's currently-set p0f signature from the order's active list.
   useEffect(() => {
     if (!orderId) return;
@@ -36,6 +40,28 @@ export function ProxyEditor({ initial, onClose, onSaved }: {
       })
       .catch(() => {});
   }, [orderId]);
+
+  // Show the Settings → Network environment that a chained proxy would use.
+  useEffect(() => {
+    let alive = true;
+    settingsGet()
+      .then((s) => {
+        if (!alive) return;
+        const mode = s.network_mode ?? "direct";
+        if (mode === "custom") {
+          const np = s.network_proxy;
+          setNetInfo(np && np.host.trim()
+            ? t("Network environment: custom → {v}", { v: `${np.host}:${np.port}` })
+            : t("Network environment: custom (not configured)"));
+        } else if (mode === "system") {
+          setNetInfo(t("Network environment: system proxy (detected at launch)"));
+        } else {
+          setNetInfo(t("Network environment: local network (direct) — chaining stays off"));
+        }
+      })
+      .catch(() => { if (alive) setNetInfo(""); });
+    return () => { alive = false; };
+  }, [t]);
   const save = async () => {
     if (!p.host.trim()) { toast.err("A proxy needs a host"); return; }
     try {
@@ -90,6 +116,19 @@ export function ProxyEditor({ initial, onClose, onSaved }: {
         <div className="grid grid-cols-2 gap-3">
           <Field label="Username" value={p.username} onChange={(v: string) => setP({ ...p, username: v })} />
           <Field label="Password" value={p.password} onChange={(v: string) => setP({ ...p, password: v })} type="password" />
+        </div>
+        <div className="flex flex-col gap-1.5 rounded-lg bg-bg-weak-50 p-2.5 ring-1 ring-inset ring-stroke-soft-200">
+          <Switch
+            label={t("Use the network environment as an upstream proxy (chained)")}
+            checked={p.use_upstream}
+            onChange={(checked) => setP({ ...p, use_upstream: checked })}
+          />
+          {netInfo && <p className="m-0 text-paragraph-xs text-text-soft-400">{netInfo}</p>}
+          {p.use_upstream && (
+            <p className="m-0 text-paragraph-xs text-text-soft-400">
+              {t("Traffic goes local forwarder → network environment → this proxy → the site. UDP/QUIC is off on a chain.")}
+            </p>
+          )}
         </div>
         {orderId && (
           <div className="grid grid-cols-2 gap-3">

@@ -2,13 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import { Checkbox, Pagination } from "@proxyshard/shardx-ui-kit";
 import { ShardLogo } from "../../shared/icons";
 import { useContextMenu } from "../../shared/hooks/useContextMenu";
+import { useT } from "../../shared/i18n";
 import {
   useProfile,
   useVisibleProfiles,
   useProxyMap,
 } from "../../entities/profile";
 import {
-  ProfileInlineEditor,
   FromTemplateButton,
   NewProfileButton,
 } from "../../features/manage-profiles";
@@ -17,6 +17,7 @@ import { ProfileRow } from "./ProfileRow";
 const PAGE_SIZE = 20;
 
 export function ProfileTable() {
+  const t = useT();
   const selected = useProfile((s) => s.selected);
   const selectProfiles = useProfile((s) => s.selectProfiles);
   const expanded = useProfile((s) => s.expanded);
@@ -75,19 +76,14 @@ export function ProfileTable() {
               onChange={(e) => selectProfiles(e.target.checked, paged)}
             />
           </div>
-          <div>Name</div>
-          <div>Status</div>
-          <div>Proxy</div>
-          <div>Notes</div>
-          <div>Time</div>
-          <div>Last run</div>
+          <div>{t("Name")}</div>
+          <div>{t("Status")}</div>
+          <div>{t("Proxy")}</div>
+          <div>{t("Notes")}</div>
+          <div>{t("Time")}</div>
+          <div>{t("Last run")}</div>
           <div></div>
         </div>
-        {expanded === "__new__" && (
-          <div className="row-expanded row-new relative border-t border-stroke-soft-200 first:border-t-0">
-            <ProfileInlineEditor />
-          </div>
-        )}
         {paged.map((p) => (
           <ProfileRow
             key={p.id}
@@ -101,9 +97,9 @@ export function ProfileTable() {
             <div className="grid size-14 place-items-center rounded-[14px] bg-primary-alpha-10 text-primary-base ring-1 ring-inset ring-primary-alpha-24">
               <ShardLogo />
             </div>
-            <h3 className="m-0 text-label-sm text-text-strong-950">No profiles yet</h3>
+            <h3 className="m-0 text-label-sm text-text-strong-950">{t("No profiles yet")}</h3>
             <p className="m-0 max-w-[420px] text-paragraph-sm text-text-sub-600">
-              Pick a fingerprint template to start from a curated real-Chrome snapshot, or build one from scratch.
+              {t("Pick a fingerprint template to start from a curated real-Chrome snapshot, or build one from scratch.")}
             </p>
             <div className="mt-2 flex gap-2">
               <FromTemplateButton />
@@ -119,7 +115,7 @@ export function ProfileTable() {
             totalPages={pageCount}
             asLinks={false}
             onPageChange={setPage}
-            infoLabel={(p, total) => `Page ${p} of ${total} · ${visible.length} profiles`}
+            infoLabel={(p, total) => t("Page {p} of {total} · {n} profiles", { p, total, n: visible.length })}
           />
         </div>
       )}

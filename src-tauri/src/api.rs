@@ -1,6 +1,8 @@
-// Local automation HTTP API (axum) for ShardX Launcher.
+// Local automation HTTP API (axum) for forxybrowser.
 // 127.0.0.1:<api_port>; every endpoint except /health requires Bearer JWT (HS256).
 
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use axum::{
@@ -32,6 +34,93 @@ fn read_secret() -> String {
     secret_cell().read().map(|g| g.clone()).unwrap_or_default()
 }
 
+// ---- request logging (JSONL under <config_root>/api_logs) ----
+
+static LOG_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Runtime switch — live-rotated by Settings and `POST /logs/enable`.
+pub fn set_log_enabled(on: bool) {
+    LOG_ENABLED.store(on, Ordering::Relaxed);
+}
+
+pub fn log_enabled() -> bool {
+    LOG_ENABLED.load(Ordering::Relaxed)
+}
+
+/// <config_root>/api_logs — one JSONL file per day.
+pub fn log_dir() -> Result<std::path::PathBuf, String> {
+    crate::store::config_root()
+        .map(|r| r.join("api_logs"))
+        .map_err(|e| e.to_string())
+}
+
+/// Howard Hinnant's civil-from-days: epoch days -> (year, month, day).
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// UTC "YYYY-MM-DD" for the current log file name.
+fn today_key() -> String {
+    let ms = unix_now() as i128 * 1000;
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let (y, mo, d) = civil_from_days(days as i64);
+    format!("{y:04}-{mo:02}-{d:02}")
+}
+
+/// UTC "YYYY-MM-DDTHH:MM:SS.mmmZ" timestamp, no chrono dependency.
+fn fmt_ts() -> String {
+    let ms = unix_now() as i128 * 1000;
+    let secs = ms.div_euclid(1000);
+    let millis = ms.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (y, mo, d) = civil_from_days(days as i64);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.{millis:03}Z")
+}
+
+fn log_line(entry: &Value) {
+    if !log_enabled() {
+        return;
+    }
+    let Ok(dir) = log_dir() else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(format!("api-{}.jsonl", today_key()));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{entry}");
+    }
+}
+
+async fn request_logger(req: Request, next: Next) -> Response {
+    let started = std::time::Instant::now();
+    let method = req.method().to_string();
+    let path = req.uri().path().to_string();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let ms = started.elapsed().as_millis();
+    let entry = json!({
+        "ts": fmt_ts(),
+        "method": method,
+        "path": path,
+        "status": status,
+        "ms": ms,
+    });
+    log_line(&entry);
+    resp
+}
+
 // ---- JWT ----
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -52,7 +141,7 @@ fn mint(secret: &str, ttl_secs: u64) -> Result<String, String> {
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     let now = unix_now();
     let claims = Claims {
-        sub: "shardx-api".into(),
+        sub: "forxybrowser-api".into(),
         iat: now,
         exp: now.saturating_add(ttl_secs),
     };
@@ -121,7 +210,7 @@ async fn auth(req: Request, next: Next) -> Result<Response, StatusCode> {
 async fn health() -> Json<Value> {
     Json(json!({
         "ok": true,
-        "name": "shardx-launcher",
+        "name": "forxybrowser",
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -254,6 +343,30 @@ async fn create_profile(Json(body): Json<CreateReq>) -> ApiResult {
     persist_created(None, body).await
 }
 
+/// Create a profile with a fresh random fingerprint — minimal path used by
+/// the OpenAI gateway. Returns the stored profile JSON (contains `id`).
+pub(crate) async fn create_with_fingerprint(
+    name: Option<String>,
+    proxy: Option<String>,
+) -> Result<Value, (StatusCode, String)> {
+    let Json(fp_resp) = new_fingerprint_impl(None)
+        .await
+        .map_err(|e| (e.0, e.1))?;
+    let body = CreateReq {
+        name,
+        notes: None,
+        proxy_id: None,
+        // Parsed, stored, full-tested and bound by id inside persist_created.
+        proxy,
+        folder: None,
+        color: None,
+        extensions: None,
+        fingerprint: fp_resp.get("fingerprint").cloned().unwrap_or(Value::Null),
+    };
+    let Json(created) = persist_created(None, body).await.map_err(|e| (e.0, e.1))?;
+    Ok(created)
+}
+
 async fn create_profile_in_folder(Path(folder): Path<String>, Json(body): Json<CreateReq>) -> ApiResult {
     persist_created(Some(folder), body).await
 }
@@ -354,12 +467,23 @@ fn apply_noise_overrides(
 }
 
 /// Into the trash, like the UI's delete. Temporary profiles are torn down by
-/// the Tracker and never reach it.
+/// the Tracker when the engine exits, so their DELETE arrives with the JSON
+/// already gone and answers `already_gone` instead of failing.
 async fn delete_profile(Path(id): Path<String>) -> ApiResult {
-    crate::trash::move_to_trash(&id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    crate::notify_store_changed("profiles");
-    Ok(Json(json!({ "deleted": true, "id": id, "trashed": true })))
+    match crate::trash::move_to_trash(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        Some(_) => {
+            crate::notify_store_changed("profiles");
+            Ok(Json(json!({ "deleted": true, "id": id, "trashed": true })))
+        }
+        None => Ok(Json(json!({
+            "deleted": false,
+            "already_gone": true,
+            "id": id,
+            "trashed": false
+        }))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -516,8 +640,17 @@ async fn stop_profile(Path(id): Path<String>) -> ApiResult {
 }
 
 async fn export_cookies(Path(id): Path<String>) -> ApiResult {
-    let cookies = crate::cookies::export(&id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Live browser when it is up, otherwise the bound account snapshot.
+    let cookies = if crate::is_profile_running(&id) {
+        match crate::cdp_min::network_get_cookies(&id).await {
+            Ok(list) => list,
+            Err(_) => crate::cookies::account_list(&id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        }
+    } else {
+        crate::cookies::account_list(&id)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
     Ok(Json(json!({ "cookies": cookies })))
 }
 
@@ -527,16 +660,56 @@ struct ImportCookiesReq {
 }
 
 async fn import_cookies(Path(id): Path<String>, Json(body): Json<ImportCookiesReq>) -> ApiResult {
-    // Running browser would clobber imports on exit.
-    if crate::is_profile_running(&id) {
-        return Err(err(
-            StatusCode::CONFLICT,
-            "stop the profile before importing cookies",
-        ));
-    }
-    let n = crate::cookies::import(&id, &body.cookies)
+    // Bound account cookies: hot-apply to a running window, persist the
+    // snapshot always, and mirror into the Chromium DB when stopped.
+    let n = crate::cookies::account_save(&id, &body.cookies)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "imported": n })))
+    if crate::is_profile_running(&id) {
+        crate::cdp_min::network_set_cookies(&id, &body.cookies)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    } else {
+        crate::cookies::replace(&id, &body.cookies)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    Ok(Json(json!({ "imported": n, "applied_live": crate::is_profile_running(&id) })))
+}
+
+// ---- cookies robot ----
+
+async fn robot_get(Path(id): Path<String>) -> ApiResult {
+    let cfg = crate::robot::load(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(cfg)))
+}
+
+#[derive(Deserialize)]
+struct RobotSaveReq {
+    config: crate::robot::RobotConfig,
+}
+
+async fn robot_save(Path(id): Path<String>, Json(body): Json<RobotSaveReq>) -> ApiResult {
+    crate::robot::save(&id, &body.config)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "saved": true, "enabled": body.config.enabled })))
+}
+
+async fn robot_start(Path(id): Path<String>) -> ApiResult {
+    let started = crate::robot::start(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "profile_id": id, "started": started })))
+}
+
+async fn robot_stop(Path(id): Path<String>) -> ApiResult {
+    let stopped = crate::robot::stop(&id);
+    Ok(Json(json!({ "profile_id": id, "stopped": stopped })))
+}
+
+async fn robot_status(Path(id): Path<String>) -> ApiResult {
+    Ok(Json(json!({
+        "profile_id": id,
+        "running": crate::robot::is_running(&id),
+    })))
 }
 
 async fn list_running() -> Json<Value> {
@@ -605,6 +778,7 @@ async fn add_proxy(Json(body): Json<AddProxyReq>) -> ApiResult {
             password: body.password.clone().unwrap_or_default(),
             country: String::new(),
             notes: String::new(),
+            use_upstream: false,
         }
     };
     // metadata overrides (applied to parsed entries too).
@@ -816,10 +990,58 @@ fn random_fingerprint_for(platform: Option<&str>) -> Result<String, ApiError> {
     Ok(pool[idx].id.clone())
 }
 
+// ---- request-log endpoints ----
+
+#[derive(Deserialize)]
+struct LogsTailReq {
+    lines: Option<usize>,
+}
+
+/// Latest log lines (last file only) + the log directory.
+async fn logs_tail(Query(q): Query<LogsTailReq>) -> ApiResult {
+    let dir = log_dir().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mut lines: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut files: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        files.sort_by_key(|e| e.file_name());
+        if let Some(last) = files.last() {
+            if let Ok(body) = std::fs::read_to_string(last.path()) {
+                lines = body.lines().map(|l| l.to_string()).collect();
+            }
+        }
+    }
+    let want = q.lines.unwrap_or(200).min(2000);
+    let start = lines.len().saturating_sub(want);
+    Ok(Json(json!({
+        "enabled": log_enabled(),
+        "dir": dir.display().to_string(),
+        "lines": lines[start..].to_vec(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct LogsEnableReq {
+    enabled: bool,
+}
+
+/// Live toggle: `POST /logs/enable` with {"enabled": true|false}.
+/// Persists to Settings so the next app start keeps the choice.
+async fn logs_enable(Json(body): Json<LogsEnableReq>) -> ApiResult {
+    set_log_enabled(body.enabled);
+    if let Ok(mut s) = crate::settings::load() {
+        s.api_log_enabled = body.enabled;
+        let _ = crate::settings::save(&s);
+    }
+    Ok(Json(json!({ "enabled": log_enabled(), "dir": log_dir().map(|d| d.display().to_string()).unwrap_or_default() })))
+}
+
 // ---- server ----
 
 pub async fn serve(secret: String, port: u16) {
     set_secret(&secret);
+    if let Ok(s) = crate::settings::load() {
+        set_log_enabled(s.api_log_enabled);
+    }
 
     let protected = Router::new()
         .route("/profiles", get(list_profiles).post(create_profile))
@@ -828,6 +1050,10 @@ pub async fn serve(secret: String, port: u16) {
         .route("/profiles/:id/start", post(start_profile))
         .route("/profiles/:id/stop", post(stop_profile))
         .route("/profiles/:id/cookies", get(export_cookies).post(import_cookies))
+        .route("/profiles/:id/robot", get(robot_get).post(robot_save))
+        .route("/profiles/:id/robot/start", post(robot_start))
+        .route("/profiles/:id/robot/stop", post(robot_stop))
+        .route("/profiles/:id/robot/status", get(robot_status))
         .route("/folders", get(list_folders))
         .route("/folders/:folder", patch(rename_folder_ep).delete(delete_folder_ep))
         .route("/folders/:folder/profiles", post(create_profile_in_folder))
@@ -844,11 +1070,15 @@ pub async fn serve(secret: String, port: u16) {
         .route("/trash", get(list_trash))
         .route("/trash/:id", delete(purge_trash))
         .route("/trash/:id/restore", post(restore_trash))
+        .route("/logs", get(logs_tail))
+        .route("/logs/enable", post(logs_enable))
+        .nest("/v1", crate::openai_api::router())
         .route_layer(middleware::from_fn(auth));
 
     let app = Router::new()
         .route("/health", get(health))
-        .merge(protected);
+        .merge(protected)
+        .layer(middleware::from_fn(request_logger));
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     match tokio::net::TcpListener::bind(addr).await {

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ShardX Launcher",
+  "productName": "forxybrowser",
   "version": "2.0.1",
-  "identifier": "com.shardx.launcher",
+  "identifier": "com.forxybrowser.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "ShardX Launcher",
+        "title": "forxybrowser",
         "width": 1280,
         "height": 800,
         "minWidth": 1280,
@@ -28,13 +28,18 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "../mcp/index.js": "mcp/index.js",
+      "../mcp/package.json": "mcp/package.json",
+      "../mcp/README.md": "mcp/README.md"
+    }
   }
 }

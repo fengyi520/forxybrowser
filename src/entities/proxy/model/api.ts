@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ProxyEntry, ProxyTestSnapshot } from "./types";
+import type { ProxyEntry, ProxyTestSnapshot, UpstreamProxy } from "./types";
 
 export const proxyList = () => invoke<ProxyEntry[]>("proxy_list");
 export const proxySave = (entry: ProxyEntry) => invoke<ProxyEntry>("proxy_save", { entry });
@@ -15,11 +15,16 @@ export const emptyProxy = (): ProxyEntry => ({
   password: "",
   country: "",
   notes: "",
+  use_upstream: false,
 });
 export const proxyDelete = (id: string) => invoke("proxy_delete", { id });
 export const proxyFullTest = (entry: ProxyEntry) => invoke<ProxyTestSnapshot>("proxy_full_test", { entry });
+/** Chain test: Settings → Network environment first, then this proxy, then the target. */
+export const proxyFullTestChain = (entry: ProxyEntry, upstream: UpstreamProxy) =>
+  invoke<ProxyTestSnapshot>("proxy_full_test_chain", { entry, upstream });
 export const proxyLastTest = (id: string) => invoke<ProxyTestSnapshot | null>("proxy_last_test", { id });
 export const proxyHistory = (id: string) => invoke<ProxyTestSnapshot[]>("proxy_history", { id });
 export const proxyBulkParse = (text: string, kind: ProxyEntry["kind"]) => invoke<ProxyEntry[]>("proxy_bulk_parse", { text, kind });
+export const proxyAiParse = (text: string) => invoke<ProxyEntry[]>("proxy_ai_parse", { text });
 export const proxyBulkSave = (entries: any[]) => invoke<number>("proxy_bulk_save", { entries });
 export const proxyBulkImport = (text: string, kind: string) => invoke<number>("proxy_bulk_import", { text, kind });

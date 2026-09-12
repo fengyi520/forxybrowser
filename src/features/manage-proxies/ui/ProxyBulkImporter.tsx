@@ -1,25 +1,68 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Checkbox, Modal, Select, Textarea } from "@proxyshard/shardx-ui-kit";
 import Badge from "../../../shared/ui/Badge";
-import { RefreshIcon } from "../../../shared/icons";
+import { RefreshIcon, SparkleIcon } from "../../../shared/icons";
 import { CountryFlag } from "../../../shared/ui/CountryFlag";
 import { toast } from "../../../shared/model/toast";
+import { useT } from "../../../shared/i18n";
 import type { ProxyEntry, BulkRowState } from "../../../entities/proxy";
-import { proxyBulkParse, proxyBulkSave, proxyFullTest } from "../../../entities/proxy";
+import { proxyAiParse, proxyBulkParse, proxyBulkSave, proxyFullTest } from "../../../entities/proxy";
 
 export function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
+  const t = useT();
   const [text, setText] = useState("");
   const [kind, setKind] = useState<ProxyEntry["kind"]>("socks5");
   const [rows, setRows] = useState<BulkRowState[]>([]);
-  const [busy, setBusy] = useState(false);
+  // Which recognizer produced the visible rows — "ai" when AI converted them.
+  const [busy, setBusy] = useState<"ai" | "builtin" | null>(null);
+  const [source, setSource] = useState<"ai" | "builtin" | null>(null);
+  const [testBusy, setTestBusy] = useState(false);
+  // onPaste arms this; the text effect then auto-recognizes exactly once.
+  const [pasteArmed, setPasteArmed] = useState(false);
+  // Warn about a missing AI gateway only once per dialog session.
+  const aiWarned = useRef(false);
 
-  const parse = async () => {
-    if (!text.trim()) { toast.err("Nothing to parse"); return; }
+  // Paste → automatic recognition (AI first; falls back to the built-in
+  // parser when the AI gateway is off or unreachable).
+  useEffect(() => {
+    if (!pasteArmed || !text.trim()) return;
+    setPasteArmed(false);
+    const t = setTimeout(() => void parse("auto"), 60);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pasteArmed, text]);
+
+  const parse = async (mode: "auto" | "ai" | "builtin") => {
+    if (!text.trim()) { toast.err(t("Nothing to parse")); return; }
+    setBusy(mode === "builtin" ? "builtin" : "ai");
     try {
-      const parsed = await proxyBulkParse(text, kind);
-      if (parsed.length === 0) { toast.err("No valid proxy lines found"); return; }
+      let parsed: ProxyEntry[] | null = null;
+      let src: "ai" | "builtin" = "builtin";
+      if (mode !== "builtin") {
+        try {
+          parsed = await proxyAiParse(text);
+          src = "ai";
+        } catch (e) {
+          if (mode === "ai") { // explicit AI button: surface the failure
+            toast.err(String(e));
+            return;
+          }
+          // Auto path: fall back to the built-in parser; tell once.
+          if (!aiWarned.current) {
+            aiWarned.current = true;
+            toast.info(t("AI recognition is not configured or failed — used the built-in parser. Enable it in Settings → AI Gateway."));
+          }
+        }
+      }
+      if (!parsed || parsed.length === 0) {
+        parsed = await proxyBulkParse(text, kind);
+        if (parsed.length === 0) { toast.err(t("No valid proxy lines found")); return; }
+        src = "builtin";
+      }
+      setSource(src);
       setRows(parsed.map((e) => ({ entry: e, selected: true, status: "idle" })));
     } catch (e) { toast.err(String(e)); }
+    finally { setBusy(null); }
   };
 
   const testOne = async (idx: number) => {
@@ -46,7 +89,7 @@ export function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
   };
 
   const testAll = async () => {
-    setBusy(true);
+    setTestBusy(true);
     const CONCURRENCY = 5;
     const queue = rows.map((_, i) => i);
     let cursor = 0;
@@ -59,15 +102,15 @@ export function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
         }
       }),
     );
-    setBusy(false);
+    setTestBusy(false);
   };
 
   const saveSelected = async () => {
     const entries = rows.filter((r) => r.selected).map((r) => r.entry);
-    if (entries.length === 0) { toast.err("Nothing selected"); return; }
+    if (entries.length === 0) { toast.err(t("Nothing selected")); return; }
     try {
       const n = await proxyBulkSave(entries);
-      toast.ok(`Imported ${n} prox${n === 1 ? "y" : "ies"}`);
+      toast.ok(n === 1 ? t("Imported {n} proxy", { n }) : t("Imported {n} proxies", { n }));
       onClose();
     } catch (e) { toast.err(String(e)); }
   };
@@ -79,16 +122,31 @@ export function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
     <Modal
       open
       onClose={onClose}
-      title="Bulk import proxies"
+      title={t("Bulk import proxies")}
       maxWidthClassName="max-w-[750px]"
       footer={
         <div className="flex items-center justify-end gap-2">
-          <Button variant="neutral" mode="stroke" size="small" onClick={onClose}>Cancel</Button>
+          <Button variant="neutral" mode="stroke" size="small" onClick={onClose}>{t("Cancel")}</Button>
           {rows.length === 0 ? (
-            <Button variant="primary" mode="filled" size="small" onClick={parse}>Parse →</Button>
+            <>
+              <Button
+                variant="neutral"
+                mode="stroke"
+                size="small"
+                leftIcon={<SparkleIcon className="size-4" />}
+                onClick={() => parse("ai")}
+                disabled={busy != null}
+                isLoading={busy === "ai"}
+              >
+                {busy === "ai" ? t("AI recognizing…") : t("AI recognize")}
+              </Button>
+              <Button variant="primary" mode="filled" size="small" onClick={() => parse("builtin")} disabled={busy != null} isLoading={busy === "builtin"}>
+                {t("Parse →")}
+              </Button>
+            </>
           ) : (
             <Button variant="primary" mode="filled" size="small" onClick={saveSelected}>
-              Import {selCount}
+              {t("Import {n}", { n: selCount })}
             </Button>
           )}
         </div>
@@ -98,7 +156,7 @@ export function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
         {rows.length === 0 ? (
           <>
             <Select
-              label="Default type (used when a line has no scheme)"
+              label={t("Default type (used when a line has no scheme)")}
               size="small"
               value={kind}
               onChange={(v) => setKind(v as ProxyEntry["kind"])}
@@ -109,11 +167,12 @@ export function ProxyBulkImporter({ onClose }: { onClose: () => void }) {
               ]}
             />
             <Textarea
-              label="Paste one proxy per line"
+              label={t("Paste one proxy per line")}
               rows={12}
               className="mono"
               value={text}
               onChange={(e) => setText(e.target.value)}
+              onPaste={() => setPasteArmed(true)}
               placeholder={`socks5://user:pass@host:1080
 user:pass@host:1080
 host:1080:user:pass     # country=PL
@@ -121,7 +180,10 @@ host:8080               # no auth
 # lines starting with # are ignored`}
             />
             <p className="m-0 text-paragraph-xs text-text-soft-400">
-              Duplicates (same host:port:user) are skipped on save.
+              {t("Paste any format and it is recognized automatically — AI converts loose text (URLs, host:port:user:pass, JSON, human descriptions) into structured proxies. If AI is not configured it falls back to the built-in formats.")}
+            </p>
+            <p className="m-0 text-paragraph-xs text-text-soft-400">
+              {t("Duplicates (same host:port:user) are skipped on save.")}
             </p>
           </>
         ) : (
@@ -134,18 +196,23 @@ host:8080               # no auth
                   setRows((rs) => rs.map((r) => ({ ...r, selected: e.target.checked })))
                 }
               />
+              {source === "ai" && (
+                <Badge color="primary" variant="light" size="small" title="Recognized by AI">
+                  AI
+                </Badge>
+              )}
               <div className="ml-auto flex gap-1.5">
-                <Button variant="neutral" mode="stroke" size="2xsmall" onClick={() => setRows([])}>← Back</Button>
+                <Button variant="neutral" mode="stroke" size="2xsmall" onClick={() => setRows([])}>{t("← Back")}</Button>
                 <Button
                   variant="neutral"
                   mode="stroke"
                   size="2xsmall"
                   leftIcon={<RefreshIcon className="size-3.5" />}
                   onClick={testAll}
-                  disabled={busy}
-                  isLoading={busy}
+                  disabled={testBusy}
+                  isLoading={testBusy}
                 >
-                  {busy ? "Testing…" : "Test all"}
+                  {testBusy ? t("Testing…") : t("Test all")}
                 </Button>
                 <Button
                   variant="neutral"
@@ -156,9 +223,9 @@ host:8080               # no auth
                       rs.map((r) => ({ ...r, selected: r.status === "ok" }))
                     )
                   }
-                  title="Tick only proxies whose latest test succeeded"
+                  title={t("Tick only proxies whose latest test succeeded")}
                 >
-                  ✓ Keep working only
+                  ✓ {t("Keep working only")}
                 </Button>
               </div>
             </div>
@@ -186,13 +253,13 @@ host:8080               # no auth
                     {r.entry.username && <span className="text-text-soft-400"> · {r.entry.username}</span>}
                   </span>
                   <div className="inline-flex items-center justify-end gap-1.5">
-                    {r.status === "idle" && <span className="text-text-soft-400">not tested</span>}
-                    {r.status === "testing" && <span className="text-text-soft-400">testing…</span>}
+                    {r.status === "idle" && <span className="text-text-soft-400">{t("not tested")}</span>}
+                    {r.status === "testing" && <span className="text-text-soft-400">{t("testing…")}</span>}
                     {r.status === "ok" && (
                       <>
-                        <Badge color="success" variant="filled" size="small" title={`TCP ${r.tcp_ms} ms`}>Active</Badge>
+                        <Badge color="success" variant="filled" size="small" title={`TCP ${r.tcp_ms} ms`}>{t("Active")}</Badge>
                         {r.entry.kind === "socks5" && r.udp_ms != null && (
-                          <Badge color="primary" variant="filled" size="small" title={`UDP relay works (${r.udp_ms} ms)`}>UDP</Badge>
+                          <Badge color="primary" variant="filled" size="small" title={`UDP relay works (${r.udp_ms} ms)`}>{t("UDP")}</Badge>
                         )}
                         {r.country && (
                           <>
@@ -203,7 +270,7 @@ host:8080               # no auth
                       </>
                     )}
                     {r.status === "fail" && (
-                      <Badge color="error" variant="filled" size="small" title={r.error}>Failed</Badge>
+                      <Badge color="error" variant="filled" size="small" title={r.error}>{t("Failed")}</Badge>
                     )}
                   </div>
                   <Button
@@ -213,7 +280,7 @@ host:8080               # no auth
                     onlyIcon
                     onClick={() => testOne(i)}
                     disabled={r.status === "testing"}
-                    title="Test this row"
+                    title={t("Test this row")}
                     leftIcon={<RefreshIcon className="size-3.5" />}
                   />
                 </div>

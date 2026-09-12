@@ -14,7 +14,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { chromium } from "patchright";
+import { chromium } from "playwright";
 
 const API = (process.env.SHARDX_API || "http://127.0.0.1:40325").replace(/\/+$/, "");
 const TOKEN = process.env.SHARDX_TOKEN || "";
@@ -437,7 +437,7 @@ server.tool(
 
 server.tool(
   "import_cookies",
-  "Import cookies into a STOPPED profile.",
+  "Set a profile's account cookies (bound snapshot). Hot-applies to a running window through CDP; mirrors into the Chromium DB when stopped.",
   { id: z.string(), cookies: z.array(z.any()) },
   async ({ id, cookies }) =>
     text(await api(`/profiles/${id}/cookies`, { method: "POST", body: { cookies } })),

@@ -402,6 +402,17 @@ impl Bus {
         }
     }
 
+    /// Every live group, most recently driven first. The sync page lists these.
+    pub fn groups(&self) -> Vec<GroupStatus> {
+        let st = self.state.lock().unwrap();
+        let mut names: Vec<&String> = st.groups.keys().collect();
+        names.sort();
+        names
+            .into_iter()
+            .map(|g| self.status(g))
+            .collect()
+    }
+
     /// Suspends or resumes a whole group at once.
     pub fn set_paused(&self, group: &str, paused: bool) {
         let st = self.state.lock().unwrap();

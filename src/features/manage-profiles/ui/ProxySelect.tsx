@@ -1,10 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button, Input, cn } from "@proxyshard/shardx-ui-kit";
-import { AddIcon, ChevronDownIcon } from "../../../shared/icons";
+import { AddIcon, ChevronDownIcon, RefreshIcon } from "../../../shared/icons";
+import Badge from "../../../shared/ui/Badge";
+import { CountryFlag } from "../../../shared/ui/CountryFlag";
 import { toast } from "../../../shared/model/toast";
-import { proxyBulkParse, proxySave, type ProxyEntry } from "../../../entities/proxy";
+import { proxyAiParse, proxyBulkParse, proxyFullTest, proxyFullTestChain, proxySave, resolveUpstream, type ProxyEntry, type ProxyTestSnapshot } from "../../../entities/proxy";
 import { useProfile } from "../../../entities/profile";
+import { useT } from "../../../shared/i18n";
 import { storeBus } from "../../../shared/lib/storeBus";
 
 const label = (p: ProxyEntry) =>
@@ -52,6 +55,7 @@ export function ProxySelect({
   proxies: ProxyEntry[];
   onChange: (id: string | null) => void;
 }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [q, setQ] = useState("");
@@ -101,7 +105,7 @@ export function ProxySelect({
         )}
       >
         <AddIcon className="size-4 shrink-0" />
-        Create new proxy
+        {t("Create new proxy")}
       </button>
 
       {creating ? (
@@ -118,7 +122,7 @@ export function ProxySelect({
                 inputSize="small"
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
-                placeholder="Search by name, host, country…"
+                placeholder={t("Search by name, host, country…")}
               />
             </div>
           )}
@@ -199,29 +203,61 @@ function Row({ text, active, muted, onClick }: {
   );
 }
 
-/** Paste one line; parsed by the same code bulk import uses. */
+
+/** Paste one line; parsed by the same code bulk import uses. AI first — any
+ * pasted format converts cleanly — built-in parser as the fallback. */
 function CreatePanel({ onCancel, onCreated }: {
   onCancel: () => void;
   onCreated: (p: ProxyEntry) => void;
 }) {
+  const t = useT();
   const [line, setLine] = useState("");
   const [parsed, setParsed] = useState<ProxyEntry | null>(null);
   const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [snap, setSnap] = useState<ProxyTestSnapshot | null>(null);
+  const [testErr, setTestErr] = useState<string | null>(null);
   const reloadProfiles = useProfile((s) => s.reload);
 
   // Parsed as you type, so the preview says what was understood before
   // anything is saved. Debounced — each attempt is a round trip into Rust.
   useEffect(() => {
     const text = line.trim();
-    if (!text) { setParsed(null); return; }
+    if (!text) { setParsed(null); setSnap(null); setTestErr(null); return; }
     let alive = true;
     const t = setTimeout(() => {
-      proxyBulkParse(text, "socks5")
-        .then((rows) => { if (alive) setParsed(rows[0] ?? null); })
-        .catch(() => { if (alive) setParsed(null); });
+      const fallback = () =>
+        proxyBulkParse(text, "socks5")
+          .then((rows) => { if (alive) setParsed(rows[0] ?? null); })
+          .catch(() => { if (alive) setParsed(null); });
+      // AI gateway converts any format; built-in parser covers the rest.
+      proxyAiParse(text)
+        .then((rows) => {
+          if (!alive) return;
+          if (rows.length > 0) setParsed(rows[0]);
+          else void fallback();
+        })
+        .catch(() => void fallback());
     }, 180);
     return () => { alive = false; clearTimeout(t); };
   }, [line]);
+
+  const test = async () => {
+    if (!parsed || testing) return;
+    setTesting(true); setSnap(null); setTestErr(null);
+    try {
+      const up = parsed.use_upstream ? await resolveUpstream() : null;
+      // Chain only when the proxy asks for it AND a network environment hop exists;
+      // otherwise the test means the same single hop the launcher would use.
+      const s = up ? await proxyFullTestChain(parsed, up) : await proxyFullTest(parsed);
+      setSnap(s);
+      // The test reports the exit country; reflect it on the entry.
+      if (s.country_code && s.country_code !== parsed.country) {
+        setParsed({ ...parsed, country: s.country_code });
+      }
+    } catch (e) { setTestErr(String(e)); }
+    finally { setTesting(false); }
+  };
 
   const save = async () => {
     if (!parsed) return;
@@ -249,34 +285,71 @@ function CreatePanel({ onCancel, onCreated }: {
         onKeyDown={(e) => {
           if (e.key === "Enter" && parsed && !busy) { e.preventDefault(); void save(); }
         }}
-        placeholder="host:port:user:pass #facebook"
+        placeholder="host:port:user:pass #facebook — any format works"
       />
-      <div className="min-h-[34px] rounded-8 bg-bg-weak-50 px-2.5 py-1.5 text-paragraph-xs ring-1 ring-inset ring-stroke-soft-200">
-        {parsed ? (
-          <span className="text-text-sub-600">
-            <strong className="text-text-strong-950">{parsed.name}</strong>
-            {" · "}
-            {parsed.kind.toUpperCase()} {parsed.host}:{parsed.port}
-            {parsed.username && ` · ${parsed.username}`}
-          </span>
-        ) : (
-          <span className="text-text-soft-400">
-            {line.trim()
-              ? "Not a proxy line — check the host and port."
-              : "Paste a line: host:port, host:port:user:pass, user:pass@host:port, or a socks5:// URL."}
-          </span>
+      <div className="flex min-h-[34px] items-center justify-between gap-2 rounded-8 bg-bg-weak-50 px-2.5 py-1.5 text-paragraph-xs ring-1 ring-inset ring-stroke-soft-200">
+        <span className="min-w-0 flex-1 truncate">
+          {parsed ? (
+            <span className="text-text-sub-600">
+              <strong className="text-text-strong-950">{parsed.name}</strong>
+              {" · "}
+              {parsed.kind.toUpperCase()} {parsed.host}:{parsed.port}
+              {parsed.username && ` · ${parsed.username}`}
+            </span>
+          ) : (
+            <span className="text-text-soft-400">
+              {line.trim()
+                ? t("Not a proxy line — check the host and port.")
+                : t("Paste a line in any format — AI recognizes it automatically.")}
+            </span>
+          )}
+        </span>
+        {parsed && (
+          <Button
+            variant="neutral"
+            mode="stroke"
+            size="2xsmall"
+            onlyIcon
+            onClick={test}
+            disabled={testing}
+            title={t("Test this proxy")}
+            leftIcon={<RefreshIcon className="size-3.5" />}
+          />
         )}
       </div>
+      {(snap || testErr) && (
+        <div className="flex flex-wrap items-center gap-1.5 text-paragraph-xs">
+          {snap && (
+            <>
+              <Badge
+                color={snap.tcp_ms != null ? "success" : "error"}
+                variant="filled"
+                size="small"
+                title={snap.tcp_ms != null ? `TCP ${snap.tcp_ms} ms` : t("TCP failed")}
+              >
+                {testing ? t("testing…") : snap.tcp_ms != null ? t("Active {n} ms", { n: snap.tcp_ms }) : t("Failed")}
+              </Badge>
+              {snap.country_code && (
+                <>
+                  <CountryFlag cc={snap.country_code} />
+                  <span className="text-text-sub-600">{snap.country_code}</span>
+                </>
+              )}
+            </>
+          )}
+          {testErr && <span className="text-error-base">{testErr}</span>}
+        </div>
+      )}
       <div className="flex justify-end gap-2">
         <Button variant="neutral" mode="ghost" size="2xsmall" onClick={onCancel}>
-          Cancel
+          {t("Cancel")}
         </Button>
         <Button
           variant="primary" mode="filled" size="2xsmall"
           disabled={!parsed || busy} isLoading={busy}
           onClick={save}
         >
-          Add and bind
+          {t("Add and bind")}
         </Button>
       </div>
     </div>

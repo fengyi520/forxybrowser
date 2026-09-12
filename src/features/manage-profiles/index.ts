@@ -7,10 +7,13 @@ export { ProfileInlineEditor } from "./ui/ProfileInlineEditor";
 export { ProfileTemplatePicker } from "./ui/ProfileTemplatePicker";
 export { ProfileFolderModal } from "./ui/ProfileFolderModal";
 export { ProfileQuickEdit } from "./ui/ProfileQuickEdit";
+export { ProfileCookieEditor } from "./ui/ProfileCookieEditor";
+export { ProfileRobotDialog } from "./ui/ProfileRobotDialog";
 
 export { ProfileRowActions } from "./ui/ProfileRowActions";
 export { BulkActionsBar } from "./ui/BulkActionsBar";
 export { NewProfileButton } from "./ui/NewProfileButton";
+export { NewProfileDialog } from "./ui/NewProfileDialog";
 export { ImportProfilesButton } from "./ui/ImportProfilesButton";
 export { FromTemplateButton } from "./ui/FromTemplateButton";
 export { ExtensionPicker } from "./ui/ExtensionPicker";

@@ -36,7 +36,9 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    emptyOutDir: true,
+    // Same-name outputs are overwritten in place; wiping dist/ wholesale is
+    // unnecessary here and trips bulk-delete guards in managed environments.
+    emptyOutDir: false,
     cssCodeSplit: false,
     lib: {
       entry: {

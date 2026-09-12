@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Checkbox, Pagination } from "@proxyshard/shardx-ui-kit";
 import { RouteIcon } from "../../shared/icons";
 import { useContextMenu } from "../../shared/hooks/useContextMenu";
+import { useT } from "../../shared/i18n";
 import { useProxy, useFilteredProxies, useProfileCountByProxy } from "../../entities/proxy";
 import { NewProxyButton } from "../../features/manage-proxies";
 import { ProxyRow } from "./ProxyRow";
@@ -9,6 +10,7 @@ import { ProxyRow } from "./ProxyRow";
 const PROXY_PAGE_SIZE = 20;
 
 export function ProxyTable() {
+  const t = useT();
   const totalProxies = useProxy((s) => s.proxies.length);
   const selectProxy = useProxy((s) => s.selectProxy);
   const proxySel = useProxy((s) => s.proxySel);
@@ -45,12 +47,12 @@ export function ProxyTable() {
               onChange={(e) => selectProxy(e.target.checked, pagedProxies)}
             />
           </div>
-          <div>Name</div>
-          <div>Type</div>
-          <div>Host:Port</div>
-          <div>Country</div>
-          <div>Profiles</div>
-          <div>Test result</div>
+          <div>{t("Name")}</div>
+          <div>{t("Type")}</div>
+          <div>{t("Host:Port")}</div>
+          <div>{t("Country")}</div>
+          <div>{t("Profiles")}</div>
+          <div>{t("Test result")}</div>
           <div></div>
         </div>
         {pagedProxies.map((p) => (
@@ -66,9 +68,9 @@ export function ProxyTable() {
             <div className="grid size-14 place-items-center rounded-[14px] bg-primary-alpha-10 text-primary-base ring-1 ring-inset ring-primary-alpha-24">
               <RouteIcon className="size-6" />
             </div>
-            <h3 className="m-0 text-label-sm text-text-strong-950">No proxies yet</h3>
+            <h3 className="m-0 text-label-sm text-text-strong-950">{t("No proxies yet")}</h3>
             <p className="m-0 max-w-[420px] text-paragraph-sm text-text-sub-600">
-              Add a SOCKS5/HTTP(S) endpoint so profiles can route through it.
+              {t("Add a SOCKS5/HTTP(S) endpoint so profiles can route through it.")}
             </p>
             <div className="mt-2 flex gap-2">
               <NewProxyButton />
@@ -83,7 +85,7 @@ export function ProxyTable() {
             totalPages={proxyPageCount}
             asLinks={false}
             onPageChange={setProxyPage}
-            infoLabel={(p, total) => `Page ${p} of ${total} · ${totalProxies} proxies`}
+            infoLabel={(p, total) => t("Page {p} of {total} · {n} proxies", { p, total, n: totalProxies })}
           />
         </div>
       )}

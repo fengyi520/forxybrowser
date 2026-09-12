@@ -10,6 +10,9 @@ pub struct Settings {
     /// Theme: "dark" (default) or "light".
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// UI language: "en" (default) or "zh".
+    #[serde(default = "default_language")]
+    pub language: String,
     /// Geo-IP checker provider used by the proxy "Test" button.
     /// One of "ip-api.com" | "ipapi.co" | "ipwho.is".
     #[serde(default)]
@@ -51,14 +54,227 @@ pub struct Settings {
     /// (see `ensure_secret`); rotating it invalidates issued tokens.
     #[serde(default)]
     pub api_secret: String,
+
+    // ---- 养号 / observability ----
+    /// Write every local API request as a JSONL line under <config_root>/api_logs.
+    #[serde(default = "default_true")]
+    pub api_log_enabled: bool,
+    /// Show the forxybrowser first screen (network/system/accounts/IP) when a
+    /// profile window starts.
+    #[serde(default = "default_true")]
+    pub first_screen_enabled: bool,
+    /// Optional IPQualityScore key; when present, proxy tests enrich the geo
+    /// result with fraud_score + vpn/tor/hosting flags.
+    #[serde(default)]
+    pub ip_quality_key: String,
+
+    // ---- Network (upstream / prepend proxy) ----
+    /// Network environment for windows that have no proxy of their own:
+    /// "direct" (local network) | "system" (follow the OS proxy) |
+    /// "custom" (use `network_proxy`). A profile-bound proxy always wins.
+    #[serde(default = "default_network_mode")]
+    pub network_mode: String,
+    /// The custom upstream proxy, used when `network_mode` == "custom".
+    #[serde(default)]
+    pub network_proxy: Option<UpstreamProxy>,
+
+    // ---- OpenAI-compatible gateway (/v1/chat/completions) ----
+    /// When set, the local API serves an OpenAI-compatible endpoint whose
+    /// built-in tools drive profiles and a CDP browser. The upstream is any
+    /// chat-completions provider (OpenAI, a relay, a local LLM).
+    #[serde(default)]
+    pub ai_gateway: Option<AiGateway>,
+}
+
+/// Upstream LLM for the OpenAI-compatible gateway.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiGateway {
+    /// Master switch; `false` makes /v1/* answer 404. Default on.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// "https://api.openai.com/v1" or any relay speaking the same protocol.
+    /// The gateway appends "/chat/completions".
+    pub base_url: String,
+    /// The upstream API key.
+    #[serde(default)]
+    pub api_key: String,
+    /// Model id passed through to the upstream.
+    pub model: String,
+}
+
+/// The prepend (upstream) proxy configured in Settings → Network.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamProxy {
+    /// "socks5" | "http" | "https".
+    #[serde(default = "default_upstream_kind")]
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+impl UpstreamProxy {
+    /// Build the value of `--proxy-server=`, same shape as ProxyEntry's.
+    pub fn to_proxy_server_arg(&self) -> String {
+        let host_port = format!("{}:{}", self.host, self.port);
+        let scheme = match self.kind.as_str() {
+            "http" => "http",
+            "https" => "https",
+            _ => "socks5",
+        };
+        if self.username.is_empty() && self.password.is_empty() {
+            format!("{scheme}://{host_port}")
+        } else {
+            let user = url::form_urlencoded::byte_serialize(self.username.as_bytes())
+                .collect::<String>();
+            let pass = url::form_urlencoded::byte_serialize(self.password.as_bytes())
+                .collect::<String>();
+            format!("{scheme}://{user}:{pass}@{host_port}")
+        }
+    }
+
+    /// Parse a `--proxy-server` style string into a struct: accepts
+    /// "host:port", "http://host:port", "socks5://user:pass@host:port", and the
+    /// Windows Internet Settings forms ("http=host:port;https=host:port").
+    /// Falls back to HTTP when no scheme is given.
+    pub fn parse_proxy_string(raw: &str) -> Option<UpstreamProxy> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        // Windows Internet Settings can be "http=host:port;https=host:port".
+        let mut s = raw.to_string();
+        if raw.contains('=') && !raw.contains("://") {
+            let mut chosen: Option<String> = None;
+            for part in raw.split(';') {
+                if let Some((k, v)) = part.split_once('=') {
+                    if matches!(k.trim(), "https" | "http" | "socks" | "socks5") && v.trim().contains(':') {
+                        chosen = Some(v.trim().to_string());
+                    }
+                }
+            }
+            s = chosen?;
+        }
+        let (kind, host_port) = if let Some(r) = s.strip_prefix("socks5://") {
+            ("socks5", r)
+        } else if let Some(r) = s.strip_prefix("socks4://") {
+            ("socks5", r)
+        } else if let Some(r) = s.strip_prefix("http://") {
+            ("http", r)
+        } else if let Some(r) = s.strip_prefix("https://") {
+            ("https", r)
+        } else {
+            ("http", s.as_str())
+        };
+        let (auth, hp) = match host_port.rsplit_once('@') {
+            Some((a, h)) => (a.to_string(), h),
+            None => (String::new(), host_port),
+        };
+        let (username, password) = match auth.split_once(':') {
+            Some((u, pw)) => (u.to_string(), pw.to_string()),
+            None => (auth.clone(), String::new()),
+        };
+        let (host, port_s) = hp.rsplit_once(':')?;
+        let port: u16 = port_s.parse().ok()?;
+        if host.trim().is_empty() {
+            return None;
+        }
+        Some(UpstreamProxy {
+            kind: kind.into(),
+            host: host.trim().to_string(),
+            port,
+            username,
+            password,
+        })
+    }
+}
+
+fn default_network_mode() -> String {
+    "direct".into()
+}
+
+fn default_upstream_kind() -> String {
+    "socks5".into()
 }
 
 fn default_true() -> bool {
     true
 }
 
+/// The OS proxy (Windows Internet Settings), if enabled — read on demand.
+pub fn system_proxy() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        return read_windows_proxy();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // macOS/Linux honour the environment, like Chromium's default does.
+        for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            if let Ok(v) = std::env::var(k) {
+                if !v.trim().is_empty() {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_proxy() -> Option<String> {
+    // `reg query` over an extra crate: one read per launch needs no dependency.
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            "ProxyEnable",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // "0x1" means on.
+    if !text.contains("0x1") {
+        return None;
+    }
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            "ProxyServer",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Last token on the REG_SZ line is the value: "host:port" or "http=...;https=...".
+    for line in text.lines() {
+        if line.contains("ProxyServer") && line.contains("REG_SZ") {
+            let val = line.split_whitespace().last()?.to_string();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
 fn default_theme() -> String {
     "dark".into()
+}
+
+fn default_language() -> String {
+    "en".into()
 }
 
 fn default_minimize_to_tray() -> bool {
@@ -70,7 +286,8 @@ fn default_api_enabled() -> bool {
 }
 
 fn default_api_port() -> u16 {
-    40325
+    // forxybrowser: 40325 与 BifrostBrowser 的本地 API 冲突，默认 40326
+    40326
 }
 
 pub fn load() -> Result<Settings> {
@@ -79,6 +296,7 @@ pub fn load() -> Result<Settings> {
         return Ok(Settings {
             browser_path: None,
             theme: default_theme(),
+            language: default_language(),
             geo_checker: Some("ip-api.com".into()),
             screen_resolution_mode: Some("fingerprint".into()),
             helper_enabled: default_true(),
@@ -90,6 +308,12 @@ pub fn load() -> Result<Settings> {
             api_enabled: default_api_enabled(),
             api_port: default_api_port(),
             api_secret: String::new(),
+            api_log_enabled: default_true(),
+            first_screen_enabled: default_true(),
+            ip_quality_key: String::new(),
+            network_mode: default_network_mode(),
+            network_proxy: None,
+            ai_gateway: None,
         });
     }
     let body = fs::read_to_string(&path)?;

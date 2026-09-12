@@ -450,3 +450,99 @@ fn ensure_schema(conn: &rusqlite::Connection) -> Result<()> {
     )?;
     Ok(())
 }
+
+/// Replace the whole cookie store with the given list (clear + import).
+/// Only safe while the profile is stopped. Used to mirror the bound account
+/// snapshot into the Chromium DB so a plain launch picks the same set up.
+pub fn replace(profile_id: &str, cookies: &[Cookie]) -> Result<usize> {
+    let udd = profile::user_data_dir(profile_id)?;
+    let path = cookies_db_path(&udd);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let crypt = Crypt::open(&udd)?;
+    let conn = rusqlite::Connection::open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    ensure_schema(&conn)?;
+    let now = now_chromium();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("DELETE FROM cookies;")?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO cookies (\
+             creation_utc, host_key, top_frame_site_key, name, value, encrypted_value, \
+             path, expires_utc, is_secure, is_httponly, last_access_utc, has_expires, \
+             is_persistent, priority, samesite, source_scheme, source_port, \
+             last_update_utc, source_type, has_cross_site_ancestor) \
+             VALUES (?1, ?2, '', ?3, '', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, 0, 1)",
+        )?;
+        for c in cookies {
+            let enc = crypt.encrypt(&c.domain, &c.value);
+            let has_expires = c.expires.is_some();
+            let expires_utc = c.expires.map(unix_to_chromium).unwrap_or(0);
+            let source_scheme = if c.secure { 2 } else { 1 };
+            let source_port = if c.secure { 443 } else { 80 };
+            stmt.execute(rusqlite::params![
+                now,
+                c.domain,
+                c.name,
+                enc,
+                c.path,
+                expires_utc,
+                c.secure as i64,
+                c.http_only as i64,
+                now,
+                has_expires as i64,
+                has_expires as i64,
+                samesite_from_str(c.same_site.as_deref()),
+                source_scheme,
+                source_port,
+                now,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(cookies.len())
+}
+
+// ---- Bound account cookie snapshot ----
+//
+// "Account cookies" are the cookies the operator binds to a profile (account
+// management). They live in `<udd>/account_cookies.json` so the launcher can
+// re-inject them on every launch — even session cookies, which Chromium drops
+// when the process exits. The snapshot is authoritative for the UI editor;
+// the Chromium SQLite DB is a secondary mirror (written when stopped, and
+// seeded into the snapshot on first read).
+
+/// Path to the bound account-cookie snapshot.
+pub fn account_path(profile_id: &str) -> Result<PathBuf> {
+    Ok(profile::user_data_dir(profile_id)?.join("account_cookies.json"))
+}
+
+/// The bound list: the snapshot when present, otherwise seed it from the
+/// profile's current SQLite cookies (so a first open adopts existing state).
+pub fn account_list(profile_id: &str) -> Result<Vec<Cookie>> {
+    let path = account_path(profile_id)?;
+    if path.exists() {
+        let body = std::fs::read_to_string(&path)
+            .with_context(|| format!("read {}", path.display()))?;
+        return serde_json::from_str(&body).context("parse account_cookies.json");
+    }
+    let list = export(profile_id)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let _ = std::fs::write(&path, serde_json::to_string_pretty(&list)?);
+    Ok(list)
+}
+
+/// Persist the bound list to the snapshot. The caller decides whether to also
+/// touch the Chromium DB (only safe while the profile is stopped).
+pub fn account_save(profile_id: &str, cookies: &[Cookie]) -> Result<usize> {
+    let path = account_path(profile_id)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(cookies)?)?;
+    Ok(cookies.len())
+}

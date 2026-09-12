@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { ProxyEntry, ProxyTestSnapshot } from '../model/types'
-import { proxyFullTest, proxyLastTest, proxyList, proxyDelete, proxySave, proxyBulkImport } from '../model/api';
+import { proxyFullTest, proxyFullTestChain, proxyLastTest, proxyList, proxyDelete, proxySave, proxyBulkImport } from '../model/api';
+import { resolveUpstream } from './upstream';
 import { profileBindProxy, profileList } from '../../profile/model/api';
 import { toast } from '../../../shared/lib/toast';
 import { clip } from '../../../shared/lib/clipboard';
@@ -97,7 +98,8 @@ export const useProxy = create<ProxyStore>((set, get) => ({
     testProxy: async (p: ProxyEntry) => {
         set({ proxyTesting: { ...get().proxyTesting, [p.id]: true } });
         try {
-            const snap = await proxyFullTest(p);
+            const up = p.use_upstream ? await resolveUpstream() : null;
+            const snap = up ? await proxyFullTestChain(p, up) : await proxyFullTest(p);
             set({ snapshots: { ...get().snapshots, [p.id]: snap } });
             // Refresh: backend may have just populated the country tag.
             get().reload();

@@ -5,3 +5,6 @@ dist/
 ui-kit/dist/
 ui-kit/node_modules/
 /src-tauri/target
+
+# 品牌图标备份（回滚用，不入库）
+src-tauri/icons-backup-shardx/

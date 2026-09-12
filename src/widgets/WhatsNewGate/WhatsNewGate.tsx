@@ -4,7 +4,8 @@ import { useNav } from "../../shared/model/navigation";
 
 const SEEN_KEY = "shardx-patchlog-seen-version";
 
-/** Opens the patch log on the first run after an update. Renders nothing. */
+/** After a version bump, drop the operator on Settings, where the update
+ *  check now lives. Renders nothing. */
 export function WhatsNewGate() {
   const setSection = useNav((s) => s.setSection);
 
@@ -24,7 +25,7 @@ export function WhatsNewGate() {
       // leave the operator on the profile list.
       localStorage.setItem(SEEN_KEY, version);
       if (seen && seen !== version) {
-        setSection("patchlog");
+        setSection("settings");
       }
     })();
     return () => { cancelled = true; };

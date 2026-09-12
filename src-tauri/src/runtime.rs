@@ -72,7 +72,7 @@ pub fn host_spec() -> Option<PlatformSpec> {
 pub fn runtime_dir() -> Result<PathBuf> {
     Ok(dirs::data_dir()
         .context("platform data dir not available")?
-        .join("shardx-launcher")
+        .join("forxybrowser")
         .join("runtime"))
 }
 
@@ -588,7 +588,7 @@ pub async fn runtime_install(window: Window, force: bool) -> Result<RuntimeStatu
     // Refused rather than installed: this build could not configure it.
     if engine_needs_newer_launcher(&manifest) {
         return Err(format!(
-            "This engine build needs ShardX Launcher {} or newer — you are on {}. Update the launcher first.",
+            "This engine build needs forxybrowser {} or newer — you are on {}. Update the launcher first.",
             manifest.min_launcher_version.as_deref().unwrap_or("?"),
             launcher_version(),
         ));
@@ -979,7 +979,7 @@ pub async fn launcher_update_check(app: tauri::AppHandle) -> Result<LauncherVers
 
     let url = format!("https://api.github.com/repos/{LAUNCHER_RELEASE_REPO}/releases/latest");
     let client = match reqwest::Client::builder()
-        .user_agent(format!("shardx-launcher/{current}"))
+        .user_agent(format!("forxybrowser/{current}"))
         .build()
     {
         Ok(c) => c,

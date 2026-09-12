@@ -79,7 +79,7 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-fn path_for(id: &str) -> Result<PathBuf> {
+pub(crate) fn path_for(id: &str) -> Result<PathBuf> {
     if id.contains(['/', '\\', '.']) {
         anyhow::bail!("invalid profile id");
     }

@@ -22,7 +22,7 @@ export function FingerprintsPage() {
       </div>
       <p className="m-0 mb-3.5 text-paragraph-xs text-text-soft-400">
         These FingerprintConfig snapshots populate the <strong>GPU</strong> select in the profile editor.
-        Import your own from any working ShardX profile JSON to expand the list.
+        Import your own from any working forxybrowser profile JSON to expand the list.
       </p>
       <FingerprintLibrary />
       {importerOpen && (

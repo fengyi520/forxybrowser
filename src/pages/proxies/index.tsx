@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { Topbar } from "../../shared/ui/Topbar";
+import { useT } from "../../shared/i18n";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
 import { useProxy } from "../../entities/proxy";
 import { storeBus } from "../../shared/lib/storeBus";
@@ -8,6 +9,7 @@ import { ProxyTable } from "../../widgets/ProxyTable/ProxyTable";
 import { ProxyToolbar } from "../../widgets/ProxyTable/ProxyToolbar";
 
 export function ProxiesPage() {
+  const t = useT();
   const init = useProxy((s) => s.init);
   const reload = useProxy((s) => s.reload);
   const search = useProxy((s) => s.search);
@@ -30,7 +32,7 @@ export function ProxiesPage() {
     <section className="flex flex-col">
       <Topbar crumbs={["Workspace", "Proxies"]} search={search} onSearch={setSearch} />
       <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">Proxies</h1>
+        <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Proxies")}</h1>
         <ProxyToolbar />
       </div>
       <ProxyTable />

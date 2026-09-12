@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import {
   syncStatus, syncSetPaused, syncArrange, syncStop, syncSetExcluded,
-  syncClosePanel, type SyncStatus, type SyncLayout,
+  syncTabsEnabled, syncSetTabs, syncClosePanel, type SyncStatus, type SyncLayout,
 } from "../../entities/profile/model/api";
 import { PlayIcon, PauseIcon, SyncIcon, StopIcon } from "../../shared/icons";
 import { dragWindowOnMouseDown } from "../../shared/lib/dragWindow";
+import { useT } from "../../shared/i18n";
 
 /**
  * One floating control surface for the whole group. Every window is equal —
  * whichever the operator works in is the one driving — so nothing is per-window.
  */
 export function SyncPanel({ group }: { group: string }) {
+  const t = useT();
   const [status, setStatus] = useState<SyncStatus | null>(null);
+  const [tabsOn, setTabsOn] = useState(false);
   const [busy, setBusy] = useState(false);
   // Must survive the second before the first browser connects, and go once
   // they are all gone.
@@ -29,6 +32,7 @@ export function SyncPanel({ group }: { group: string }) {
       } catch { /* the group may not exist yet */ }
     };
     void tick();
+    void syncTabsEnabled(group).then((on) => alive && setTabsOn(on)).catch(() => {});
     const id = setInterval(tick, 1000);
     return () => { alive = false; clearInterval(id); };
   }, [group]);
@@ -76,6 +80,23 @@ export function SyncPanel({ group }: { group: string }) {
             {l}
           </button>
         ))}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2 px-3 pb-2">
+        <button type="button" disabled={busy}
+                onClick={() => {
+                  const next = !tabsOn;
+                  setTabsOn(next);
+                  void syncSetTabs(group, next).catch(() => setTabsOn(!next));
+                }}
+                title={t("Open pages in every window of the group at once")}
+                className={`flex-1 rounded-6 py-1 text-paragraph-xs ring-1 ring-inset transition-colors ${
+                  tabsOn
+                    ? "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24"
+                    : "text-text-sub-600 ring-stroke-soft-200 hover:bg-bg-weak-50"
+                }`}>
+          {t("Sync tabs")}: {tabsOn ? t("on") : t("off")}
+        </button>
       </div>
 
       {/* Chips, not rows: twelve rows is a scrollbar, and twelve is an

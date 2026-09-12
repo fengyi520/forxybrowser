@@ -51,7 +51,7 @@ function Editor({ initial, folders, onClose }: {
         />
         <p className="m-0 text-paragraph-xs text-text-soft-400">
           Appears in the bookmarks bar of every profile in that folder, in a folder
-          called <strong>ShardX</strong>, from their next launch. The operator's own
+          called <strong>forxybrowser</strong>, from their next launch. The operator's own
           bookmarks are left alone.
         </p>
       </div>

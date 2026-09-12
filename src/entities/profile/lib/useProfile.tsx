@@ -26,6 +26,10 @@ const loadFolderRegistry = (): string[] => {
 
 export type QuickEditTarget = { kind: "proxy" | "notes"; profile: ProfileMeta };
 export type FolderModalTarget = { profileId: string | null };
+/** Cookie editor target — account cookies bound to this profile's window. */
+export type CookieEditorTarget = { profile: ProfileMeta };
+/** Cookies robot settings dialog target. */
+export type RobotDialogTarget = { profile: ProfileMeta };
 
 /** Narrows the list beyond the folder tab and the search box. */
 export type ProfileFilters = {
@@ -67,6 +71,8 @@ export type ProfileStore = {
   dropTarget: string | null;
   templatePickerOpen: boolean;
   quickEdit: QuickEditTarget | null;
+  cookieEditor: CookieEditorTarget | null;
+  robotDialog: RobotDialogTarget | null;
   filters: ProfileFilters;
   /// Row the last plain click landed on; a shift-click selects the run from it.
   anchorId: string | null;
@@ -81,6 +87,8 @@ export type ProfileStore = {
   setDropTarget: (target: string | null) => void;
   setTemplatePickerOpen: (open: boolean) => void;
   setQuickEdit: (target: QuickEditTarget | null) => void;
+  setCookieEditor: (target: CookieEditorTarget | null) => void;
+  setRobotDialog: (target: RobotDialogTarget | null) => void;
   setFolderModal: (target: FolderModalTarget | null) => void;
   setFilters: (f: Partial<ProfileFilters>) => void;
   clearFilters: () => void;
@@ -142,6 +150,8 @@ export const useProfile = create<ProfileStore>((set, get) => ({
   dropTarget: null,
   templatePickerOpen: false,
   quickEdit: null,
+  cookieEditor: null,
+  robotDialog: null,
   filters: emptyFilters(),
   anchorId: null,
 
@@ -203,6 +213,8 @@ export const useProfile = create<ProfileStore>((set, get) => ({
   setDropTarget: (dropTarget) => set({ dropTarget }),
   setTemplatePickerOpen: (templatePickerOpen) => set({ templatePickerOpen }),
   setQuickEdit: (quickEdit) => set({ quickEdit }),
+  setCookieEditor: (cookieEditor) => set({ cookieEditor }),
+  setRobotDialog: (robotDialog) => set({ robotDialog }),
   setFolderModal: (folderModal) => set({ folderModal }),
   setFilters: (f) => set({ filters: { ...get().filters, ...f } }),
   clearFilters: () => set({ filters: emptyFilters() }),

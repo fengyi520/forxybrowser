@@ -1,22 +1,27 @@
-// ShardX Launcher — Tauri backend.
+// forxybrowser — Tauri backend.
 
 mod profile_icon;
 mod api;
 mod bookmarks;
+mod chain;
+mod cdp_min;
 mod cookies;
 mod extensions;
 mod fingerprints;
 mod launch;
 mod mcp_setup;
 mod migrate;
+mod openai_api;
 mod process;
 mod profile;
 mod proxy;
 mod psapi;
+mod robot;
 mod runtime;
 mod settings;
 mod store;
 mod sync_bus;
+mod sync_tabs;
 mod trash;
 
 use serde_json::Value;
@@ -58,6 +63,40 @@ async fn mcp_download(dir: String) -> Result<String, String> {
         .await
         .map(|p| p.display().to_string())
         .map_err(|e| e.to_string())
+}
+
+
+
+/// Install the MCP server the app ships with, and hand back a ready-to-paste
+/// client config. No network involved: the server comes from the installer's
+/// own resources, and the config already carries this install's API URL and
+/// Bearer token, so there is nothing left to fill in by hand.
+#[tauri::command]
+fn mcp_install(app: tauri::AppHandle) -> Result<Value, String> {
+    let dir = store::config_root().map_err(|e| e.to_string())?;
+    let path = mcp_setup::install_builtin(&app, &dir).map_err(|e| e.to_string())?;
+    let s = settings::ensure_secret().map_err(|e| e.to_string())?;
+    let token = api::long_lived_token(&s.api_secret)?;
+
+    // MCP clients want a plain path; a Windows one arrives with backslashes.
+    let entry = path.join("index.js").display().to_string().replace('\\', "/");
+    let config = serde_json::json!({
+        "mcpServers": {
+            "forxybrowser": {
+                "command": "node",
+                "args": [entry],
+                "env": {
+                    "SHARDX_API": format!("http://127.0.0.1:{}", s.api_port),
+                    "SHARDX_TOKEN": token,
+                }
+            }
+        }
+    });
+
+    Ok(serde_json::json!({
+        "path": path.display().to_string(),
+        "config": serde_json::to_string_pretty(&config).unwrap_or_default(),
+    }))
 }
 
 // ---- Profiles ----
@@ -881,6 +920,16 @@ async fn proxy_full_test(entry: proxy::ProxyEntry) -> Result<proxy::TestSnapshot
 }
 
 #[tauri::command]
+async fn proxy_full_test_chain(
+    entry: proxy::ProxyEntry,
+    upstream: settings::UpstreamProxy,
+) -> Result<proxy::TestSnapshot, String> {
+    proxy::full_test_chain(&entry, &upstream)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn proxy_history(id: String) -> Result<Vec<proxy::TestSnapshot>, String> {
     proxy::history(&id).map_err(|e| e.to_string())
 }
@@ -912,6 +961,13 @@ fn proxy_bulk_parse(text: String, kind: String) -> Vec<proxy::ProxyEntry> {
     proxy::parse_bulk(&text, default_kind)
 }
 
+
+/// AI-assisted recognition: free-form paste → structured proxy entries, using
+/// the AI gateway configured in Settings → AI Gateway.
+#[tauri::command]
+async fn proxy_ai_parse(text: String) -> Result<Vec<proxy::ProxyEntry>, String> {
+    proxy::ai_parse(&text).await
+}
 /// Persist pre-tested proxies (bulk dialog).
 #[tauri::command]
 fn proxy_bulk_save(entries: Vec<proxy::ProxyEntry>) -> Result<usize, String> {
@@ -921,17 +977,40 @@ fn proxy_bulk_save(entries: Vec<proxy::ProxyEntry>) -> Result<usize, String> {
 // ---- Launcher ----
 
 #[tauri::command]
-async fn launch(profile_id: String) -> Result<u32, String> {
-    // UI launches: no CDP, headed. The bus goes along even with no group so the
-    // page helper has somewhere to report.
+async fn launch(profile_id: String, headless: Option<bool>) -> Result<u32, String> {
+    // UI launches keep CDP on so cookie edits hot-apply to a live window;
+    // CDP listens on 127.0.0.1 only. The bus goes along even with no group so
+    // the page helper has somewhere to report.
     if migrate::in_progress() {
         return Err("profiles are being moved — try again when that finishes".into());
     }
     let b = bus().await?;
-    launch::launch_profile_synced(&profile_id, false, false, None, b.port, &b.token)
-        .await
-        .map(|o| o.pid)
-        .map_err(|e| e.to_string())
+    let outcome = launch::launch_profile_synced(
+        &profile_id,
+        true,
+        headless.unwrap_or(false),
+        None,
+        b.port,
+        &b.token,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Re-inject the bound account cookies right after the browser is up, so
+    // session cookies (which Chromium drops on exit) come back too.
+    if let Ok(list) = cookies::account_list(&profile_id) {
+        if !list.is_empty() {
+            let _ = cdp_min::network_set_cookies(&profile_id, &list).await;
+        }
+    }
+
+    // Cookies robot: auto-run under this window when enabled in settings.
+    if let Ok(cfg) = robot::load(&profile_id) {
+        if cfg.enabled {
+            let _ = robot::start(&profile_id);
+        }
+    }
+    Ok(outcome.pid)
 }
 
 // ---- Window synchronisation ----
@@ -963,7 +1042,7 @@ fn open_sync_panel(app: &tauri::AppHandle, group: &str) {
     }
     let url = format!("index.html#/?syncPanel={group}");
     let built = WebviewWindowBuilder::new(app, "sync-panel", WebviewUrl::App(url.into()))
-        .title("ShardX Sync")
+        .title("forxybrowser Sync")
         .inner_size(360.0, 168.0)
         .resizable(true)
         .min_inner_size(280.0, 120.0)
@@ -991,10 +1070,20 @@ async fn sync_launch(
     let b = bus().await?;
 
     let mut failed: Vec<String> = Vec::new();
+    let mut members: Vec<sync_tabs::TabMember> = Vec::new();
     for id in &profile_ids {
-        if let Err(e) = launch::launch_profile_synced(
-            id, false, false, Some(&group), b.port, &b.token).await {
-            failed.push(format!("{id}: {e}"));
+        // CDP on: the tab mirror watches each member over its own socket.
+        match launch::launch_profile_synced(
+            id, true, false, Some(&group), b.port, &b.token).await {
+            Ok(o) => {
+                if let Some(cdp) = o.cdp {
+                    members.push(sync_tabs::TabMember {
+                        profile: id.clone(),
+                        ws: cdp.web_socket_debugger_url,
+                    });
+                }
+            }
+            Err(e) => failed.push(format!("{id}: {e}")),
         }
     }
     if failed.len() == profile_ids.len() {
@@ -1005,6 +1094,9 @@ async fn sync_launch(
         eprintln!("[launcher] sync group '{group}': {} failed — {}",
                   failed.len(), failed.join("; "));
     }
+    if members.len() >= 2 {
+        sync_tabs::attach(&group, members);
+    }
     open_sync_panel(&app, &group);
     Ok(group)
 }
@@ -1012,6 +1104,25 @@ async fn sync_launch(
 #[tauri::command]
 async fn sync_status(group: String) -> Result<sync_bus::GroupStatus, String> {
     Ok(bus().await?.status(&group))
+}
+
+/// Every live sync group — the sync page's overview.
+#[tauri::command]
+async fn sync_groups() -> Result<Vec<sync_bus::GroupStatus>, String> {
+    Ok(bus().await?.groups())
+}
+
+/// Mirrors pages opened in any member to all others (Settings per group).
+#[tauri::command]
+async fn sync_set_tabs(group: String, enabled: bool) -> Result<(), String> {
+    sync_tabs::set_enabled(&group, enabled);
+    Ok(())
+}
+
+/// Whether the group's tab mirror is on right now.
+#[tauri::command]
+async fn sync_tabs_enabled(group: String) -> Result<bool, String> {
+    Ok(sync_tabs::is_enabled(&group))
 }
 
 #[tauri::command]
@@ -1048,6 +1159,7 @@ async fn sync_arrange(
 /// Asks every window in the group to close; the panel goes with them.
 #[tauri::command]
 async fn sync_stop(group: String) -> Result<(), String> {
+    sync_tabs::detach(&group);
     bus().await?.stop(&group);
     Ok(())
 }
@@ -1190,11 +1302,122 @@ fn cookies_import(profile_id: String, cookies: Vec<cookies::Cookie>) -> Result<u
     cookies::import(&profile_id, &cookies).map_err(|e| e.to_string())
 }
 
+/// Live view of a profile's cookies: the running browser when it is up,
+/// otherwise the bound account snapshot (seeded from the Chromium DB on first
+/// read).
+#[tauri::command]
+async fn cookies_list(profile_id: String) -> Result<Vec<cookies::Cookie>, String> {
+    if is_profile_running(&profile_id) {
+        match cdp_min::network_get_cookies(&profile_id).await {
+            Ok(list) => Ok(list),
+            // A browser launched by an older build without CDP: fall back to
+            // the snapshot instead of failing the editor.
+            Err(_) => cookies::account_list(&profile_id).map_err(|e| e.to_string()),
+        }
+    } else {
+        cookies::account_list(&profile_id).map_err(|e| e.to_string())
+    }
+}
+
+/// Save the bound account cookies for a profile. Always persists the snapshot
+/// (authoritative); while the window is running it hot-applies through CDP so
+/// the change shows immediately, and when stopped it mirrors into the Chromium
+/// DB so a plain launch picks the same set up.
+#[tauri::command]
+async fn cookies_save_runtime(
+    profile_id: String,
+    cookies: Vec<cookies::Cookie>,
+) -> Result<usize, String> {
+    let n = cookies::account_save(&profile_id, &cookies).map_err(|e| e.to_string())?;
+    if is_profile_running(&profile_id) {
+        cdp_min::network_set_cookies(&profile_id, &cookies)
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        cookies::replace(&profile_id, &cookies).map_err(|e| e.to_string())?;
+    }
+    Ok(n)
+}
+
+/// Remove cookies from the bound list and, when running, from the live window.
+#[tauri::command]
+async fn cookies_delete(
+    profile_id: String,
+    cookies: Vec<cookies::Cookie>,
+) -> Result<usize, String> {
+    let current = cookies::account_list(&profile_id).unwrap_or_default();
+    let removed: Vec<cookies::Cookie> = cookies
+        .iter()
+        .filter(|del| {
+            current.iter().any(|c| {
+                c.name == del.name && c.domain == del.domain && c.path == del.path
+            })
+        })
+        .cloned()
+        .collect();
+    let keep: Vec<cookies::Cookie> = current
+        .into_iter()
+        .filter(|c| {
+            !cookies.iter().any(|del| {
+                del.name == c.name && del.domain == c.domain && del.path == c.path
+            })
+        })
+        .collect();
+    cookies::account_save(&profile_id, &keep).map_err(|e| e.to_string())?;
+    if is_profile_running(&profile_id) {
+        cdp_min::network_delete_cookies(&profile_id, &removed)
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        cookies::replace(&profile_id, &keep).map_err(|e| e.to_string())?;
+    }
+    Ok(removed.len())
+}
+
+// ---- Cookies robot ----
+
+#[tauri::command]
+fn robot_config_get(profile_id: String) -> Result<robot::RobotConfig, String> {
+    robot::load(&profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn robot_config_save(profile_id: String, config: robot::RobotConfig) -> Result<(), String> {
+    robot::save(&profile_id, &config).map_err(|e| e.to_string())
+}
+
+/// Start the browsing robot now for this profile. Idempotent.
+#[tauri::command]
+fn robot_start(profile_id: String) -> Result<bool, String> {
+    robot::start(&profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn robot_stop(profile_id: String) -> Result<bool, String> {
+    Ok(robot::stop(&profile_id))
+}
+
+#[tauri::command]
+fn robot_running(profile_id: String) -> Result<bool, String> {
+    Ok(robot::is_running(&profile_id))
+}
+
+#[tauri::command]
+fn robot_running_all() -> Result<Vec<String>, String> {
+    Ok(robot::running_ids())
+}
+
 // ---- Settings ----
 
 #[tauri::command]
 fn settings_get() -> Result<settings::Settings, String> {
     settings::load().map_err(|e| e.to_string())
+}
+
+/// The OS-level proxy right now (Settings → Network shows it live).
+#[tauri::command]
+fn system_proxy_detect() -> Option<String> {
+    settings::system_proxy()
 }
 
 #[tauri::command]
@@ -1206,7 +1429,18 @@ fn settings_save(mut value: settings::Settings) -> Result<(), String> {
         if value.api_secret.is_empty() {
             value.api_secret = cur.api_secret;
         }
+        // The gateway key round-trips masked in the UI: empty means "keep".
+        if let Some(gw) = value.ai_gateway.as_mut() {
+            if gw.api_key.is_empty() {
+                if let Some(cur_gw) = cur.ai_gateway.as_ref() {
+                    gw.api_key = cur_gw.api_key.clone();
+                }
+            }
+        }
     }
+    // Live-swap the API log runtime switch so the very next request honours
+    // the new choice — no app restart needed.
+    crate::api::set_log_enabled(value.api_log_enabled);
     settings::save(&value).map_err(|e| e.to_string())
 }
 
@@ -1556,14 +1790,20 @@ pub fn run() {
             proxy_check_udp,
             proxy_geo,
             proxy_full_test,
+            proxy_full_test_chain,
             proxy_history,
             proxy_last_test,
             proxy_bulk_import,
             proxy_bulk_parse,
+            proxy_ai_parse,
             proxy_bulk_save,
             launch,
             settings_get,
             settings_save,
+            system_proxy_detect,
+            sync_groups,
+            sync_set_tabs,
+            sync_tabs_enabled,
             api_info,
             api_regenerate_token,
             ps_get_key,
@@ -1588,13 +1828,28 @@ pub fn run() {
             cookies_export,
             cookies_export_to_file,
             cookies_import,
+            cookies_list,
+            cookies_save_runtime,
+            cookies_delete,
+            robot_config_get,
+            robot_config_save,
+            robot_start,
+            robot_stop,
+            robot_running,
+            robot_running_all,
             mcp_download,
+            mcp_install,
             runtime::runtime_status,
             runtime::runtime_install,
             runtime::launcher_update_check,
         ])
         .setup(|app| {
             let _ = APP_HANDLE.set(app.handle().clone());
+
+            // Carry over anything left in the pre-rebrand config dir before a
+            // single command can read those folders. Idempotent, and skips
+            // anything the user already has here.
+            store::adopt_legacy_dir();
 
             {
                 use tauri::menu::{Menu, MenuItem};
@@ -1605,7 +1860,7 @@ pub fn run() {
                 if let Some(icon) = app.default_window_icon().cloned() {
                     TrayIconBuilder::with_id("main")
                         .icon(icon)
-                        .tooltip("ShardX Launcher")
+                        .tooltip("forxybrowser")
                         .menu(&menu)
                         .show_menu_on_left_click(false)
                         .on_menu_event(|app, e| match e.id.as_ref() {
