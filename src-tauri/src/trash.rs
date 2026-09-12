@@ -221,6 +221,7 @@ pub fn restore(id: &str) -> Result<profile::ProfileMeta> {
             .unwrap_or("")
             .to_string(),
         proxy_id: stored.meta.proxy_id.clone(),
+        engine_id: stored.meta.engine_id.clone(),
         last_launched_at: stored.meta.last_launched_at.clone(),
         created_at: stored.meta.created_at.clone(),
         pinned: stored.meta.pinned,

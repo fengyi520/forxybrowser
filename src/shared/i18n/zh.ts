@@ -781,4 +781,13 @@ export const zh: Record<string, string> = {
   "Open release page": "打开发布页",
   "You are on the latest version.": "已是最新版本。",
   "Could not read the release feed.": "无法读取发布信息。",
+
+  // ---- Network chain card (Browsers page) ----
+  "Network chain": "网络链路",
+  "Local network": "本地网络",
+  "Browser proxy": "浏览器代理",
+  "Target site": "目标网站",
+  "Custom proxy is not configured yet — windows connect directly.": "自定义代理尚未配置——窗口将直连。",
+  "Profiles with a bound proxy take over: Local network → Browser proxy → Target site; with chaining, the network environment becomes a hop before it.":
+    "绑定代理的账号会改为：本地网络 → 浏览器代理 → 目标网站；开启链式后，网络环境会成为前置一跳。",
 };

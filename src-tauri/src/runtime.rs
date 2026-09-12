@@ -225,10 +225,54 @@ pub fn runtime_dir() -> Result<PathBuf> {
         .join("forxybrowser")
         .join("runtime"))
 }
-/// Path to the chrome binary inside the default engine's extracted runtime.
+/// Resolve an engine spec by id: builtin first, then any archive-key layout
+/// this platform knows how to run. Remote-discovered engines keep working even
+/// after a manifest miss.
+pub fn spec_by_id(id: &str) -> Option<EngineSpec> {
+    if let Some(s) = builtin_engines().into_iter().find(|s| s.id == id) {
+        return Some(s);
+    }
+    engine_from_key(&format!("{id}.zip"))
+}
+
+/// Every engine this host knows about without touching the network: the
+/// builtin specs plus ids recorded in the local manifest.
+fn known_host_engines() -> Vec<EngineSpec> {
+    let mut out = builtin_engines();
+    let m = load_manifest();
+    for id in m.engines.keys() {
+        if let Some(spec) = spec_by_id(id) {
+            if !out.iter().any(|s| s.id == spec.id) {
+                out.push(spec);
+            }
+        }
+    }
+    out
+}
+
+/// The engine new windows launch with: the one picked in the Engines page when
+/// it is installed; otherwise the first installed engine; otherwise the
+/// platform default. A pick that points at a removed engine falls through.
+pub fn active_engine_spec() -> Option<EngineSpec> {
+    if let Ok(s) = crate::settings::load() {
+        if let Some(id) = s.engine_id.as_deref() {
+            if let Some(spec) = spec_by_id(id) {
+                if installed_binary(&spec) {
+                    return Some(spec);
+                }
+            }
+        }
+    }
+    known_host_engines()
+        .into_iter()
+        .find(|s| installed_binary(s))
+        .or_else(default_engine_spec)
+}
+
+/// Path to the chrome binary inside the engine used for launching.
 /// Kept as a back-compat alias for launch/status code that predates multi-engine.
 pub fn binary_path() -> Result<PathBuf> {
-    let Some(spec) = default_engine_spec() else {
+    let Some(spec) = active_engine_spec() else {
         anyhow::bail!("no browser engine archive published for this platform")
     };
     engine_binary(&spec)
@@ -312,6 +356,8 @@ pub struct EngineStatus {
     pub remote_version: Option<String>,
     pub engine_build: Option<String>,
     pub needs_newer_launcher: bool,
+    /// True when this engine is the one new windows launch with.
+    pub current: bool,
 }
 
 /// Chromium version of the engine actually on disk (ground truth), read from
@@ -735,6 +781,7 @@ fn engine_status_for(local: &Manifest, remote: &RemoteManifest, spec: &EngineSpe
         remote_version: remote.chromium_version.clone(),
         engine_build: remote.engine_build.clone(),
         needs_newer_launcher,
+        current: false,
     }
 }
 
@@ -744,10 +791,34 @@ pub async fn runtime_engines() -> Result<Vec<EngineStatus>, String> {
     let local = load_manifest();
     let remote = fetch_manifest().await;
     let engines = host_engines(&remote);
-    Ok(engines
+    let mut list: Vec<EngineStatus> = engines
         .iter()
         .map(|s| engine_status_for(&local, &remote, s))
-        .collect())
+        .collect();
+    let active_id = active_engine_spec().map(|s| s.id);
+    for st in &mut list {
+        st.current = active_id.as_deref() == Some(st.id.as_str());
+    }
+    Ok(list)
+}
+
+/// Pick which installed engine new windows launch with. `None` resets to the
+/// platform default. Only installed engines can be selected; returns the
+/// refreshed engine list.
+#[tauri::command]
+pub async fn runtime_set_engine(engine_id: Option<String>) -> Result<Vec<EngineStatus>, String> {
+    if let Some(id) = engine_id.as_deref() {
+        let spec = spec_by_id(id).ok_or_else(|| format!("unknown engine: {id}"))?;
+        if !installed_binary(&spec) {
+            return Err(format!(
+                "\u{5f15}\u{64ce} {id} \u{5c1a}\u{672a}\u{5b89}\u{88c5}\u{ff0c}\u{65e0}\u{6cd5}\u{8bbe}\u{4e3a}\u{9ed8}\u{8ba4}"
+            ));
+        }
+    }
+    let mut s = crate::settings::load().map_err(|e| e.to_string())?;
+    s.engine_id = engine_id;
+    crate::settings::save(&s).map_err(|e| e.to_string())?;
+    runtime_engines().await
 }
 
 #[tauri::command]
@@ -1212,6 +1283,14 @@ pub async fn runtime_uninstall(engine_id: String) -> Result<RuntimeStatus, Strin
     let mut m = load_manifest();
     // Remove the engine's manifest stamp.
     m.engines.remove(&spec.id);
+    // If the removed engine was the selected launch engine, reset the pick so
+    // the next window does not silently fall back to the platform default.
+    if let Ok(mut s) = crate::settings::load() {
+        if s.engine_id.as_deref() == Some(spec.id.as_str()) {
+            s.engine_id = None;
+            let _ = crate::settings::save(&s);
+        }
+    }
     // The legacy single-engine stamps mirror the default engine only. Clear
     // them when that is the engine being removed.
     if default_engine_spec().as_ref().is_some_and(|d| d.id == spec.id) {

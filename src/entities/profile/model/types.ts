@@ -28,6 +28,8 @@ export type ProfileForm = {
   name: string;
   notes: string;
   proxy_id: string | null;
+  /// Pinned engine id from the Engines page; null = follow the global default.
+  engine_id: string | null;
   /// "" = derive from the name, which is what the browser does on its own.
   color: string;
   /// Extension ids from the library.

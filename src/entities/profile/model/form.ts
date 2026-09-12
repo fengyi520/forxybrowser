@@ -8,6 +8,8 @@ export const defaultForm = (): ProfileForm => ({
   name: "",
   notes: "",
   proxy_id: null,
+  /// null = launch with whichever engine is the global default.
+  engine_id: null,
   color: "",
   extensions: [],
 
@@ -49,6 +51,7 @@ export function fromStored(stored: any): ProfileForm {
   if (!stored) return f;
   f.id = stored?._meta?.id ?? "";
   f.proxy_id = stored?._meta?.proxy_id ?? null;
+  f.engine_id = stored?._meta?.engine_id ?? null;
   f.name = stored?.name ?? "";
   f.notes = stored?.notes ?? "";
   f.color = stored?._meta?.color ?? "";
@@ -97,6 +100,7 @@ export function toStored(f: ProfileForm, lib: FingerprintEntry | null): any {
   base._meta = {
     id: f.id,
     proxy_id: f.proxy_id,
+    engine_id: f.engine_id,
     last_launched_at: null,
     gpu_preset_id: f.gpu_preset_id,
     // Absent, not empty: that is what "derive it" means on disk.

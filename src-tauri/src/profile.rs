@@ -11,6 +11,9 @@ pub struct ProfileMeta {
     pub name: String,
     pub notes: String,
     pub proxy_id: Option<String>,
+    /// Pinned browser engine (id from the Engines page); None = global default.
+    #[serde(default)]
+    pub engine_id: Option<String>,
     pub last_launched_at: Option<String>,
     pub created_at: Option<String>,
     pub pinned: bool,
@@ -47,6 +50,9 @@ pub struct StoredMeta {
     pub id: String,
     #[serde(default)]
     pub proxy_id: Option<String>,
+    /// Pinned engine id (Engines page). None = follow the global default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_id: Option<String>,
     #[serde(default)]
     pub last_launched_at: Option<String>,
     /// "@<unix_secs>" creation marker.
@@ -141,6 +147,7 @@ pub fn list_all() -> Result<Vec<ProfileMeta>> {
             name,
             notes,
             proxy_id: stored.meta.proxy_id,
+            engine_id: stored.meta.engine_id,
             last_launched_at: stored.meta.last_launched_at,
             created_at: stored.meta.created_at,
             pinned: stored.meta.pinned,
@@ -369,6 +376,7 @@ pub fn clone_profile(id: &str) -> Result<ProfileMeta> {
             .unwrap_or("")
             .to_string(),
         proxy_id: src.meta.proxy_id,
+        engine_id: src.meta.engine_id,
         last_launched_at: None,
         created_at: src.meta.created_at,
         pinned: false,

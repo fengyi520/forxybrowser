@@ -77,6 +77,10 @@ pub struct Settings {
     /// The custom upstream proxy, used when `network_mode` == "custom".
     #[serde(default)]
     pub network_proxy: Option<UpstreamProxy>,
+    /// Browser engine new windows launch with (Engines page). None = platform
+    /// default; a pick that is not installed falls back to the default.
+    #[serde(default)]
+    pub engine_id: Option<String>,
 
     // ---- OpenAI-compatible gateway (/v1/chat/completions) ----
     /// When set, the local API serves an OpenAI-compatible endpoint whose
@@ -313,6 +317,7 @@ pub fn load() -> Result<Settings> {
             ip_quality_key: String::new(),
             network_mode: default_network_mode(),
             network_proxy: None,
+            engine_id: None,
             ai_gateway: None,
         });
     }

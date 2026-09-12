@@ -80,6 +80,19 @@ export function EngineManagerCard() {
     void refresh();
   };
 
+  const setEngine = async (engine: RtEngineStatus) => {
+    try {
+      const list = await invoke<RtEngineStatus[]>("runtime_set_engine", {
+        engineId: engine.id,
+      });
+      setEngines(list);
+      toast.ok(`已切换到 ${engine.label}`);
+    } catch (e: any) {
+      const msg = typeof e === "string" ? e : (e?.message ?? String(e));
+      toast.err(msg);
+    }
+  };
+
   if (engines === null) {
     return (
       <div className="text-paragraph-xs text-text-soft-400">
@@ -100,7 +113,7 @@ export function EngineManagerCard() {
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="m-0 text-paragraph-xs text-text-soft-400">
-          引擎不会在打开软件时自动下载。在这里手动下载、更新或删除；多个引擎可以同时安装，之后在启动浏览器时选择使用哪一个。
+          引擎不会在打开软件时自动下载。在这里手动下载、更新或删除；多个引擎可以同时安装，安装后点「设为默认引擎」选择启动时使用的引擎。
         </p>
         <Button
           variant="neutral"
@@ -123,7 +136,14 @@ export function EngineManagerCard() {
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-col">
-                <span className="text-label-xs text-text-strong-950">{engine.label}</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-label-xs text-text-strong-950">{engine.label}</span>
+                  {engine.current && (
+                    <span className="rounded-4 bg-primary-alpha-10 px-1.5 py-0.5 text-label-xs text-primary-base">
+                      当前使用
+                    </span>
+                  )}
+                </div>
                 <span className="text-paragraph-xs text-text-soft-400">
                   {engine.needs_newer_launcher
                     ? "此引擎需要更新软件版本后才能安装"
@@ -158,6 +178,17 @@ export function EngineManagerCard() {
                     onClick={() => void install(engine, true)}
                   >
                     更新
+                  </Button>
+                )}
+                {engine.installed && !engine.current && (
+                  <Button
+                    variant="primary"
+                    mode="stroke"
+                    size="small"
+                    disabled={activeId !== null}
+                    onClick={() => void setEngine(engine)}
+                  >
+                    设为默认引擎
                   </Button>
                 )}
                 {engine.installed && (

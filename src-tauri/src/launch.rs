@@ -36,7 +36,22 @@ pub fn resolve_binary() -> Result<PathBuf> {
     if pb.exists() {
         return Ok(pb);
     }
-    anyhow::bail!("Browser engine not installed yet — open Settings to download, or configure Browser path manually")
+    anyhow::bail!("Browser engine not installed yet — open Engines to download, or configure Browser path manually")
+}
+
+/// Resolve the engine this profile launches with: the profile's pinned engine
+/// when it is installed, otherwise the global default chain (`resolve_binary`).
+pub fn resolve_binary_for(engine_id: Option<&str>) -> Result<PathBuf> {
+    if let Some(id) = engine_id {
+        if let Some(spec) = crate::runtime::spec_by_id(id) {
+            if let Ok(pb) = crate::runtime::engine_binary(&spec) {
+                if pb.exists() {
+                    return Ok(pb);
+                }
+            }
+        }
+    }
+    resolve_binary()
 }
 
 pub async fn launch_profile(
@@ -57,14 +72,15 @@ pub async fn launch_profile_synced(
     bus_port: u16,
     bus_token: &str,
 ) -> Result<LaunchOutcome> {
-    let bin = resolve_binary()?;
+    // Read the profile first: it may pin a specific engine.
+    let stored = profile::load_raw(profile_id)?;
+    let bin = resolve_binary_for(stored.meta.engine_id.as_deref())?;
     // Startup first screen is a window-level preference; when on, headed
     // launches open the local environment dashboard as the first tab (and skip
     // session restore so the dashboard is what the user actually sees).
     let first_screen_on = settings::load()
         .map(|st| st.first_screen_enabled)
         .unwrap_or(true);
-    let stored = profile::load_raw(profile_id)?;
     let udd = profile::user_data_dir(profile_id)?;
 
     // Stored proxy by id, else ephemeral inline (quick profiles, not in store).

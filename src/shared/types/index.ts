@@ -76,10 +76,29 @@ export type RtEngineStatus = {
   remote_version: string | null;
   engine_build: string | null;
   needs_newer_launcher: boolean;
+  /** True when this engine is the one new windows launch with. */
+  current: boolean;
 };
 export type RtUpdate = {
   current: string;
   latest: string | null;
   update_available: boolean;
   release_url: string | null;
+};
+
+/** One hop of the network chain shown on the Browsers page. */
+export type NetworkHop = {
+  kind: "local" | "system_proxy" | "browser_proxy" | "target" | string;
+  /** English label; translated client-side via `t()`. */
+  label: string;
+  detail: string | null;
+};
+
+/** The path browser traffic takes, derived from current network settings. */
+export type NetworkChain = {
+  hops: NetworkHop[];
+  /** Configuration caveat (e.g. mode says proxy but none configured). */
+  note: string | null;
+  /** Fixed hint about profile-bound proxies reshaping the chain. */
+  bound_note: string | null;
 };

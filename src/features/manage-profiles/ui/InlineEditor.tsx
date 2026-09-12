@@ -9,6 +9,8 @@ import { SelectField } from "../../../shared/ui/SelectField";
 import { ColorSwatches } from "../../../shared/ui/ColorSwatches";
 import { ExtensionPicker } from "./ExtensionPicker";
 import { ProxySelect } from "./ProxySelect";
+import { invoke } from "@tauri-apps/api/core";
+import type { RtEngineStatus } from "../../../shared/types";
 import { HOST_OS } from "../../../shared/lib/utils";
 import {
   AUTO_TZ, TIMEZONES, LOCALES,
@@ -52,6 +54,22 @@ export function InlineEditor({
     () => fingerprints.filter((fp) => fp.platform === osFilter),
     [fingerprints, osFilter],
   );
+
+  // Installed engines for the per-profile engine pick; [] on error keeps the
+  // editor usable (only the global-default option remains).
+  const [engines, setEngines] = useState<RtEngineStatus[] | null>(null);
+  useEffect(() => {
+    let alive = true;
+    invoke<RtEngineStatus[]>("runtime_engines")
+      .then((list) => { if (alive) setEngines(list); })
+      .catch(() => { if (alive) setEngines([]); });
+    return () => { alive = false; };
+  }, []);
+  const installedEngines = (engines ?? []).filter((e) => e.installed);
+  // A pinned engine that was uninstalled since falls back to the global default.
+  const engineValue = installedEngines.some((e) => e.id === f.engine_id)
+    ? (f.engine_id as string)
+    : "__default__";
 
   /// Pick GPU = full fingerprint snap; toStored carries lib.payload at save.
   const setGpu = async (id: string) => {
@@ -156,6 +174,24 @@ export function InlineEditor({
               proxies={proxies}
               onChange={(id) => u("proxy_id", id)}
             />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-label-base font-medium text-text-strong-900">Engine</span>
+            {engines === null ? (
+              <div className="flex min-h-[34px] items-center rounded-8 bg-bg-weak-50 px-2.5 text-paragraph-xs text-text-soft-400 ring-1 ring-inset ring-stroke-soft-200">
+                Loading engines…
+              </div>
+            ) : (
+              <CSSelect
+                value={engineValue}
+                onChange={(v) => u("engine_id", v === "__default__" ? null : v)}
+                options={[
+                  { value: "__default__", label: "Default (global engine)" },
+                  ...installedEngines.map((e) => ({ value: e.id, label: e.label })),
+                ]}
+              />
+            )}
           </label>
 
           <ColorSwatches

@@ -4,6 +4,7 @@ import { useT } from "../../shared/i18n";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
 import { useProfile } from "../../entities/profile";
 import { BrowsersMetrics } from "../../widgets/ProfileTable/BrowsersMetrics";
+import { NetworkChainCard } from "../../widgets/NetworkChainCard";
 import { FolderTabs } from "../../widgets/ProfileTable/FolderTabs";
 import { ProfileToolbar } from "../../widgets/ProfileTable/ProfileToolbar";
 import { ProfileTable } from "../../widgets/ProfileTable/ProfileTable";
@@ -35,6 +36,7 @@ export function BrowsersPage() {
       <Topbar crumbs={["Workspace", "Browsers"]} search={search} onSearch={setSearch} />
 
       <BrowsersMetrics />
+      <NetworkChainCard />
 
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <div className="flex min-w-0 flex-1 flex-col gap-3.5">

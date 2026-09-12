@@ -478,6 +478,7 @@ pub fn save_profile_core(
         name,
         notes,
         proxy_id: stored.meta.proxy_id,
+        engine_id: stored.meta.engine_id,
         last_launched_at: stored.meta.last_launched_at,
         created_at: stored.meta.created_at,
         pinned: stored.meta.pinned,
@@ -1438,11 +1439,91 @@ fn settings_save(mut value: settings::Settings) -> Result<(), String> {
                 }
             }
         }
+        // The selected launch engine is managed on the Engines page; the
+        // settings form does not carry it, so keep whatever is picked.
+        if value.engine_id.is_none() {
+            value.engine_id = cur.engine_id.clone();
+        }
     }
     // Live-swap the API log runtime switch so the very next request honours
     // the new choice — no app restart needed.
     crate::api::set_log_enabled(value.api_log_enabled);
     settings::save(&value).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+struct NetworkHop {
+    kind: String,
+    label: String,
+    detail: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct NetworkChain {
+    hops: Vec<NetworkHop>,
+    /// Configuration-level caveat: e.g. mode says system/custom but no proxy
+    /// is actually configured, so windows connect directly.
+    note: Option<String>,
+    /// Fixed hint about how profile-bound proxies reshape the chain.
+    bound_note: Option<String>,
+}
+
+/// The path browser traffic takes for windows with no proxy of their own,
+/// derived from the current network settings plus the live OS proxy state.
+#[tauri::command]
+fn network_chain() -> NetworkChain {
+    let s = settings::load().ok();
+    let mode = s
+        .as_ref()
+        .map(|x| x.network_mode.as_str())
+        .unwrap_or("direct");
+    let mut hops = vec![NetworkHop {
+        kind: "local".into(),
+        label: "Local network".into(),
+        detail: None,
+    }];
+    let mut note: Option<String> = None;
+    match mode {
+        "system" => match settings::system_proxy() {
+            Some(sp) => hops.push(NetworkHop {
+                kind: "system_proxy".into(),
+                label: "System proxy".into(),
+                detail: Some(sp),
+            }),
+            None => {
+                note = Some(
+                    "No OS proxy detected right now \u{2014} windows will connect directly.".into(),
+                )
+            }
+        },
+        "custom" => match s.as_ref().and_then(|x| x.network_proxy.as_ref()) {
+            Some(up) => hops.push(NetworkHop {
+                kind: "browser_proxy".into(),
+                label: "Browser proxy".into(),
+                detail: Some(up.to_proxy_server_arg()),
+            }),
+            None => {
+                note = Some(
+                    "Custom proxy is not configured yet \u{2014} windows connect directly.".into(),
+                )
+            }
+        },
+        _ => {}
+    }
+    hops.push(NetworkHop {
+        kind: "target".into(),
+        label: "Target site".into(),
+        detail: None,
+    });
+    let bound_note = Some(
+        "Profiles with a bound proxy take over: Local network \u{2192} Browser proxy \u{2192} Target site; with chaining, the network environment becomes a hop before it."
+            .into(),
+    );
+    NetworkChain {
+        hops,
+        note,
+        bound_note,
+    }
 }
 
 // ---- Automation API ----
@@ -1802,6 +1883,7 @@ pub fn run() {
             settings_get,
             settings_save,
             system_proxy_detect,
+            network_chain,
             sync_groups,
             sync_set_tabs,
             sync_tabs_enabled,
@@ -1841,6 +1923,7 @@ pub fn run() {
             mcp_download,
             mcp_install,
             runtime::runtime_engines,
+            runtime::runtime_set_engine,
             runtime::runtime_status,
             runtime::runtime_uninstall,
             runtime::runtime_install,
