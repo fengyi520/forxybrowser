@@ -48,9 +48,18 @@ export type Settings = {
 /** Outbound webhook configuration (snake_case matches the Rust side). */
 export type WebhookSettings = {
   enabled: boolean;
+  /** Delivery channel: "generic" | "wecom_group" | "serverchan" | "pushplus". */
+  channel: string;
+  /** Generic/WeCom target URL; also carries the Server酱 key / Pushplus token for legacy configs. */
   url: string;
-  /** Optional HMAC-SHA256 signing secret, sent as `X-Forxy-Signature`. */
+  /** Optional HMAC-SHA256 signing secret, sent as `X-Forxy-Signature` (generic only). */
   secret: string;
+  /** Server酱 SendKey (channel = "serverchan"). */
+  serverchan_key: string;
+  /** pushplus.plus token (channel = "pushplus"). */
+  pushplus_token: string;
+  /** WeCom group robot webhook URL (channel = "wecom_group"). */
+  wecom_url: string;
   /** Subscribed events; empty = all events. */
   events: string[];
   /** Request timeout in milliseconds. */

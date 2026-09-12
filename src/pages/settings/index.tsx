@@ -126,8 +126,12 @@ export function SettingsPage() {
       ...s,
       webhook: {
         enabled: s.webhook?.enabled ?? false,
+        channel: s.webhook?.channel ?? "generic",
         url: s.webhook?.url ?? "",
         secret: s.webhook?.secret ?? "",
+        serverchan_key: s.webhook?.serverchan_key ?? "",
+        pushplus_token: s.webhook?.pushplus_token ?? "",
+        wecom_url: s.webhook?.wecom_url ?? "",
         events: s.webhook?.events ?? [],
         timeout_ms: s.webhook?.timeout_ms ?? 5000,
         ...patch,
@@ -558,21 +562,66 @@ export function SettingsPage() {
           />
           {(s.webhook?.enabled ?? false) && (
             <>
-              <Input
-                label={t("Webhook URL")}
-                inputSize="small"
-                value={s.webhook?.url ?? ""}
-                onChange={(e) => setWebhook({ url: e.target.value })}
-                placeholder="https://example.com/hooks/forxybrowser"
+              <Select
+                label={t("Delivery channel")}
+                size="small"
+                value={s.webhook?.channel ?? "generic"}
+                onChange={(v) => setWebhook({ channel: v })}
+                options={[
+                  { value: "generic", label: t("Generic webhook (JSON envelope)") },
+                  { value: "wecom_group", label: t("WeCom group robot (企业微信群机器人)") },
+                  { value: "serverchan", label: t("Server酱 (SendKey)") },
+                  { value: "pushplus", label: t("Pushplus (token)") },
+                ]}
               />
-              <Input
-                label={t("Signing secret (optional)")}
-                inputSize="small"
-                type="password"
-                value={s.webhook?.secret ?? ""}
-                onChange={(e) => setWebhook({ secret: e.target.value })}
-                placeholder={t("HMAC-SHA256 — sent as X-Forxy-Signature")}
-              />
+              {(s.webhook?.channel ?? "generic") === "generic" && (
+                <>
+                  <Input
+                    label={t("Webhook URL")}
+                    inputSize="small"
+                    value={s.webhook?.url ?? ""}
+                    onChange={(e) => setWebhook({ url: e.target.value })}
+                    placeholder="https://example.com/hooks/forxybrowser"
+                  />
+                  <Input
+                    label={t("Signing secret (optional)")}
+                    inputSize="small"
+                    type="password"
+                    value={s.webhook?.secret ?? ""}
+                    onChange={(e) => setWebhook({ secret: e.target.value })}
+                    placeholder={t("HMAC-SHA256 — sent as X-Forxy-Signature")}
+                  />
+                </>
+              )}
+              {(s.webhook?.channel ?? "generic") === "wecom_group" && (
+                <Input
+                  label={t("WeCom group robot webhook")}
+                  inputSize="small"
+                  value={s.webhook?.wecom_url ?? ""}
+                  onChange={(e) => setWebhook({ wecom_url: e.target.value })}
+                  placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…"
+                />
+              )}
+              {(s.webhook?.channel ?? "generic") === "serverchan" && (
+                <Input
+                  label={t("Server酱 SendKey")}
+                  inputSize="small"
+                  type="password"
+                  value={s.webhook?.serverchan_key ?? ""}
+                  onChange={(e) => setWebhook({ serverchan_key: e.target.value })}
+                  placeholder="SCT…"
+                />
+              )}
+              {(s.webhook?.channel ?? "generic") === "pushplus" && (
+                <Input
+                  label={t("Pushplus token")}
+                  inputSize="small"
+                  type="password"
+                  value={s.webhook?.pushplus_token ?? ""}
+                  onChange={(e) => setWebhook({ pushplus_token: e.target.value })}
+                  placeholder="…"
+                />
+              )}
               <div>
                 <div className="mb-1.5 text-label-xs text-text-sub-600">{t("Events")}</div>
                 <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
@@ -620,8 +669,18 @@ export function SettingsPage() {
                   isLoading={whTesting}
                   onClick={async () => {
                     const cur = s.webhook;
-                    if (!cur?.url.trim()) {
-                      toast.err(t("Webhook URL is empty"));
+                    if (!cur) return;
+                    const ch = cur.channel ?? "generic";
+                    const target =
+                      ch === "wecom_group"
+                        ? cur.wecom_url ?? ""
+                        : ch === "serverchan"
+                          ? cur.serverchan_key ?? ""
+                          : ch === "pushplus"
+                            ? cur.pushplus_token ?? ""
+                            : cur.url ?? "";
+                    if (!target.trim()) {
+                      toast.err(t("Webhook target is empty"));
                       return;
                     }
                     setWhTesting(true);
@@ -629,8 +688,12 @@ export function SettingsPage() {
                       const res = await webhookTest(
                         {
                           enabled: true,
-                          url: cur.url,
+                          channel: ch,
+                          url: cur.url ?? "",
                           secret: cur.secret ?? "",
+                          serverchan_key: cur.serverchan_key ?? "",
+                          pushplus_token: cur.pushplus_token ?? "",
+                          wecom_url: cur.wecom_url ?? "",
                           events: cur.events ?? [],
                           timeout_ms: cur.timeout_ms ?? 5000,
                         },

@@ -1037,9 +1037,17 @@ async fn fingerprint_coherence_ep(Path(id): Path<String>) -> ApiResult {
 #[derive(Deserialize, Default)]
 struct WebhookTestReq {
     #[serde(default)]
+    channel: String,
+    #[serde(default)]
     url: String,
     #[serde(default)]
     secret: String,
+    #[serde(default)]
+    serverchan_key: String,
+    #[serde(default)]
+    pushplus_token: String,
+    #[serde(default)]
+    wecom_url: String,
     #[serde(default)]
     events: Vec<String>,
     #[serde(default)]
@@ -1051,8 +1059,12 @@ struct WebhookTestReq {
 async fn webhook_test_ep(Json(body): Json<WebhookTestReq>) -> ApiResult {
     let cfg = crate::webhook::WebhookSettings {
         enabled: true,
+        channel: if body.channel.is_empty() { "generic".into() } else { body.channel },
         url: body.url,
         secret: body.secret,
+        serverchan_key: body.serverchan_key,
+        pushplus_token: body.pushplus_token,
+        wecom_url: body.wecom_url,
         events: body.events,
         timeout_ms: body.timeout_ms.max(500),
     };
