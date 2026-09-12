@@ -479,9 +479,12 @@ pub async fn launch_profile_synced(
 
 /// Bake a static HTML dashboard for the profile window's first tab: software
 /// name/version, network environment, exit IP, host system and bound account
-/// cookies (domains + counts only, never values). Returns a `file://` URL.
-/// The page is self-contained and offline; no background API calls, so it
-/// cannot leak the automation port while a window is open in front of a user.
+/// cookies (domains + counts only, never values). Returns a `data:` URL so the
+/// address bar never shows the on-disk `file:///C:/...` path (it reads like a
+/// built-in page); falls back to a `file://` URL when the base64 payload would
+/// exceed the Windows command-line limit. The page is self-contained and
+/// offline, so it cannot leak the automation port while a window is open in
+/// front of a user.
 async fn build_first_screen(
     profile_id: &str,
     udd: &Path,
@@ -614,6 +617,23 @@ async fn build_first_screen(
         .replace("</", "<\\/");
     let html = FIRST_SCREEN_HTML.replace("__DATA_JSON__", &json);
 
+    // Serve the dashboard from a `data:` URL so the address bar never shows
+    // the on-disk `file:///C:/...` path — it reads like a built-in page. The
+    // page is UTF-8 + base64, self-contained, and runs its inline JS (verified
+    // against the ShardX engine). Fall back to the local HTML file only when
+    // the encoded URL would exceed the Windows command-line limit.
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let data_url = format!(
+        "data:text/html;charset=utf-8;base64,{}",
+        STANDARD.encode(html.as_bytes())
+    );
+    if data_url.len() <= FIRST_SCREEN_DATA_URL_MAX {
+        return Ok(data_url);
+    }
+    eprintln!(
+        "[launcher] first screen data URL too long ({} chars) — falling back to file URL",
+        data_url.len()
+    );
     let html_path = udd.join("first-screen.html");
     std::fs::write(&html_path, html).context("write first screen html")?;
     let url = url::Url::from_file_path(&html_path)
@@ -621,6 +641,11 @@ async fn build_first_screen(
         .to_string();
     Ok(url)
 }
+
+/// Max safe length for the first-screen `data:` URL passed as a positional
+/// command-line argument on Windows (CreateProcess limit is 32767 chars; keep
+/// headroom for the user's own extra-args switches).
+const FIRST_SCREEN_DATA_URL_MAX: usize = 28_000;
 
 /// Self-contained environment dashboard; `__DATA_JSON__` is replaced with the
 /// serialised data object by `build_first_screen`. No remote assets, so it
