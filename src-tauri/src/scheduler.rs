@@ -53,6 +53,39 @@ impl Trigger {
     }
 }
 
+/// Account-pool scope for a scheduled task (账号池联动). When set, the task
+/// picks its environments dynamically from accounts.json at fire time:
+/// only accounts whose platform / status / tags match AND that are bound to a
+/// profile take part; banned accounts are always skipped. Empty lists mean
+/// "no constraint", so an empty scope = every bound, non-banned account.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AccountScope {
+    /// Platform slug(s), e.g. "facebook"; empty = any platform.
+    pub platforms: Vec<String>,
+    /// Account status(es), e.g. "stable"; empty = any status.
+    pub statuses: Vec<String>,
+    /// Tag(s); empty = any tags.
+    pub tags: Vec<String>,
+}
+
+impl AccountScope {
+    /// Whether `platform` / `status` / `tags` satisfy this scope. Empty lists
+    /// act as wildcards; tags match when the account has any of them.
+    pub fn matches(&self, platform: &str, status: &str, tags: &[String]) -> bool {
+        if !self.platforms.is_empty() && !self.platforms.iter().any(|p| p == platform) {
+            return false;
+        }
+        if !self.statuses.is_empty() && !self.statuses.iter().any(|s| s == status) {
+            return false;
+        }
+        if !self.tags.is_empty() && !tags.iter().any(|t| self.tags.contains(t)) {
+            return false;
+        }
+        true
+    }
+}
+
 /// User-editable payload for create / update.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskInput {
@@ -61,7 +94,14 @@ pub struct TaskInput {
     pub name: String,
     #[serde(default)]
     pub enabled: bool,
+    /// Fixed environment list used when `account_scope` is None.
     pub profile_ids: Vec<String>,
+    /// Optional account-pool scope: when present, the task's environment set
+    /// is resolved dynamically from accounts.json at fire time instead of the
+    /// fixed `profile_ids` list (new accounts matching the scope are picked up
+    /// automatically; banned ones are skipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_scope: Option<AccountScope>,
     pub trigger: Trigger,
     /// "YYYY-MM-DD" window; empty = unbounded.
     #[serde(default)]
@@ -81,6 +121,8 @@ pub struct ScheduledTask {
     pub name: String,
     pub enabled: bool,
     pub profile_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_scope: Option<AccountScope>,
     pub trigger: Trigger,
     pub start_date: String,
     pub end_date: String,
@@ -103,6 +145,7 @@ impl Default for ScheduledTask {
             name: String::new(),
             enabled: true,
             profile_ids: Vec::new(),
+            account_scope: None,
             trigger: Trigger::Interval { interval_ms: 3_600_000 },
             start_date: String::new(),
             end_date: String::new(),
@@ -196,6 +239,7 @@ pub fn upsert(input: TaskInput, existing_id: Option<&str>) -> Result<ScheduledTa
         task.name = input.name;
         task.enabled = input.enabled;
         task.profile_ids = input.profile_ids;
+        task.account_scope = input.account_scope;
         task.trigger = input.trigger;
         task.start_date = input.start_date;
         task.end_date = input.end_date;
@@ -209,6 +253,7 @@ pub fn upsert(input: TaskInput, existing_id: Option<&str>) -> Result<ScheduledTa
         name: input.name,
         enabled: input.enabled,
         profile_ids: input.profile_ids,
+        account_scope: input.account_scope,
         trigger: input.trigger,
         start_date: input.start_date,
         end_date: input.end_date,
@@ -292,12 +337,42 @@ fn parse_hhmm(s: &str) -> Result<NaiveTime> {
 
 // ---- execution ----
 
+/// Resolve the environments a task should run on right now:
+/// - `account_scope` present → derive profile ids from accounts.json at fire
+///   time (only bound, non-banned accounts matching the scope participate);
+/// - otherwise → the fixed `profile_ids` list (legacy behaviour).
+pub fn resolve_profiles(task: &ScheduledTask) -> Vec<String> {
+    let Some(scope) = &task.account_scope else {
+        return task.profile_ids.clone();
+    };
+    let accounts = match crate::accounts::list() {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("[scheduler] {}: resolve_profiles failed: {e}", task.id);
+            return Vec::new();
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    for a in accounts {
+        // A dynamic scope only drives accounts with a live environment bound.
+        let Some(pid) = &a.profile_id else { continue };
+        if a.status == crate::accounts::STATUS_BANNED {
+            continue; // never farm a banned account
+        }
+        if scope.matches(&a.platform, &a.status, &a.tags) && !out.contains(pid) {
+            out.push(pid.clone());
+        }
+    }
+    out
+}
+
 /// Start the robot on every profile of the task, two at a time. Never fails
 /// the caller; a profile that errors is reported in the returned list.
 pub async fn run_task(task: &ScheduledTask) -> Vec<RunReport> {
+    let ids = resolve_profiles(task);
     match &task.action {
-        TaskAction::Robot => run_robot_on_profiles(&task.profile_ids).await,
-        TaskAction::Script { script_id } => run_script_on_profiles(&task.profile_ids, script_id).await,
+        TaskAction::Robot => run_robot_on_profiles(&ids).await,
+        TaskAction::Script { script_id } => run_script_on_profiles(&ids, script_id).await,
     }
 }
 
@@ -458,5 +533,60 @@ async fn loop_fn() {
                 execute_and_mark(&task).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(platforms: &[&str], statuses: &[&str], tags: &[&str]) -> AccountScope {
+        AccountScope {
+            platforms: platforms.iter().map(|s| s.to_string()).collect(),
+            statuses: statuses.iter().map(|s| s.to_string()).collect(),
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn tags(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn empty_scope_matches_everything() {
+        let s = AccountScope::default();
+        assert!(s.matches("facebook", "stable", &tags(&["a", "b"])));
+        assert!(s.matches("other", "new", &[]));
+    }
+
+    #[test]
+    fn platform_scope_filters() {
+        let s = scope(&["facebook"], &[], &[]);
+        assert!(s.matches("facebook", "new", &[]));
+        assert!(!s.matches("google", "new", &[]));
+    }
+
+    #[test]
+    fn status_scope_filters() {
+        let s = scope(&[], &["stable", "warming"], &[]);
+        assert!(s.matches("tiktok", "stable", &[]));
+        assert!(!s.matches("tiktok", "banned", &[]));
+        assert!(!s.matches("tiktok", "new", &[]));
+    }
+
+    #[test]
+    fn tag_scope_matches_any() {
+        let s = scope(&[], &[], &["high-priority"]);
+        assert!(s.matches("amazon", "new", &tags(&["low", "high-priority"])));
+        assert!(!s.matches("amazon", "new", &tags(&["low"])));
+    }
+
+    #[test]
+    fn combined_scope_requires_all_dimensions() {
+        let s = scope(&["facebook"], &["stable"], &["spring-2026"]);
+        assert!(s.matches("facebook", "stable", &tags(&["spring-2026"])));
+        assert!(!s.matches("facebook", "risk", &tags(&["spring-2026"])));
+        assert!(!s.matches("google", "stable", &tags(&["spring-2026"])));
+        assert!(!s.matches("facebook", "stable", &tags(&[])));
     }
 }

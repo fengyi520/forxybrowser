@@ -953,6 +953,8 @@ struct ScheduleBody {
     #[serde(default)]
     enabled: bool,
     profile_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_scope: Option<crate::scheduler::AccountScope>,
     trigger: crate::scheduler::Trigger,
     #[serde(default)]
     start_date: String,
@@ -967,6 +969,7 @@ impl ScheduleBody {
             name: self.name,
             enabled: self.enabled,
             profile_ids: self.profile_ids,
+            account_scope: self.account_scope,
             trigger: self.trigger,
             start_date: self.start_date,
             end_date: self.end_date,

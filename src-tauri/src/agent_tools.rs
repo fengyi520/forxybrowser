@@ -226,6 +226,9 @@ pub fn health_report() -> Result<Value> {
                 "account_id": entry.id,
                 "account_name": entry.account_name,
                 "platform": entry.platform,
+                // Auto-flagged status so the receiver knows the account was
+                // promoted to `verification` by the expiry scan.
+                "status": entry.status,
                 "severity": severity,
                 "detail": format!("cookie_status: {status}"),
             }));

@@ -13,10 +13,14 @@ import {
   WEEKDAY_LABELS,
   describeTrigger,
   describeRunResult,
+  describeScope,
+  emptyScope,
   fmtAgo,
   nextRunAt,
 } from "../../entities/schedule";
-import type { ScheduledTask, TaskInput, ScheduleTrigger, Translate } from "../../entities/schedule";
+import type { AccountScope, ScheduledTask, TaskInput, ScheduleTrigger, Translate } from "../../entities/schedule";
+import { accountsList } from "../../entities/account/model/api";
+import { ACCOUNT_STATUSES } from "../../entities/account/model/types";
 import { scriptsList, type Script } from "../../entities/script";
 
 /// Cached robot-enabled state per profile, so the list does not re-fetch every render.
@@ -70,6 +74,7 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
     name: initial.name,
     enabled: initial.enabled,
     profile_ids: initial.profile_ids,
+    account_scope: initial.account_scope ?? null,
     trigger: initial.trigger,
     start_date: initial.start_date,
     end_date: initial.end_date,
@@ -81,6 +86,31 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
   const [intervalMins, setIntervalMins] = useState(
     initial.trigger.type === "interval" ? Math.round(initial.trigger.interval_ms / 60_000) : 60,
   );
+  // Account-pool dynamic scope (账号池联动): fixed env list vs. pool filter.
+  const [scopeMode, setScopeMode] = useState<"fixed" | "pool">(
+    initial.account_scope ? "pool" : "fixed",
+  );
+  const [scope, setScope] = useState<AccountScope>(initial.account_scope ?? emptyScope());
+  const [accountPlatforms, setAccountPlatforms] = useState<string[]>([]);
+  useEffect(() => {
+    accountsList()
+      .then((accs) => {
+        const seen = new Set<string>();
+        for (const a of accs) if (a.platform) seen.add(a.platform);
+        setAccountPlatforms([...seen].sort());
+      })
+      .catch(() => setAccountPlatforms([]));
+  }, []);
+
+  const chip = (on: boolean) =>
+    cn(
+      "cursor-pointer rounded-6 border-0 px-2 py-1 text-label-xs ring-1 ring-inset transition-colors",
+      on
+        ? "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24"
+        : "bg-bg-weak-50 text-text-sub-600 ring-stroke-soft-200 hover:text-text-strong-950",
+    );
+  const toggleIn = <T,>(arr: T[], v: T): T[] =>
+    arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v];
 
   const setTrigger = (t: ScheduleTrigger) => setD((p) => ({ ...p, trigger: t }));
   const toggleProfile = (id: string) =>
@@ -93,7 +123,7 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
 
   const isValid =
     d.name.trim() !== "" &&
-    d.profile_ids.length > 0 &&
+    (scopeMode === "pool" || d.profile_ids.length > 0) &&
     (d.trigger.type !== "interval" || intervalMins >= 1) &&
     (d.trigger.type === "interval" || /^\d{2}:\d{2}$/.test(d.trigger.time));
 
@@ -102,6 +132,9 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
       {
         ...d,
         name: d.name.trim(),
+        // Pool mode stores the dynamic scope and drops any stale fixed list.
+        profile_ids: scopeMode === "pool" ? [] : d.profile_ids,
+        account_scope: scopeMode === "pool" ? scope : null,
         trigger:
           d.trigger.type === "interval"
             ? { type: "interval", interval_ms: intervalMins * 60_000 }
@@ -115,7 +148,11 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
       open
       onClose={onClose}
       title={initial.id ? t("Edit schedule") : t("New schedule")}
-      subtitle={t("Runs the cookies robot on the selected environments automatically when due")}
+      subtitle={
+        scopeMode === "pool"
+          ? t("Runs the cookies robot on accounts matching the pool filter when due - new accounts are picked up automatically")
+          : t("Runs the cookies robot on the selected environments automatically when due")
+      }
       confirmLabel={t("Save")}
       onConfirm={commit}
       isDisabled={!isValid}
@@ -243,34 +280,105 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
         </div>
 
 <div>
-          <div className="mb-1.5 flex items-center gap-2 text-label-xs text-text-soft-400">
-            {t("Environments")}
-            <span className="font-normal text-text-soft-400/70">
-              ({t("{n} selected", { n: d.profile_ids.length })})
-            </span>
-          </div>
-          <div className="max-h-48 space-y-1 overflow-y-auto rounded-8 p-1 ring-1 ring-inset ring-stroke-soft-200">
-            {profiles.length === 0 && (
-              <p className="m-0 px-2 py-2 text-paragraph-xs text-text-soft-400">
-                {t("No profiles yet - create environments on the Browsers page first.")}
-              </p>
-            )}
-            {profiles.map((p) => (
-              <Checkbox
-                key={p.id}
-                checked={d.profile_ids.includes(p.id)}
-                onChange={() => toggleProfile(p.id)}
-                wrapperClassName="w-full rounded-6 px-2 py-1.5 transition-colors hover:bg-bg-weak-50"
-                label={
-                  <span className="flex min-w-0 flex-1 items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate text-label-xs text-text-strong-950">{p.name}</span>
-                    <RobotBadge id={p.id} />
-                  </span>
-                }
-              />
-            ))}
+          <div className="mb-1.5 text-label-xs text-text-soft-400">{t("Target")}</div>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              className={chip(scopeMode === "fixed")}
+              onClick={() => setScopeMode("fixed")}
+            >
+              {t("Fixed environments")}
+            </button>
+            <button
+              type="button"
+              className={chip(scopeMode === "pool")}
+              onClick={() => setScopeMode("pool")}
+            >
+              {t("Account pool (养号联动)")}
+            </button>
           </div>
         </div>
+
+        {scopeMode === "pool" ? (
+          <div className="flex flex-col gap-3 rounded-8 bg-primary-alpha-10/40 p-2.5 ring-1 ring-inset ring-primary-alpha-24">
+            <div>
+              <div className="mb-1.5 text-label-xs text-text-soft-400">{t("Platforms")}</div>
+              <div className="flex flex-wrap gap-1.5">
+                {accountPlatforms.length === 0 && (
+                  <span className="text-paragraph-xs text-text-soft-400">
+                    {t("No platforms yet - add accounts on the Accounts page first.")}
+                  </span>
+                )}
+                {accountPlatforms.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className={chip(scope.platforms.includes(p))}
+                    onClick={() => setScope((s) => ({ ...s, platforms: toggleIn(s.platforms, p) }))}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <div className="mb-1.5 text-label-xs text-text-soft-400">{t("Statuses")}</div>
+              <div className="flex flex-wrap gap-1.5">
+                {ACCOUNT_STATUSES.map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    className={chip(scope.statuses.includes(st))}
+                    onClick={() => setScope((s) => ({ ...s, statuses: toggleIn(s.statuses, st) }))}
+                  >
+                    {t(`Account status: ${st}`)}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <Field
+              label={t("Tags")}
+              value={scope.tags.join(", ")}
+              onChange={(v) =>
+                setScope((s) => ({ ...s, tags: v.split(",").map((x) => x.trim()).filter(Boolean) }))
+              }
+              placeholder={t("Comma-separated tags, e.g. ad, facebook, 2026-09")}
+            />
+            <p className="m-0 text-paragraph-xs text-text-soft-400">
+              {t("By status / platform / tags; environments resolve from the account pool at fire time - banned accounts are always skipped.")}
+            </p>
+          </div>
+        ) : (
+          <div>
+            <div className="mb-1.5 flex items-center gap-2 text-label-xs text-text-soft-400">
+              {t("Environments")}
+              <span className="font-normal text-text-soft-400/70">
+                ({t("{n} selected", { n: d.profile_ids.length })})
+              </span>
+            </div>
+            <div className="max-h-48 space-y-1 overflow-y-auto rounded-8 p-1 ring-1 ring-inset ring-stroke-soft-200">
+              {profiles.length === 0 && (
+                <p className="m-0 px-2 py-2 text-paragraph-xs text-text-soft-400">
+                  {t("No profiles yet - create environments on the Browsers page first.")}
+                </p>
+              )}
+              {profiles.map((p) => (
+                <Checkbox
+                  key={p.id}
+                  checked={d.profile_ids.includes(p.id)}
+                  onChange={() => toggleProfile(p.id)}
+                  wrapperClassName="w-full rounded-6 px-2 py-1.5 transition-colors hover:bg-bg-weak-50"
+                  label={
+                    <span className="flex min-w-0 flex-1 items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-label-xs text-text-strong-950">{p.name}</span>
+                      <RobotBadge id={p.id} />
+                    </span>
+                  }
+                />
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-2 gap-3">
           <Field
@@ -337,6 +445,7 @@ export function SchedulesPage() {
     return items.filter(
       (t) =>
         (t.name || "").toLowerCase().includes(q) ||
+        (t.account_scope != null && describeScope(t.account_scope).toLowerCase().includes(q)) ||
         t.profile_ids.some((id) => nameOf(id).toLowerCase().includes(q)),
     );
   }, [items, search, nameOf]);
@@ -403,21 +512,34 @@ export function SchedulesPage() {
             </div>
 
             <div className="flex min-w-0 flex-wrap items-center gap-1">
-              {t.profile_ids.slice(0, 5).map((id) => (
+              {t.account_scope ? (
                 <span
-                  key={id}
-                  className="inline-flex max-w-[10rem] items-center gap-1 rounded-4 bg-bg-weak-50 px-1.5 py-0.5 text-paragraph-xs text-text-sub-600 ring-1 ring-inset ring-stroke-soft-200"
-                  title={nameOf(id)}
+                  className="inline-flex max-w-[16rem] items-center gap-1 rounded-4 bg-primary-alpha-10 px-1.5 py-0.5 text-paragraph-xs font-medium text-primary-base ring-1 ring-inset ring-primary-alpha-24"
+                  title={describeScope(t.account_scope, tr)}
                 >
-                  <span className="truncate">{nameOf(id)}</span>
-                  <RobotBadge id={id} />
+                  <span className="truncate">
+                    {tr("account pool")}: {describeScope(t.account_scope, tr)}
+                  </span>
                 </span>
-              ))}
-              {t.profile_ids.length > 5 && (
-                <span className="text-paragraph-xs text-text-soft-400">+{t.profile_ids.length - 5}</span>
-              )}
-              {t.profile_ids.length === 0 && (
-                <span className="text-paragraph-xs text-text-soft-400">{tr("no profiles")}</span>
+              ) : (
+                <>
+                  {t.profile_ids.slice(0, 5).map((id) => (
+                    <span
+                      key={id}
+                      className="inline-flex max-w-[10rem] items-center gap-1 rounded-4 bg-bg-weak-50 px-1.5 py-0.5 text-paragraph-xs text-text-sub-600 ring-1 ring-inset ring-stroke-soft-200"
+                      title={nameOf(id)}
+                    >
+                      <span className="truncate">{nameOf(id)}</span>
+                      <RobotBadge id={id} />
+                    </span>
+                  ))}
+                  {t.profile_ids.length > 5 && (
+                    <span className="text-paragraph-xs text-text-soft-400">+{t.profile_ids.length - 5}</span>
+                  )}
+                  {t.profile_ids.length === 0 && (
+                    <span className="text-paragraph-xs text-text-soft-400">{tr("no profiles")}</span>
+                  )}
+                </>
               )}
             </div>
 

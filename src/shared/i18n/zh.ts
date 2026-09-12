@@ -347,6 +347,17 @@ export const zh: Record<string, string> = {
   "started {n}, already running {m}": "已启动 {n}，已在运行 {m}",
   "started {n}, already running {m}, failed {k}": "已启动 {n}，已在运行 {m}，失败 {k}",
   "Runs the cookies robot on the selected environments automatically when due": "到期自动给选中的环境跑一次 cookies 机器人",
+  // ---- Schedules x Account pool (账号池联动) ----
+  "Fixed environments": "固定环境",
+  "Account pool (养号联动)": "账号池（养号联动）",
+  "Target": "目标范围",
+  "account pool": "账号池",
+  "all accounts": "全部账号",
+  "Platforms": "平台",
+  "Statuses": "状态",
+  "No platforms yet - add accounts on the Accounts page first.": "还没有平台——请先在账号池页登记账号。",
+  "By status / platform / tags; environments resolve from the account pool at fire time - banned accounts are always skipped.": "按状态 / 平台 / 标签筛选；执行时从账号池动态解析环境——封禁账号始终自动跳过。",
+  "Runs the cookies robot on accounts matching the pool filter when due - new accounts are picked up automatically": "到期自动给账号池中符合条件的账号跑一次 cookies 机器人——新登记的账号会自动纳入。",
 
 
   // ---- Extension library ----

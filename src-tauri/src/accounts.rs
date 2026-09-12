@@ -238,6 +238,15 @@ pub fn set_tags(id: &str, tags: Vec<String>) -> Result<AccountEntry> {
     Ok(entry)
 }
 
+/// Whether a cookie check should auto-flag the account: only healthy lifecycle
+/// states (new / warming / stable) with an empty cookie set get promoted to
+/// `verification` automatically, so the 养号 dashboard surfaces them. Explicit
+/// risk / verification / banned states are left to manual triage.
+fn should_auto_flag_cookie_expiry(status: &str, cookie_status: Option<&str>) -> bool {
+    cookie_status == Some("empty")
+        && matches!(status, STATUS_NEW | STATUS_WARMING | STATUS_STABLE)
+}
+
 /// Re-read the bound profile's cookie database and record how many cookies it
 /// has. A healthy logged-in profile has a handful of domain cookies; zero is
 /// a strong signal the session expired / was never created. This is a cheap
@@ -248,12 +257,31 @@ pub fn check_cookies(id: &str) -> Result<AccountEntry> {
         anyhow::bail!("account not found: {id}");
     };
     let now = Utc::now().to_rfc3339();
+    let day = now.get(..10).unwrap_or(&now).to_string();
     entry.cookie_checked_at = Some(now);
     match &entry.profile_id {
         Some(pid) => {
             let count = crate::cookies::export(pid).map(|c| c.len()).unwrap_or(0);
-            entry.cookie_status = Some(if count > 0 { "ok".to_string() } else { "empty".to_string() });
-            entry.notes = entry.notes.clone(); // keep existing notes untouched
+            let empty = count == 0;
+            entry.cookie_status = Some(if empty { "empty".to_string() } else { "ok".to_string() });
+            if !empty {
+                // healthy again (or never empty): leave the status alone so a
+                // manual triage decision is not silently overwritten
+            } else if should_auto_flag_cookie_expiry(&entry.status, entry.cookie_status.as_deref()) {
+                // Account pool <-> schedule integration: an expired login on a
+                // healthy-lifecycle account auto-advances it to `verification`
+                // so the user is prompted to re-login before the next round.
+                entry.status = STATUS_VERIFICATION.to_string();
+                let marker = format!("[auto] cookies empty ({day})");
+                if !entry.notes.contains("[auto] cookies empty") {
+                    let mut n = entry.notes.trim().to_string();
+                    if !n.is_empty() {
+                        n.push('\n');
+                    }
+                    n.push_str(&marker);
+                    entry.notes = n;
+                }
+            }
         }
         None => {
             entry.cookie_status = Some("no_profile".to_string());
@@ -324,4 +352,24 @@ pub fn stats() -> Result<Value> {
         "by_status": by_status,
         "by_platform": by_platform,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_flag_only_fires_on_healthy_lifecycle_with_empty_cookies() {
+        // healthy lifecycle + empty cookies -> flag
+        assert!(should_auto_flag_cookie_expiry(STATUS_NEW, Some("empty")));
+        assert!(should_auto_flag_cookie_expiry(STATUS_WARMING, Some("empty")));
+        assert!(should_auto_flag_cookie_expiry(STATUS_STABLE, Some("empty")));
+        // manual triage states are never overwritten
+        assert!(!should_auto_flag_cookie_expiry(STATUS_RISK, Some("empty")));
+        assert!(!should_auto_flag_cookie_expiry(STATUS_VERIFICATION, Some("empty")));
+        assert!(!should_auto_flag_cookie_expiry(STATUS_BANNED, Some("empty")));
+        // healthy cookies never trigger
+        assert!(!should_auto_flag_cookie_expiry(STATUS_STABLE, Some("ok")));
+        assert!(!should_auto_flag_cookie_expiry(STATUS_STABLE, None));
+    }
 }

@@ -10,12 +10,38 @@ export type TaskAction =
   | { kind: "robot" }
   | { kind: "script"; script_id: string };
 
+/**
+ * Account-pool scope (账号池联动): when set, the task's environments are
+ * resolved dynamically from the account pool at fire time instead of a fixed
+ * profile list. Empty arrays are wildcards; banned accounts are always
+ * skipped server-side.
+ */
+export type AccountScope = {
+  platforms: string[];
+  statuses: string[];
+  tags: string[];
+};
+
+export const emptyScope = (): AccountScope => ({ platforms: [], statuses: [], tags: [] });
+
+/** Human-readable "Facebook · stable · tag" summary of a scope, or "" for an empty (all-accounts) scope. */
+export function describeScope(sc: AccountScope, tr?: Translate): string {
+  const parts: string[] = [];
+  if (sc.platforms.length > 0) parts.push(sc.platforms.join("/"));
+  if (sc.statuses.length > 0) parts.push(sc.statuses.join("/"));
+  if (sc.tags.length > 0) parts.push(sc.tags.join(","));
+  if (parts.length === 0) return tr ? tr("all accounts") : "all accounts";
+  return parts.join(" · ");
+}
+
 /** User-editable payload for create / update (`schedule_save`). */
 export type TaskInput = {
   action: TaskAction;
   name: string;
   enabled: boolean;
   profile_ids: string[];
+  /** Account-pool dynamic scope; null = use the fixed profile_ids list. */
+  account_scope: AccountScope | null;
   trigger: ScheduleTrigger;
   /** "YYYY-MM-DD" window; empty = unbounded. */
   start_date: string;

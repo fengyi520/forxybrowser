@@ -10,10 +10,38 @@ export const emptyTask = (profileIds: string[] = []): TaskInput => ({
   name: "",
   enabled: true,
   profile_ids: profileIds,
+  account_scope: null,
   trigger: { type: "interval", interval_ms: 3_600_000 },
   start_date: "",
   end_date: "",
 });
+
+/**
+ * Build a warming schedule from an account-pool filter (账号池 -> 定时联动):
+ * the task's environment set is resolved dynamically from accounts at fire
+ * time. Trigger defaults to a nightly 02:00 run; edit it in the schedules UI.
+ */
+export function warmingTaskFromScope(
+  platforms: string[],
+  statuses: string[],
+  tags: string[],
+  name: string,
+): TaskInput {
+  return {
+    action: { kind: "robot" },
+    name,
+    enabled: true,
+    profile_ids: [],
+    account_scope: {
+      platforms: platforms.filter((x) => x && x !== "all"),
+      statuses: statuses.filter((x) => x && x !== "all"),
+      tags: tags.filter((x) => x.trim() !== "").map((x) => x.trim()),
+    },
+    trigger: { type: "daily", time: "02:00" },
+    start_date: "",
+    end_date: "",
+  };
+}
 
 /** Translate a run summary into the current UI language (started/already/failed). */
 export function summarizeReports(reports: RunReport[]): string {
@@ -109,6 +137,7 @@ export const useSchedules = create<ScheduleStore>((set, get) => ({
           name: t.name,
           enabled: !t.enabled,
           profile_ids: t.profile_ids,
+          account_scope: t.account_scope ?? null,
           trigger: t.trigger,
           start_date: t.start_date,
           end_date: t.end_date,
