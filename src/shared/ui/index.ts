@@ -1,4 +1,4 @@
-/// Shared UI — thin FSD facade over the Shardx UI Kit plus app-specific
+/// Shared UI — thin FSD facade over the app's ui-kit plus app-specific
 /// wrappers. Import UI primitives from here, not from the kit directly.
 export {
   Button,

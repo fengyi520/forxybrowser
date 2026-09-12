@@ -15,6 +15,56 @@ export const processList = () => invoke<{ profile_id: string; pid: number; uptim
 export const processKill = (profileId: string) => invoke<boolean>("process_kill", { profileId });
 export const launch = (profileId: string) => invoke<number>("launch", { profileId });
 
+// ---- Batch launch / stop (throttled, UI-facing) ----
+
+export type BatchLaunchOptions = {
+  /** Launch windows without showing them. */
+  headless?: boolean;
+  /** How many launches may run at once (1..=8; default 2). */
+  concurrency?: number;
+  /** Extra delay between launch attempts in ms (default 800). */
+  stagger_ms?: number;
+  /** Extra attempts per failed profile (default 1 -> up to 2 tries). */
+  retries?: number;
+};
+
+export type BatchStartItem = {
+  profile_id: string;
+  pid: number;
+  headless: boolean;
+  attempts: number;
+};
+export type BatchFailItem = { profile_id: string; error: string; attempts: number };
+export type BatchLaunchResult = {
+  started: BatchStartItem[];
+  failed: BatchFailItem[];
+  started_count: number;
+  failed_count: number;
+  requested_count: number;
+  concurrency: number;
+  stagger_ms: number;
+  retries: number;
+};
+
+export const batchLaunch = (profileIds: string[], options: BatchLaunchOptions = {}) =>
+  invoke<BatchLaunchResult>("batch_launch", {
+    profileIds,
+    headless: options.headless ?? false,
+    concurrency: options.concurrency,
+    staggerMs: options.stagger_ms,
+    retries: options.retries,
+  });
+
+export type BatchStopResult = {
+  stopped: { profile_id: string; stopped: boolean; error?: string }[];
+  not_running: { profile_id: string; stopped: boolean }[];
+  stopped_count: number;
+  not_running_count: number;
+};
+
+export const batchStop = (profileIds: string[]) =>
+  invoke<BatchStopResult>("batch_stop", { profileIds });
+
 /** A group of profiles that mirror each other's input. Returns the group name. */
 export const syncLaunch = (profileIds: string[], group?: string) =>
   invoke<string>("sync_launch", { profileIds, group });

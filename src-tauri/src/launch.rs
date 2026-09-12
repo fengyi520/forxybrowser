@@ -27,11 +27,11 @@ pub fn resolve_binary() -> Result<PathBuf> {
         }
     }
     #[cfg(target_os = "macos")]
-    let guess = "/Users/kritos/Documents/GitHub/ShardXBrowser/build/src/out/Release_GN_arm64/ShardX.app/Contents/MacOS/ShardX";
+    let guess = "/Applications/ShardX.app/Contents/MacOS/ShardX";
     #[cfg(target_os = "windows")]
-    let guess = "C:\\Program Files\\ShardX\\ShardX.exe";
+    let guess = "C:\\Program Files\\forxybrowser\\chrome.exe";
     #[cfg(target_os = "linux")]
-    let guess = "/opt/shardx/shardx";
+    let guess = "/opt/forxybrowser/chrome";
     let pb = PathBuf::from(guess);
     if pb.exists() {
         return Ok(pb);
@@ -65,6 +65,46 @@ pub async fn launch_profile(
 /// As `launch_profile`, but joins the browser to a synchronisation group:
 /// every profile launched under the same `sync_group` mirrors input.
 pub async fn launch_profile_synced(
+    profile_id: &str,
+    enable_cdp: bool,
+    headless: bool,
+    sync_group: Option<&str>,
+    bus_port: u16,
+    bus_token: &str,
+) -> Result<LaunchOutcome> {
+    let outcome = launch_profile_synced_inner(
+        profile_id,
+        enable_cdp,
+        headless,
+        sync_group,
+        bus_port,
+        bus_token,
+    )
+    .await;
+    match &outcome {
+        Ok(_) => crate::webhook::fire(
+            "profile.launched",
+            serde_json::json!({
+                "profile_id": profile_id,
+                "headless": headless,
+                "sync_group": sync_group.map(|g| g.to_string()),
+            }),
+        ),
+        Err(e) => crate::webhook::fire(
+            "profile.launch_failed",
+            serde_json::json!({
+                "profile_id": profile_id,
+                "headless": headless,
+                "error": e.to_string(),
+            }),
+        ),
+    }
+    outcome
+}
+
+/// The actual launch; wrapped by `launch_profile_synced` so webhook events
+/// fire exactly once per attempt (success or failure).
+async fn launch_profile_synced_inner(
     profile_id: &str,
     enable_cdp: bool,
     headless: bool,

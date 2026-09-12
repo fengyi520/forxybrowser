@@ -6,9 +6,9 @@ import { EngineManagerCard } from "./EngineManagerCard";
 /// browser engines come from before installing anything.
 const SOURCES = [
   {
-    name: "版本清单 runtime.json",
-    url: "https://raw.githubusercontent.com/ProxyShard/ShardBrowser/main/runtime.json",
-    desc: "引擎列表、版本号、校验信息由 GitHub 仓库的 runtime.json 提供；应用启动时请求一次以检测可用的引擎与更新。",
+    name: "版本清单 remote-manifest.json",
+    url: "本地缓存（未配置仓库地址）",
+    desc: "当前未配置远程仓库地址：引擎列表、版本号与校验信息取自应用数据目录下缓存的 remote-manifest.json；配置仓库地址后，启动时会请求一次并刷新该缓存。",
   },
   {
     name: "安装包 CDN",
@@ -53,7 +53,7 @@ export function EnginesPage() {
         </div>
         <p className="m-0 mt-2.5 text-paragraph-xs text-text-soft-400">
           提示：如需更换为你自己的下载源，可以联系维护者把
-          <code className="mono mx-1 rounded-4 bg-bg-weak-50 px-1 py-px text-[10.5px]">runtime.json</code>
+          <code className="mono mx-1 rounded-4 bg-bg-weak-50 px-1 py-px text-[10.5px]">remote-manifest.json</code>
           与 CDN 密钥替换为私有地址。
         </p>
       </div>

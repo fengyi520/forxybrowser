@@ -8,3 +8,6 @@ ui-kit/node_modules/
 
 # 品牌图标备份（回滚用，不入库）
 src-tauri/icons-backup-shardx/
+
+# 引擎本地缓存（离线/预置引擎包，不入库）
+engine-cache/

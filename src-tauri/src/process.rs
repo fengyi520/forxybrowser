@@ -97,6 +97,16 @@ impl Tracker {
                     eprintln!("[launcher] add_runtime({profile_id}) failed: {e}");
                 }
             }
+
+            // Outbound webhook: a managed browser window has fully exited.
+            crate::webhook::fire(
+                "profile.exited",
+                serde_json::json!({
+                    "profile_id": profile_id,
+                    "uptime_ms": started_at.elapsed().as_millis() as u64,
+                    "temporary": temporary,
+                }),
+            );
             // Tear down temporary profile (config + udd) on close.
             if temporary {
                 match crate::profile::delete(&profile_id) {

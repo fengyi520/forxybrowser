@@ -1,0 +1,400 @@
+//! Scheduled tasks (定时任务).
+//!
+//! A background loop fires the cookies robot (`robot::start`) on a chosen set
+//! of profiles at fixed intervals or at a daily / weekly wall-clock time.
+//! This is the "养号" driver: schedule a batch of accounts to browse at a
+//! quiet hour, and every trigger launches each profile's own robot config
+//! (scroll speed, dwell, no-images/videos, headless, close-after).
+//!
+//! Design:
+//! - One json file under the config root (`schedules.json`), cached in a
+//!   process-global registry with write-through saves.
+//! - The loop ticks every 2s and only touches due tasks; `last_run_date`
+//!   stops daily/weekly tasks from re-firing inside the same local day and
+//!   gives them catch-up when the app was closed at trigger time.
+//! - Everything is fire-and-forget from the API: `run_task` spawns robot
+//!   starts in a tiny bounded batch and never blocks a caller.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{Datelike, NaiveTime};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::store;
+
+/// How a task is triggered.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Trigger {
+    /// Repeat every N milliseconds after the previous run (or creation).
+    Interval { interval_ms: u64 },
+    /// Run once per day at local "HH:MM".
+    Daily { time: String },
+    /// Run once per week at local "HH:MM" on `weekday` (1 = Monday … 7 = Sunday).
+    Weekly { weekday: u32, time: String },
+}
+
+impl Trigger {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Trigger::Interval { interval_ms } => {
+                anyhow::ensure!(*interval_ms >= 10_000, "interval must be at least 10 seconds");
+                Ok(())
+            }
+            Trigger::Daily { time } => parse_hhmm(time).map(|_| ()),
+            Trigger::Weekly { weekday, time } => {
+                anyhow::ensure!((1..=7).contains(weekday), "weekday must be 1..=7 (1 = Monday)");
+                parse_hhmm(time).map(|_| ())
+            }
+        }
+    }
+}
+
+/// User-editable payload for create / update.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskInput {
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    pub profile_ids: Vec<String>,
+    pub trigger: Trigger,
+    /// "YYYY-MM-DD" window; empty = unbounded.
+    #[serde(default)]
+    pub start_date: String,
+    /// "YYYY-MM-DD" window; empty = unbounded.
+    #[serde(default)]
+    pub end_date: String,
+}
+
+/// One persisted schedule (runtime stats included).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScheduledTask {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub profile_ids: Vec<String>,
+    pub trigger: Trigger,
+    pub start_date: String,
+    pub end_date: String,
+    /// UTC RFC3339 creation time; also the anchor for interval timing.
+    pub created_at: String,
+    /// UTC RFC3339 of the last execution (scheduled or manual).
+    pub last_run_at: Option<String>,
+    /// Local execution date "YYYY-MM-DD"; guards daily/weekly tasks.
+    pub last_run_date: Option<String>,
+    /// Human summary of the last run, e.g. "started 3, already running 1".
+    pub last_run_result: Option<String>,
+    pub run_count: u64,
+}
+
+impl Default for ScheduledTask {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            profile_ids: Vec::new(),
+            trigger: Trigger::Interval { interval_ms: 3_600_000 },
+            start_date: String::new(),
+            end_date: String::new(),
+            created_at: String::new(),
+            last_run_at: None,
+            last_run_date: None,
+            last_run_result: None,
+            run_count: 0,
+        }
+    }
+}
+
+/// Outcome of one profile inside a schedule run.
+#[derive(Debug, Clone)]
+pub struct RunReport {
+    pub profile_id: String,
+    pub started: bool,
+    pub already_running: bool,
+    pub error: Option<String>,
+}
+
+// ---- storage & in-process registry ----
+
+static TASKS: Mutex<Option<Vec<ScheduledTask>>> = Mutex::new(None);
+
+fn path() -> Result<PathBuf> {
+    Ok(store::config_root()?.join("schedules.json"))
+}
+
+fn load_tasks() -> Result<Vec<ScheduledTask>> {
+    let p = path()?;
+    if !p.exists() {
+        return Ok(Vec::new());
+    }
+    let body = std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+    serde_json::from_str(&body).context("parse schedules.json")
+}
+
+fn save_tasks(tasks: &[ScheduledTask]) -> Result<()> {
+    let p = path()?;
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&p, serde_json::to_string_pretty(tasks)?)?;
+    Ok(())
+}
+
+fn lock_cache() -> Result<std::sync::MutexGuard<'static, Option<Vec<ScheduledTask>>>> {
+    // SAFETY: TASKS is a 'static, never-moved global; the guard borrows it
+    // for as long as it lives, which is what MutexGuard does normally.
+    let g = TASKS
+        .lock()
+        .map_err(|_| anyhow!("scheduler registry poisoned"))?;
+    Ok(g)
+}
+
+fn ensure_loaded(g: &mut Option<Vec<ScheduledTask>>) {
+    if g.is_none() {
+        *g = Some(load_tasks().unwrap_or_default());
+    }
+}
+
+pub fn list() -> Result<Vec<ScheduledTask>> {
+    let mut g = lock_cache()?;
+    ensure_loaded(&mut g);
+    Ok(g.as_ref().expect("initialized above").clone())
+}
+
+/// Create (`existing_id` None) or update a task. Returns the stored task.
+pub fn upsert(input: TaskInput, existing_id: Option<&str>) -> Result<ScheduledTask> {
+    input.trigger.validate()?;
+    let mut g = lock_cache()?;
+    ensure_loaded(&mut g);
+    let tasks = g.as_mut().expect("initialized above");
+    if let Some(id) = existing_id {
+        let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
+            return Err(anyhow!("no schedule `{id}`"));
+        };
+        task.name = input.name;
+        task.enabled = input.enabled;
+        task.profile_ids = input.profile_ids;
+        task.trigger = input.trigger;
+        task.start_date = input.start_date;
+        task.end_date = input.end_date;
+        let out = task.clone();
+        save_tasks(tasks)?;
+        return Ok(out);
+    }
+    let task = ScheduledTask {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: input.name,
+        enabled: input.enabled,
+        profile_ids: input.profile_ids,
+        trigger: input.trigger,
+        start_date: input.start_date,
+        end_date: input.end_date,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        last_run_at: None,
+        last_run_date: None,
+        last_run_result: None,
+        run_count: 0,
+    };
+    tasks.push(task.clone());
+    save_tasks(tasks)?;
+    Ok(task)
+}
+
+/// Remove a task; returns whether one was removed.
+pub fn delete(id: &str) -> Result<bool> {
+    let mut g = lock_cache()?;
+    ensure_loaded(&mut g);
+    let tasks = g.as_mut().expect("initialized above");
+    let before = tasks.len();
+    tasks.retain(|t| t.id != id);
+    if tasks.len() == before {
+        return Ok(false);
+    }
+    save_tasks(tasks)?;
+    Ok(true)
+}
+
+// ---- due-time logic ----
+
+/// A task is due when enabled, inside its date window, and its trigger's
+/// condition became true since the last run.
+fn is_due(task: &ScheduledTask, now: &chrono::DateTime<chrono::Local>) -> bool {
+    if !task.enabled {
+        return false;
+    }
+    let today = now.format("%Y-%m-%d").to_string();
+    if !task.start_date.is_empty() && today < task.start_date {
+        return false;
+    }
+    if !task.end_date.is_empty() && today > task.end_date {
+        return false;
+    }
+    let already_today = task.last_run_date.as_deref() == Some(today.as_str());
+    match &task.trigger {
+        Trigger::Interval { interval_ms } => {
+            let base = task
+                .last_run_at
+                .as_deref()
+                .or(Some(task.created_at.as_str()))
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            let Some(base) = base else { return false };
+            chrono::Utc::now()
+                >= base + chrono::Duration::milliseconds(*interval_ms as i64)
+        }
+        Trigger::Daily { time } => {
+            let Ok(target) = parse_hhmm(time) else { return false };
+            !already_today && now.time() >= target
+        }
+        Trigger::Weekly { weekday, time } => {
+            let Ok(target) = parse_hhmm(time) else { return false };
+            let iso_wd = now.weekday().num_days_from_monday() + 1;
+            !already_today && iso_wd == *weekday && now.time() >= target
+        }
+    }
+}
+
+fn parse_hhmm(s: &str) -> Result<NaiveTime> {
+    let parts: Vec<&str> = s.split(':').collect();
+    let h: u32 = parts
+        .first()
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| anyhow!("bad time `{s}`, expected HH:MM"))?;
+    let m: u32 = parts
+        .get(1)
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| anyhow!("bad time `{s}`, expected HH:MM"))?;
+    NaiveTime::from_hms_opt(h, m, 0).ok_or_else(|| anyhow!("bad time `{s}`, expected HH:MM"))
+}
+
+// ---- execution ----
+
+/// Start the robot on every profile of the task, two at a time. Never fails
+/// the caller; a profile that errors is reported in the returned list.
+pub async fn run_task(task: &ScheduledTask) -> Vec<RunReport> {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+    let mut handles = Vec::new();
+    for id in &task.profile_ids {
+        let permit = match sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let id = id.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            match crate::robot::start(&id) {
+                Ok(true) => RunReport { profile_id: id, started: true, already_running: false, error: None },
+                Ok(false) => RunReport { profile_id: id, started: false, already_running: true, error: None },
+                Err(e) => RunReport { profile_id: id, started: false, already_running: false, error: Some(e.to_string()) },
+            }
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn summarize(reports: &[RunReport]) -> String {
+    let started = reports.iter().filter(|r| r.started).count();
+    let already = reports.iter().filter(|r| r.already_running).count();
+    let failed = reports.iter().filter(|r| r.error.is_some()).count();
+    if reports.is_empty() {
+        "no profiles".to_string()
+    } else if failed > 0 {
+        format!("started {started}, already running {already}, failed {failed}")
+    } else {
+        format!("started {started}, already running {already}")
+    }
+}
+
+fn mark_ran(id: &str, reports: &[RunReport]) -> Result<()> {
+    let now_utc = chrono::Utc::now().to_rfc3339();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut g = lock_cache()?;
+    ensure_loaded(&mut g);
+    let tasks = g.as_mut().expect("initialized above");
+    let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
+        return Ok(());
+    };
+    task.last_run_at = Some(now_utc);
+    task.last_run_date = Some(today);
+    task.last_run_result = Some(summarize(reports));
+    task.run_count = task.run_count.saturating_add(1);
+    save_tasks(tasks)
+}
+
+/// Run + record the outcome + fire the webhook. Used by both the loop and the
+/// manual "run now" API.
+pub async fn execute_and_mark(task: &ScheduledTask) -> Vec<RunReport> {
+    let reports = run_task(task).await;
+    if let Err(e) = mark_ran(&task.id, &reports) {
+        eprintln!("[scheduler] {}: mark_ran failed: {e}", task.id);
+    }
+    crate::webhook::fire(
+        "schedule.triggered",
+        json!({
+            "schedule_id": task.id,
+            "schedule_name": task.name,
+            "profile_ids": task.profile_ids,
+            "started": reports.iter().filter(|r| r.started).count(),
+            "already_running": reports.iter().filter(|r| r.already_running).count(),
+            "failed": reports.iter().filter(|r| r.error.is_some()).count(),
+        }),
+    );
+    reports
+}
+
+/// Run a task right now, even when disabled, and record it.
+pub async fn run_now(id: &str) -> Result<Vec<RunReport>> {
+    let task = list()?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| anyhow!("no schedule `{id}`"))?;
+    Ok(execute_and_mark(&task).await)
+}
+
+// ---- background loop ----
+
+static LOOP_STARTED: std::sync::Once = std::sync::Once::new();
+
+/// Start the scheduler tick once. Safe to call from anywhere in the app; the
+/// Tauri async runtime is already up by the time profiles can run.
+pub fn ensure_running() {
+    LOOP_STARTED.call_once(|| {
+        tauri::async_runtime::spawn(loop_fn());
+    });
+}
+
+async fn loop_fn() {
+    eprintln!("[scheduler] loop started");
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let tasks = match list() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[scheduler] list failed: {e}");
+                continue;
+            }
+        };
+        let now = chrono::Local::now();
+        for task in tasks {
+            if is_due(&task, &now) {
+                eprintln!(
+                    "[scheduler] firing {name} ({id})",
+                    name = task.name,
+                    id = task.id
+                );
+                execute_and_mark(&task).await;
+            }
+        }
+    }
+}

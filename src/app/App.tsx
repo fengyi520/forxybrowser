@@ -9,9 +9,11 @@ import { BrowsersPage } from "../pages/browsers";
 import { ProxiesPage } from "../pages/proxies";
 import { SyncPage } from "../pages/sync";
 import { FingerprintsPage } from "../pages/fingerprints";
+import { FingerprintCheckPage } from "../pages/fingerprint-check";
 import { ExtensionsPage } from "../pages/extensions";
 import { EnginesPage } from "../pages/engines";
 import { BookmarksPage } from "../pages/bookmarks";
+import { SchedulesPage } from "../pages/schedules";
 import { TrashPage } from "../pages/trash";
 import { ApiPage } from "../pages/api";
 import { SettingsPage } from "../pages/settings";
@@ -40,9 +42,11 @@ export function App() {
             {section === "proxies" && <ProxiesPage />}
             {section === "sync" && <SyncPage />}
             {section === "fingerprints" && <FingerprintsPage />}
+            {section === "fingerprint-check" && <FingerprintCheckPage />}
             {section === "engines" && <EnginesPage />}
             {section === "extensions" && <ExtensionsPage />}
             {section === "bookmarks" && <BookmarksPage />}
+            {section === "schedules" && <SchedulesPage />}
             {section === "trash" && <TrashPage />}
             {section === "api" && <ApiPage />}
             {section === "settings" && <SettingsPage />}
@@ -54,3 +58,4 @@ export function App() {
     </>
   );
 }
+

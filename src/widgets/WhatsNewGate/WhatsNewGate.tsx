@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { useNav } from "../../shared/model/navigation";
 
-const SEEN_KEY = "shardx-patchlog-seen-version";
+const SEEN_KEY = "forxybrowser-patchlog-seen-version";
 
 /** After a version bump, drop the operator on Settings, where the update
  *  check now lives. Renders nothing. */

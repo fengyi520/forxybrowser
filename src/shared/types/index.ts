@@ -3,10 +3,11 @@ export type Section =
   | "browsers"
   | "proxies"
   | "engines"
-  | "proxyshard"
+  | "fingerprint-check"
   | "fingerprints"
   | "extensions"
   | "bookmarks"
+  | "schedules"
   | "sync"
   | "trash"
   | "api"
@@ -58,10 +59,13 @@ export type RtStatus = {
 };
 export type RtProgress = {
   label: string;
-  phase: "download" | "extract";
+  phase: "download" | "extract" | "retry" | "local";
   received: number;
   total: number;
   percent: number;
+  /** present when phase === "retry" */
+  attempt?: number;
+  max?: number;
 };
 export type RtEngineStatus = {
   id: string;
@@ -102,3 +106,4 @@ export type NetworkChain = {
   /** Fixed hint about profile-bound proxies reshaping the chain. */
   bound_note: string | null;
 };
+

@@ -1,5 +1,6 @@
 use crate::{settings, store};
 use anyhow::{Context, Result};
+use crate::vault;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -71,13 +72,13 @@ pub fn load() -> Result<ProxyStore> {
     if !path.exists() {
         return Ok(ProxyStore::default());
     }
-    let body = fs::read_to_string(&path)?;
+    let body = vault::read_text(&path).or_else(|_| fs::read_to_string(&path)).unwrap_or_default();
     Ok(serde_json::from_str(&body).unwrap_or_default())
 }
 
 fn save(s: &ProxyStore) -> Result<()> {
     let body = serde_json::to_string_pretty(s)?;
-    fs::write(store::proxies_path()?, body)?;
+    vault::write_text(&store::proxies_path()?, &body)?;
     Ok(())
 }
 
@@ -310,6 +311,51 @@ fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
         notes,
         use_upstream: false,
     })
+}
+
+/// Parse the raw OS proxy string (Windows `ProxyServer` value or `HTTP(S)_PROXY`
+/// env var) into an entry that geo checks / chaining can use. Handles both the
+/// plain `host:port` / `scheme://host:port` forms and Windows' segmented
+/// `http=…;https=…;socks=…` form; prefers https, then http, then socks. A bare
+/// `host:port` is treated as HTTP, which is what most local agents expose.
+pub fn from_system(raw: &str) -> Option<ProxyEntry> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Windows Internet Settings: ProxyServer is "host:port" or
+    // "http=host:port;https=host:port;socks=host:port".
+    let segments: Vec<&str> = if raw.contains('=') && raw.contains(';') {
+        raw.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
+    } else {
+        vec![raw]
+    };
+    let mut best: Option<(ProxyEntry, u8)> = None;
+    for seg in segments {
+        let (order, body) = match seg.split_once('=') {
+            Some((k, v)) => {
+                let order = match k.trim().to_ascii_lowercase().as_str() {
+                    "https" => 0,
+                    "http" => 1,
+                    "socks" | "socks5" | "socks5h" => 2,
+                    _ => continue,
+                };
+                (order, v.trim())
+            }
+            None => (1, seg),
+        };
+        let kind = match order {
+            0 => ProxyKind::Https,
+            2 => ProxyKind::Socks5,
+            _ => ProxyKind::Http,
+        };
+        let Some(entry) = parse_one(body, &kind) else { continue };
+        best = match best {
+            Some((_, o)) if o <= order => best,
+            _ => Some((entry, order)),
+        };
+    }
+    best.map(|(e, _)| e)
 }
 
 /// Save many entries; returns count actually persisted (deduped on host:port:user).
@@ -639,6 +685,7 @@ pub async fn geo_check_via(entry: Option<&ProxyEntry>, provider_override: Option
         "ip-api.com" => "http://ip-api.com/json/?fields=status,message,query,country,countryCode,regionName,city,isp,timezone,lat,lon",
         "ipapi.co" => "https://ipapi.co/json/",
         "ipwho.is" => "https://ipwho.is/",
+        "ippure" => "https://my.ippure.com/v1/info",
         _ => "http://ip-api.com/json/?fields=status,message,query,country,countryCode,regionName,city,isp,timezone,lat,lon",
     };
 
@@ -737,6 +784,53 @@ pub async fn geo_check_via(entry: Option<&ProxyEntry>, provider_override: Option
                 is_hosting,
                 fraud_score: None,
                 risk: String::new(),
+            }
+        },
+        "ippure" => {
+            // IPPure (my.ippure.com/v1/info): free, no key. Returns the
+            // caller's egress IP with ASN + composite fraud score; lat/lon
+            // come back as strings.
+            let asn = body.get("asn").and_then(|v| v.as_u64()).map(|v| v.to_string()).unwrap_or_default();
+            let as_org = s(&body, "asOrganization");
+            let isp = if as_org.is_empty() {
+                if asn.is_empty() { String::new() } else { format!("AS{}", asn) }
+            } else if asn.is_empty() {
+                as_org
+            } else {
+                format!("{} (AS{})", as_org, asn)
+            };
+            let lat = body.get("latitude").and_then(|v| v.as_str()).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let lon = body.get("longitude").and_then(|v| v.as_str()).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let fraud = body.get("fraudScore").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let residential = body.get("isResidential").and_then(|v| v.as_bool());
+            GeoInfo {
+                ip: s(&body, "ip"),
+                country: s(&body, "country"),
+                country_code: s(&body, "countryCode"),
+                region: s(&body, "region"),
+                city: s(&body, "city"),
+                isp,
+                timezone: s(&body, "timezone"),
+                latitude: lat,
+                longitude: lon,
+                provider,
+                proxy: match residential {
+                    Some(true) => Some(false),
+                    Some(false) => Some(true),
+                    None => None,
+                },
+                proxy_type: match residential {
+                    Some(false) => Some("datacenter".into()),
+                    _ => None,
+                },
+                is_hosting: match residential {
+                    Some(false) => Some(true),
+                    Some(true) => Some(false),
+                    None => None,
+                },
+                fraud_score: fraud,
+                risk: String::new(),
+                ..Default::default()
             }
         },
         _ => GeoInfo {
@@ -1265,4 +1359,5 @@ mod tests {
         assert_eq!(out[1].country, "US");
     }
 }
+
 

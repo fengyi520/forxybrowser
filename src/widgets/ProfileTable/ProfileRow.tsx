@@ -115,7 +115,7 @@ export function ProfileRow({ profile, proxy, onMenu }: {
         // text/plain (Firefox refuses to start a drag without text/plain, and
         // some Chromium variants hide custom MIME values from
         // `dataTransfer.types` during dragover for cross-origin reasons).
-        e.dataTransfer.setData("application/x-shardx-profile", p.id);
+        e.dataTransfer.setData("application/x-forxybrowser-profile", p.id);
         e.dataTransfer.setData("text/plain", p.id);
         // Replace the default full-row ghost (it obscures the folder tabs and
         // stops the drop event firing on them) with a tiny chip near the cursor.

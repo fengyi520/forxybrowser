@@ -17,11 +17,15 @@ use tauri::{Emitter, Window};
 use tokio::io::AsyncWriteExt;
 
 const PUB_BASE: &str = "https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev";
-/// Version manifest (GitHub raw) — one tiny GET yields every archive's current
-/// etag, so install/status checks never poll R2/S3 per-archive.
-const MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/ProxyShard/ShardBrowser/main/runtime.json";
-const LAUNCHER_RELEASE_REPO: &str = "ProxyShard/ShardBrowser";
+/// Version manifest source. Empty until the project publishes its own repo:
+/// with no manifest URL the manifest is read from the local on-disk cache
+/// (`remote-manifest.json`) only, and the built-in engine specs still work.
+/// Archive downloads themselves always come from the project CDN (PUB_BASE).
+const MANIFEST_URL: &str = "";
+/// Own release repo for the launcher self-update check. Empty until the
+/// project is published under its own org: an empty repo turns the update
+/// check into a no-op (latest: None) instead of querying a repo we do not own.
+const LAUNCHER_RELEASE_REPO: &str = "";
 /// Chromium version baked into the current bundle (used for Mac Framework path).
 pub const CHROMIUM_VERSION: &str = "152.0.7977.65";
 
@@ -76,7 +80,7 @@ pub fn builtin_engines() -> Vec<EngineSpec> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     return vec![EngineSpec {
         id: "ShardX-Mac-arm64".into(),
-        label: "ShardX browser (macOS arm64)".into(),
+        label: "forxybrowser engine (macOS arm64)".into(),
         archive_key: "ShardX-Mac-arm64.zip".into(),
         root_dir: "ShardX-Mac-arm64".into(),
         binary_rel: "ShardX.app/Contents/MacOS/ShardX".into(),
@@ -86,7 +90,7 @@ pub fn builtin_engines() -> Vec<EngineSpec> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     return vec![EngineSpec {
         id: "ShardX-Windows".into(),
-        label: "ShardX browser (Windows x64)".into(),
+        label: "forxybrowser engine (Windows x64)".into(),
         archive_key: "ShardX-Windows.zip".into(),
         root_dir: "ShardX-Windows".into(),
         binary_rel: "chrome.exe".into(),
@@ -96,7 +100,7 @@ pub fn builtin_engines() -> Vec<EngineSpec> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     return vec![EngineSpec {
         id: "ShardX-Linux".into(),
-        label: "ShardX browser (Linux x64)".into(),
+        label: "forxybrowser engine (Linux x64)".into(),
         archive_key: "ShardX-Linux.zip".into(),
         root_dir: "ShardX-Linux".into(),
         binary_rel: "chrome".into(),
@@ -169,9 +173,9 @@ fn engine_from_key(key: &str) -> Option<EngineSpec> {
 
 fn human_engine_label(id: &str) -> String {
     match id {
-        "ShardX-Windows" => return "ShardX browser (Windows x64)".into(),
-        "ShardX-Mac-arm64" => return "ShardX browser (macOS arm64)".into(),
-        "ShardX-Linux" => return "ShardX browser (Linux x64)".into(),
+        "ShardX-Windows" => return "forxybrowser engine (Windows x64)".into(),
+        "ShardX-Mac-arm64" => return "forxybrowser engine (macOS arm64)".into(),
+        "ShardX-Linux" => return "forxybrowser engine (Linux x64)".into(),
         _ => {}
     }
     id.to_string()
@@ -485,7 +489,7 @@ pub struct RuntimeStatus {
     pub min_launcher_version: Option<String>,
     pub launcher_version: String,
 }
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 struct RemoteManifest {
     archives: std::collections::HashMap<String, String>,
     chromium_version: Option<String>,
@@ -511,10 +515,41 @@ struct RemoteManifest {
     min_launcher_version: Option<String>,
 }
 
-/// Fetch the version manifest (GitHub raw) — one request yielding every
-/// archive's current etag + the chromium version, so install/status never poll
-/// R2/S3 per-archive. Empty/None when unreachable.
+fn remote_manifest_path() -> Result<PathBuf> {
+    Ok(runtime_dir()?.join("remote-manifest.json"))
+}
+
+async fn load_cached_manifest() -> RemoteManifest {
+    let Ok(p) = remote_manifest_path() else {
+        return RemoteManifest::default();
+    };
+    tokio::fs::read_to_string(&p)
+        .await
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+async fn save_cached_manifest(m: &RemoteManifest) -> Result<()> {
+    let p = remote_manifest_path()?;
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    tokio::fs::write(&p, serde_json::to_string_pretty(m)?).await?;
+    Ok(())
+}
+
+/// Fetch the version manifest: one request yielding every archive's current
+/// etag + the chromium version, so install/status never poll R2/S3 per-archive.
+///
+/// When a remote repo is configured (MANIFEST_URL non-empty) the newest copy
+/// is fetched and cached to disk, so a later offline run still knows the
+/// last-seen versions. When the repo is left empty only the on-disk cache is
+/// consulted (built-in engine specs keep everything working).
 async fn fetch_manifest() -> RemoteManifest {
+    if MANIFEST_URL.is_empty() {
+        return load_cached_manifest().await;
+    }
     async fn inner() -> Option<RemoteManifest> {
         let resp = reqwest::Client::new().get(MANIFEST_URL).send().await.ok()?;
         if !resp.status().is_success() {
@@ -546,7 +581,11 @@ async fn fetch_manifest() -> RemoteManifest {
             min_launcher_version: str_field("min_launcher_version"),
         })
     }
-    inner().await.unwrap_or_default()
+    let m = inner().await.unwrap_or_default();
+    if !m.archives.is_empty() || m.chromium_version.is_some() {
+        let _ = save_cached_manifest(&m).await;
+    }
+    m
 }
 
 /// Migrate every `*.json` in `dir` to a new engine descriptor: bump
@@ -918,8 +957,68 @@ fn installed_binary(spec: &EngineSpec) -> bool {
     engine_binary(spec).map(|p| p.exists()).unwrap_or(false)
 }
 
-/// Stream archive -> temp file -> extract; emits `runtime:progress` events.
-async fn download_and_extract(window: &Window, spec: &ArchiveSpec, base: &Path) -> Result<String> {
+/// Shared archive cache under the runtime dir: keeps one zip per archive key so
+/// re-installs / re-seeds never re-download what is already on disk.
+fn archive_cache_dir() -> Result<PathBuf> {
+    Ok(runtime_dir()?.join("engine-cache"))
+}
+
+/// Optional manual archive source. When the directory named by
+/// `FORXY_ENGINE_CACHE_DIR` (or `./engine-cache` next to the repo) holds
+/// `<key>`, that file is used verbatim and no download happens: the offline /
+/// dev seeding path for putting an archive into the cache by hand.
+fn manual_cache_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("FORXY_ENGINE_CACHE_DIR") {
+        let p = PathBuf::from(d);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    // Packaged installs often ship an offline `engine-cache/` beside the
+    // launcher, where the working directory is unreliable — check the exe's
+    // own folder before falling back to the process cwd.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("engine-cache");
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let local = std::env::current_dir().ok()?.join("engine-cache");
+    local.is_dir().then_some(local)
+}
+
+/// A zip archive starts with the `PK\x03\x04` local-file-header magic.
+fn zip_is_valid(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else { return false };
+    let mut head = [0u8; 4];
+    f.read_exact(&mut head).is_ok() && head == [0x50, 0x4b, 0x03, 0x04]
+}
+
+fn read_etag_file(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Emit a `runtime:progress` event with a given phase.
+fn emit_progress(window: &Window, spec: &ArchiveSpec, phase: &str, received: u64, total: u64) {
+    let percent = if total > 0 { received * 100 / total } else { 0 };
+    let _ = window.emit(
+        "runtime:progress",
+        serde_json::json!({
+            "label": spec.label,
+            "phase": phase,
+            "received": received,
+            "total": total,
+            "percent": percent,
+        }),
+    );
+}
+
+/// Stream `spec.key` from the CDN into a temp file then rename it into `dst`.
+/// Emits per-percent download progress. Returns the archive etag.
+async fn download_to(window: &Window, spec: &ArchiveSpec, cache_dir: &Path, dst: &Path) -> Result<String> {
     let url = format!("{PUB_BASE}/{}", spec.key);
     let mut resp = reqwest::Client::new().get(&url).send().await?.error_for_status()?;
     let total = resp.content_length().unwrap_or(0);
@@ -930,7 +1029,7 @@ async fn download_and_extract(window: &Window, spec: &ArchiveSpec, base: &Path) 
         .map(|s| s.trim_matches('"').to_string())
         .unwrap_or_default();
 
-    let tmp = base.join(format!("{}.tmp", spec.key));
+    let tmp = cache_dir.join(format!("{}.tmp", spec.key));
     {
         let mut out = tokio::fs::File::create(&tmp).await?;
         let mut received: u64 = 0;
@@ -942,34 +1041,27 @@ async fn download_and_extract(window: &Window, spec: &ArchiveSpec, base: &Path) 
             let pct = if total > 0 { received * 100 / total } else { 0 };
             if pct != last_pct {
                 last_pct = pct;
-                let _ = window.emit(
-                    "runtime:progress",
-                    serde_json::json!({
-                        "label": spec.label,
-                        "phase": "download",
-                        "received": received,
-                        "total": total,
-                        "percent": pct,
-                    }),
-                );
+                emit_progress(window, spec, "download", received, total);
             }
         }
         out.flush().await?;
     }
 
-    let _ = window.emit(
-        "runtime:progress",
-        serde_json::json!({
-            "label": spec.label,
-            "phase": "extract",
-            "received": total,
-            "total": total,
-            "percent": 100,
-        }),
-    );
+    if !zip_is_valid(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        anyhow::bail!(
+            "downloaded archive is invalid (not a zip): {}",
+            dst.display()
+        );
+    }
+    fs::rename(&tmp, dst)?;
+    Ok(etag)
+}
 
-    let zip_path = tmp.clone();
-    let dest = base.to_path_buf();
+/// Extract `zip_path` into `dest`.
+async fn extract_archive(zip_path: &Path, dest: &Path) -> Result<()> {
+    let zip_path = zip_path.to_path_buf();
+    let dest = dest.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
         // On macOS / Linux shell out to the system `unzip`: the Rust `zip`
         // crate's `extract()` does not restore symlinks (rewrites them as
@@ -1014,9 +1106,84 @@ async fn download_and_extract(window: &Window, spec: &ArchiveSpec, base: &Path) 
             Ok(())
         }
     })
-    .await??;
+    .await?
+}
 
-    let _ = fs::remove_file(&tmp);
+/// Maximum download attempts before giving up.
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
+
+/// Resolve the archive for `spec` (local cache first, else a download with
+/// retry/backoff) and extract it into `base`. Emits `runtime:progress`
+/// events (`download` / `retry` / `extract`) and returns the archive etag
+/// (empty when the archive came from a local cache with no recorded etag).
+async fn download_and_extract(window: &Window, spec: &ArchiveSpec, base: &Path) -> Result<String> {
+    let cache_dir = archive_cache_dir()?;
+    fs::create_dir_all(&cache_dir)?;
+    let cached = cache_dir.join(&spec.key);
+    let etag_path = cache_dir.join(format!("{}.etag", spec.key));
+
+    // Cache-first: prefer a manual cache (dev/offline seed), then the
+    // auto-download cache under the runtime dir.
+    let mut source: Option<PathBuf> = manual_cache_dir().map(|d| d.join(&spec.key)).filter(|p| p.is_file());
+    if source.is_none() && cached.is_file() {
+        source = Some(cached.clone());
+    }
+    if let Some(p) = source {
+        let etag = read_etag_file(&etag_path);
+        emit_progress(window, spec, "local", 0, 0);
+        extract_archive(&p, base).await?;
+        #[cfg(unix)]
+        {
+            if let Ok(root) = runtime_dir() {
+                fix_unix_exec_bits(&root);
+            }
+        }
+        return Ok(etag);
+    }
+
+    // No cached archive: download into the cache dir (tmp -> rename), retrying
+    // transient failures with a short backoff (1s / 2s / 4s).
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        match download_to(window, spec, &cache_dir, &cached).await {
+            Ok(etag) => {
+                let _ = fs::write(&etag_path, &etag);
+                break;
+            }
+            Err(e) if attempt < MAX_DOWNLOAD_ATTEMPTS => {
+                eprintln!(
+                    "[runtime] download {} attempt {}/{} failed: {e}",
+                    spec.label, attempt, MAX_DOWNLOAD_ATTEMPTS
+                );
+                let _ = fs::remove_file(&cached);
+                let _ = window.emit(
+                    "runtime:progress",
+                    serde_json::json!({
+                        "label": spec.label,
+                        "phase": "retry",
+                        "attempt": attempt,
+                        "max": MAX_DOWNLOAD_ATTEMPTS,
+                        "received": 0,
+                        "total": 0,
+                        "percent": 0,
+                    }),
+                );
+                let backoff = 1u64 << (attempt - 1); // 1s, 2s, 4s
+                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    emit_progress(window, spec, "extract", 0, 0);
+    if let Err(e) = extract_archive(&cached, base).await {
+        // A corrupt cached archive is worse than no cache: drop it so the next
+        // attempt re-downloads fresh instead of failing forever on the same file.
+        let _ = fs::remove_file(&cached);
+        let _ = fs::remove_file(&etag_path);
+        return Err(e);
+    }
 
     // Linux/mac archives produced on Windows lose every Unix exec bit;
     // restore +x on every ELF/Mach-O file under the runtime tree (not
@@ -1029,7 +1196,7 @@ async fn download_and_extract(window: &Window, spec: &ArchiveSpec, base: &Path) 
         }
     }
 
-    Ok(etag)
+    Ok(read_etag_file(&etag_path))
 }
 
 /// First-4-bytes magic check; matches ELF + every Mach-O flavour.
@@ -1305,8 +1472,37 @@ pub async fn runtime_uninstall(engine_id: String) -> Result<RuntimeStatus, Strin
 }
 /// Install (or force-reinstall) one engine by id and return the full status.
 /// Never runs on app start: the UI calls it explicitly from Settings.
+/// Install (or force-reinstall) one engine by id and return the full status.
+/// Never runs on app start: the UI calls it explicitly from Settings.
+/// Wrapper for `runtime_install_inner` so webhook events fire once per attempt.
 #[tauri::command]
 pub async fn runtime_install(
+    window: Window,
+    engine_id: String,
+    force: bool,
+) -> Result<RuntimeStatus, String> {
+    let outcome = runtime_install_inner(window, engine_id.clone(), force).await;
+    match &outcome {
+        Ok(_) => crate::webhook::fire(
+            "engine.install_done",
+            serde_json::json!({
+                "engine_id": engine_id,
+                "force": force,
+            }),
+        ),
+        Err(e) => crate::webhook::fire(
+            "engine.install_failed",
+            serde_json::json!({
+                "engine_id": engine_id,
+                "force": force,
+                "error": e.to_string(),
+            }),
+        ),
+    }
+    outcome
+}
+
+async fn runtime_install_inner(
     window: Window,
     engine_id: String,
     force: bool,
@@ -1468,6 +1664,17 @@ fn is_newer(latest: &str, current: &str) -> bool {
 #[tauri::command]
 pub async fn launcher_update_check(app: tauri::AppHandle) -> Result<LauncherVersionInfo, String> {
     let current = app.package_info().version.to_string();
+
+    // No release repo configured yet: there is no public update channel to
+    // query, so report "no update" instead of hitting a repo we do not own.
+    if LAUNCHER_RELEASE_REPO.is_empty() {
+        return Ok(LauncherVersionInfo {
+            current,
+            latest: None,
+            update_available: false,
+            release_url: None,
+        });
+    }
 
     let url = format!("https://api.github.com/repos/{LAUNCHER_RELEASE_REPO}/releases/latest");
     let client = reqwest::Client::builder()

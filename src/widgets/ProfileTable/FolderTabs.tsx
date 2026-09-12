@@ -16,7 +16,7 @@ const badge = (active: boolean) =>
   );
 
 const readDragId = (e: React.DragEvent) =>
-  e.dataTransfer.getData("application/x-shardx-profile") || e.dataTransfer.getData("text/plain");
+  e.dataTransfer.getData("application/x-forxybrowser-profile") || e.dataTransfer.getData("text/plain");
 
 export function FolderTabs() {
   const profiles = useProfile((s) => s.profiles);

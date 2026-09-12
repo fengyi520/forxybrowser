@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import {
   PlayIcon,
@@ -8,9 +9,11 @@ import {
 } from "../../../shared/icons";
 import { useProfile } from "../../../entities/profile";
 import { useT } from "../../../shared/i18n";
+import { BatchLaunchDialog } from "./BatchLaunchDialog";
 
 export function BulkActionsBar() {
   const t = useT();
+  const [dialogOpen, setDialogOpen] = useState(false);
   const count = useProfile((s) => s.selected.size);
   const bulkLaunch = useProfile((s) => s.bulkLaunch);
   const bulkLaunchSynced = useProfile((s) => s.bulkLaunchSynced);
@@ -24,7 +27,14 @@ export function BulkActionsBar() {
   return (
     <div className="flex items-center gap-2 rounded-8 bg-primary-alpha-10 py-1 pl-3 pr-1 text-label-xs text-primary-base ring-1 ring-inset ring-primary-alpha-24">
       <span>{t("{n} selected", { n: count })}</span>
-      <Button variant="neutral" mode='stroke' className="pr-4" size="2xsmall" leftIcon={<PlayIcon className="size-3.5" />} onClick={bulkLaunch}>{t("Launch")}</Button>
+      <Button variant="neutral" mode='stroke' className="pr-4" size="2xsmall" leftIcon={<PlayIcon className="size-3.5" />} onClick={() => setDialogOpen(true)}>{t("Launch")}</Button>
+      {dialogOpen && (
+        <BatchLaunchDialog
+          count={count}
+          onClose={() => setDialogOpen(false)}
+          onConfirm={(opts) => { setDialogOpen(false); void bulkLaunch(opts); }}
+        />
+      )}
       {/* Meaningless for a single profile, so it only appears for a group. */}
       {count >= 2 && (
         <Button

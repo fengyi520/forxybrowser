@@ -200,19 +200,21 @@ function LockNotice() {
         shipped binary is exactly the kind of string that gets found and matched against a
         product.
       </p>
-      <div>
-        <Button
-          size="xsmall"
-          variant="neutral"
-          mode="stroke"
-          onClick={() => openUrl(withUtm(data.repoUrl)).catch(() => {})}
-        >
-          <span className="mr-1.5 inline-grid place-items-center align-middle">
-            <StarOutlineIcon className="size-[14px]" />
-          </span>
-          Star the repository
-        </Button>
-      </div>
+      {data.repoUrl && (
+        <div>
+          <Button
+            size="xsmall"
+            variant="neutral"
+            mode="stroke"
+            onClick={() => openUrl(withUtm(data.repoUrl)).catch(() => {})}
+          >
+            <span className="mr-1.5 inline-grid place-items-center align-middle">
+              <StarOutlineIcon className="size-[14px]" />
+            </span>
+            Star the repository
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

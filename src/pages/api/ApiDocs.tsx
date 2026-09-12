@@ -62,9 +62,20 @@ const PROFILE_ROWS = [
   { m: "DELETE", p: "/profiles/{id}", d: "Delete a profile (to the trash)." },
   { m: "POST", p: "/profiles/{id}/start", d: "Launch it; the reply carries the CDP URL." },
   { m: "POST", p: "/profiles/{id}/stop", d: "Close it." },
+  { m: "POST", p: "/profiles/batch/start", d: "Start up to 8 profiles at once (concurrency, stagger, retries)." },
+  { m: "POST", p: "/profiles/batch/stop", d: "Stop a batch of profiles by id." },
   { m: "GET", p: "/profiles/{id}/cookies", d: "Export the profile's cookies." },
   { m: "POST", p: "/profiles/{id}/cookies", d: "Import cookies into the profile." },
-  { m: "GET", p: "/running", d: "Profiles that are open right now." },
+  { m: "GET", p: "/profiles/{id}/fingerprint/coherence", d: "Fingerprint consistency score and issues (static, plus live when the window is open)." },
+  { m: "GET", p: "/running", d: "Profiles open right now — pid, cdp, uptime, robot state and proxy." },
+];
+
+const SCHEDULE_ROWS = [
+  { m: "GET", p: "/schedules", d: "List scheduled tasks (定时任务)." },
+  { m: "POST", p: "/schedules", d: "Create one: profiles + interval / daily / weekly trigger." },
+  { m: "PATCH", p: "/schedules/{id}", d: "Edit a schedule." },
+  { m: "DELETE", p: "/schedules/{id}", d: "Delete a schedule." },
+  { m: "POST", p: "/schedules/{id}/run", d: "Run a schedule right now." },
 ];
 
 const LIBRARY_ROWS = [
@@ -82,6 +93,7 @@ const LIBRARY_ROWS = [
   { m: "GET", p: "/trash", d: "Deleted profiles." },
   { m: "POST", p: "/trash/{id}/restore", d: "Restore one." },
   { m: "DELETE", p: "/trash/{id}", d: "Delete it for good." },
+  { m: "POST", p: "/webhooks/test", d: "Send a test webhook POST with a given config." },
 ];
 
 const CURL = `export API=http://127.0.0.1:40326
@@ -130,8 +142,8 @@ const MCP_JSON = `{
       "command": "node",
       "args": ["<install path>/index.js"],
       "env": {
-        "SHARDX_API": "http://127.0.0.1:<port>",
-        "SHARDX_TOKEN": "<token>"
+        "FORXY_API": "http://127.0.0.1:<port>",
+        "FORXY_TOKEN": "<token>"
       }
     }
   }
@@ -174,6 +186,13 @@ export function ApiDocs({ open, onClose }: { open: boolean; onClose: () => void 
 
       <Section title={t("Library, proxies, folders, trash")}>
         <Endpoints rows={LIBRARY_ROWS} />
+      </Section>
+
+      <Section title={t("Scheduled tasks")}>
+        <Endpoints rows={SCHEDULE_ROWS} />
+        <P>
+          {t("Each trigger runs the cookies robot on every selected profile, reading that profile's own robot.json (scroll speed, dwell, no-images / no-videos, headless). Batch start lets you fan out to up to 8 profiles with a concurrency cap, a per-slot stagger and automatic retries.")}
+        </P>
       </Section>
 
       <Section title={t("Health and the AI gateway")}>

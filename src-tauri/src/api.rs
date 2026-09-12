@@ -2,6 +2,7 @@
 // 127.0.0.1:<api_port>; every endpoint except /health requires Bearer JWT (HS256).
 
 use std::io::Write;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
@@ -659,6 +660,15 @@ struct BatchStartReq {
     profile_ids: Vec<String>,
     #[serde(default)]
     headless: bool,
+    /// How many launches may run at once (1..=8; default 2).
+    #[serde(default)]
+    concurrency: Option<usize>,
+    /// Extra delay between launch attempts in ms (default 800).
+    #[serde(default)]
+    stagger_ms: Option<u64>,
+    /// Extra attempts per failed profile (default 1 -> up to 2 tries).
+    #[serde(default)]
+    retries: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -667,20 +677,69 @@ struct BatchStopReq {
 }
 
 /// Launch several profiles in one request. Each profile reports its own
-/// outcome; a failure in one does not abort the rest.
+/// outcome; a failure in one does not abort the rest. Launches are throttled
+/// by `concurrency` and staggered by `stagger_ms` so a big batch does not
+/// spike the CPU; each failed profile gets up to `retries` extra attempts.
 async fn batch_start_profiles(Json(body): Json<BatchStartReq>) -> ApiResult {
     let headless = body.headless;
+    let concurrency = body.concurrency.unwrap_or(2).clamp(1, 8);
+    let stagger_ms = body.stagger_ms.unwrap_or(800);
+    let retries = body.retries.unwrap_or(1).min(5);
+
+    // Dedupe while keeping the caller's order.
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = body
+        .profile_ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut handles = Vec::new();
+    for (idx, id) in ids.into_iter().enumerate() {
+        let permit = match sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let slot = idx % concurrency;
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            if stagger_ms > 0 && slot > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(slot as u64 * stagger_ms)).await;
+            }
+            let mut last_err: Option<String> = None;
+            for attempt in 0..=retries {
+                match crate::launch::launch_profile(&id, true, headless).await {
+                    Ok(outcome) => return (id.clone(), Ok(outcome), attempt),
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        if attempt < retries {
+                            tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
+                        }
+                    }
+                }
+            }
+            (id.clone(), Err(last_err.unwrap_or_default()), retries)
+        }));
+    }
     let mut started = Vec::new();
     let mut failed = Vec::new();
-    for id in body.profile_ids {
-        match crate::launch::launch_profile(&id, true, headless).await {
-            Ok(outcome) => started.push(json!({
-                "profile_id": id,
-                "pid": outcome.pid,
-                "headless": headless,
-                "cdp": outcome.cdp,
-            })),
-            Err(e) => failed.push(json!({ "profile_id": id, "error": e.to_string() })),
+    for h in handles {
+        if let Ok((id, res, attempt)) = h.await {
+            match res {
+                Ok(outcome) => started.push(json!({
+                    "profile_id": id,
+                    "pid": outcome.pid,
+                    "headless": headless,
+                    "cdp": outcome.cdp,
+                    "attempts": attempt + 1,
+                })),
+                Err(e) => failed.push(json!({
+                    "profile_id": id,
+                    "error": e,
+                    "attempts": retries + 1,
+                })),
+            }
         }
     }
     crate::notify_store_changed("profiles");
@@ -689,6 +748,10 @@ async fn batch_start_profiles(Json(body): Json<BatchStartReq>) -> ApiResult {
         "failed": failed,
         "started_count": started.len(),
         "failed_count": failed.len(),
+        "requested_count": started.len() + failed.len(),
+        "concurrency": concurrency,
+        "stagger_ms": stagger_ms,
+        "retries": retries,
     })))
 }
 
@@ -814,8 +877,158 @@ async fn robot_status(Path(id): Path<String>) -> ApiResult {
     })))
 }
 
-async fn list_running() -> Json<Value> {
-    Json(json!(crate::process::Tracker::shared().running()))
+// ---- scheduled tasks (定时任务：定时跑 cookies 机器人养号) ----
+
+#[derive(Deserialize)]
+struct ScheduleBody {
+    name: String,
+    #[serde(default)]
+    enabled: bool,
+    profile_ids: Vec<String>,
+    trigger: crate::scheduler::Trigger,
+    #[serde(default)]
+    start_date: String,
+    #[serde(default)]
+    end_date: String,
+}
+
+impl ScheduleBody {
+    fn into_input(self) -> crate::scheduler::TaskInput {
+        crate::scheduler::TaskInput {
+            name: self.name,
+            enabled: self.enabled,
+            profile_ids: self.profile_ids,
+            trigger: self.trigger,
+            start_date: self.start_date,
+            end_date: self.end_date,
+        }
+    }
+}
+
+async fn list_schedules() -> ApiResult {
+    let tasks = crate::scheduler::list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(tasks)))
+}
+
+async fn create_schedule(Json(body): Json<ScheduleBody>) -> ApiResult {
+    let task = crate::scheduler::upsert(body.into_input(), None)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::notify_store_changed("schedules");
+    Ok(Json(json!(task)))
+}
+
+async fn update_schedule(Path(id): Path<String>, Json(body): Json<ScheduleBody>) -> ApiResult {
+    let task = crate::scheduler::upsert(body.into_input(), Some(&id))
+        .map_err(|e| {
+            if e.to_string().starts_with("no schedule") {
+                err(StatusCode::NOT_FOUND, e.to_string())
+            } else {
+                err(StatusCode::BAD_REQUEST, e.to_string())
+            }
+        })?;
+    crate::notify_store_changed("schedules");
+    Ok(Json(json!(task)))
+}
+
+async fn delete_schedule(Path(id): Path<String>) -> ApiResult {
+    let removed = crate::scheduler::delete(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::notify_store_changed("schedules");
+    Ok(Json(json!({ "deleted": removed })))
+}
+
+async fn run_schedule(Path(id): Path<String>) -> ApiResult {
+    let reports = crate::scheduler::run_now(&id)
+        .await
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    crate::notify_store_changed("schedules");
+    Ok(Json(json!({
+        "schedule_id": id,
+        "reports": reports.iter().map(|r| json!({
+            "profile_id": r.profile_id,
+            "started": r.started,
+            "already_running": r.already_running,
+            "error": r.error,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+/// Fingerprint coherence report for one profile (static + live when running).
+async fn fingerprint_coherence_ep(Path(id): Path<String>) -> ApiResult {
+    let report = crate::coherence::run_for(&id)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let v = serde_json::to_value(report)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(v))
+}
+
+/// POST a real webhook now; `event` defaults to "robot.started" when absent.
+#[derive(Deserialize, Default)]
+struct WebhookTestReq {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    secret: String,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default)]
+    timeout_ms: u64,
+    #[serde(default)]
+    event: String,
+}
+
+async fn webhook_test_ep(Json(body): Json<WebhookTestReq>) -> ApiResult {
+    let cfg = crate::webhook::WebhookSettings {
+        enabled: true,
+        url: body.url,
+        secret: body.secret,
+        events: body.events,
+        timeout_ms: body.timeout_ms.max(500),
+    };
+    let event = if body.event.is_empty() { "robot.started".to_string() } else { body.event };
+    let out = crate::webhook::test(&cfg, &event)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("webhook test failed: {e}")))?;
+    Ok(Json(out))
+}
+
+/// Profiles that are open right now, enriched with the profile name, folder,
+/// bound proxy label and whether the cookies robot is running on it.
+async fn list_running() -> ApiResult {
+    let running = crate::process::Tracker::shared().running();
+    let profiles = crate::profile::list_all().unwrap_or_default();
+    let by_id: HashMap<&str, &crate::profile::ProfileMeta> =
+        profiles.iter().map(|p| (p.id.as_str(), p)).collect();
+    let proxies = crate::proxy::list().unwrap_or_default();
+    let out: Vec<Value> = running
+        .into_iter()
+        .map(|r| {
+            let meta = by_id.get(r.profile_id.as_str());
+            let proxy_label = meta
+                .and_then(|m| m.proxy_id.as_deref())
+                .and_then(|pid| proxies.iter().find(|pr| pr.id == pid))
+                .map(|pr| {
+                    if !pr.name.trim().is_empty() {
+                        pr.name.clone()
+                    } else {
+                        format!("{}:{}", pr.host, pr.port)
+                    }
+                });
+            json!({
+                "profile_id": r.profile_id,
+                "name": meta.map(|m| m.name.clone()).unwrap_or_default(),
+                "pid": r.pid,
+                "cdp": r.cdp,
+                "uptime_ms": r.uptime_ms,
+                "robot_running": crate::robot::is_running(&r.profile_id),
+                "folder": meta.map(|m| m.folder.clone()).unwrap_or_default(),
+                "proxy": proxy_label,
+            })
+        })
+        .collect();
+    Ok(Json(json!(out)))
 }
 
 async fn list_fingerprints() -> ApiResult {
@@ -1159,6 +1372,9 @@ pub async fn serve(secret: String, port: u16) {
         .route("/profiles/:id/robot/start", post(robot_start))
         .route("/profiles/:id/robot/stop", post(robot_stop))
         .route("/profiles/:id/robot/status", get(robot_status))
+        .route("/schedules", get(list_schedules).post(create_schedule))
+        .route("/schedules/:id", patch(update_schedule).delete(delete_schedule))
+        .route("/schedules/:id/run", post(run_schedule))
         .route("/folders", get(list_folders))
         .route("/folders/:folder", patch(rename_folder_ep).delete(delete_folder_ep))
         .route("/folders/:folder/profiles", post(create_profile_in_folder))
@@ -1177,6 +1393,8 @@ pub async fn serve(secret: String, port: u16) {
         .route("/trash/:id/restore", post(restore_trash))
         .route("/logs", get(logs_tail))
         .route("/logs/enable", post(logs_enable))
+        .route("/profiles/:id/fingerprint/coherence", get(fingerprint_coherence_ep))
+        .route("/webhooks/test", post(webhook_test_ep))
         .nest("/v1", crate::openai_api::router())
         .route_layer(middleware::from_fn(auth));
 

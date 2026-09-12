@@ -1,4 +1,4 @@
-use crate::store;
+use crate::{store, vault, webhook};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -14,7 +14,7 @@ pub struct Settings {
     #[serde(default = "default_language")]
     pub language: String,
     /// Geo-IP checker provider used by the proxy "Test" button.
-    /// One of "ip-api.com" | "ipapi.co" | "ipwho.is".
+    /// One of "ip-api.com" | "ipapi.co" | "ipwho.is" | "ippure".
     #[serde(default)]
     pub geo_checker: Option<String>,
     /// "fingerprint" (use the screen from the bound fingerprint) or
@@ -88,6 +88,13 @@ pub struct Settings {
     /// chat-completions provider (OpenAI, a relay, a local LLM).
     #[serde(default)]
     pub ai_gateway: Option<AiGateway>,
+
+    // ---- Outbound webhook notifications ----
+    /// POST JSON envelopes to a URL when profiles launch/fail/exit, the
+    /// cookies robot runs, or an engine finishes installing. Full payload
+    /// shape in `webhook.rs`.
+    #[serde(default)]
+    pub webhook: Option<webhook::WebhookSettings>,
 }
 
 /// Upstream LLM for the OpenAI-compatible gateway.
@@ -319,9 +326,10 @@ pub fn load() -> Result<Settings> {
             network_proxy: None,
             engine_id: None,
             ai_gateway: None,
+            webhook: None,
         });
     }
-    let body = fs::read_to_string(&path)?;
+    let body = vault::read_text(&path).or_else(|_| fs::read_to_string(&path)).unwrap_or_default();
     Ok(serde_json::from_str(&body).unwrap_or_default())
 }
 
@@ -366,6 +374,7 @@ pub fn parse_extra_args(raw: &str) -> Vec<String> {
 
 pub fn save(s: &Settings) -> Result<()> {
     let body = serde_json::to_string_pretty(s)?;
-    fs::write(store::settings_path()?, body)?;
+    vault::write_text(&store::settings_path()?, &body)?;
     Ok(())
 }
+

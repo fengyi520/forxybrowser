@@ -25,6 +25,7 @@ export const zh: Record<string, string> = {
   "System proxy": "系统代理",
   "Custom proxy": "自定义代理",
   "Detected OS proxy: {v}": "检测到系统代理：{v}",
+  "Test exit IP": "测试出口 IP",
   "Use the network environment as an upstream proxy (chained)": "使用网络环境作为前置代理（链式）",
   "Network environment: custom → {v}": "网络环境：自定义 → {v}",
   "Network environment: custom (not configured)": "网络环境：自定义（未配置）",
@@ -72,6 +73,7 @@ export const zh: Record<string, string> = {
   "Fingerprints": "指纹",
   "Extensions": "扩展",
   "Bookmarks": "书签",
+  "Schedules": "定时任务",
   "System": "系统",
   "Trash": "回收站",
   "Patch log": "更新日志",
@@ -82,7 +84,6 @@ export const zh: Record<string, string> = {
   "Copied API URL": "已复制 API 地址",
   "Documentation": "文档",
   "Copy API base URL": "复制 API 基础地址",
-  "Open the full Automation API reference on docs.proxyshard.com": "在 docs.proxyshard.com 打开自动化 API 完整文档",
 
   // ---- Version pill ----
   "checking for updates…": "正在检查更新…",
@@ -245,6 +246,29 @@ export const zh: Record<string, string> = {
     "会出现在该文件夹下每个环境的书签栏里，位于名为",
   "— binding replaces": "— 绑定将替换",
   "Blank uses the address itself": "留空则使用地址本身",
+
+  // ---- Scheduled tasks / API docs ----
+  "Scheduled tasks": "定时任务",
+  "List scheduled tasks (定时任务).": "列出定时任务。",
+  "Create one: profiles + interval / daily / weekly trigger.": "新建：选择环境 + 间隔 / 每日 / 每周触发。",
+  "Edit a schedule.": "编辑定时任务。",
+  "Delete a schedule.": "删除定时任务。",
+  "Run a schedule right now.": "立即执行一次定时任务。",
+  "Start up to 8 profiles at once (concurrency, stagger, retries).":
+    "一次最多启动 8 个环境（可配并发数、错峰间隔、自动重试）。",
+  "Stop a batch of profiles by id.": "按 id 批量停止环境。",
+  "Batch launch {n} profiles": "批量启动 {n} 个环境",
+  "Windows launch in throttled waves — concurrency caps parallel launches, stagger keeps CPU low, retries recover the odd failed one. One failure never aborts the rest.":
+    "窗口按节流队列逐个启动——并发数控制同时启动的数量，错峰间隔降低 CPU 峰值，重试可以恢复偶发失败。单个失败不会中断整批。",
+  "Parallel launches": "并发启动数",
+  "Stagger between slots": "错峰间隔",
+  "Retries per failure": "失败重试次数",
+  "retry": "重试",
+  "Launching…": "启动中…",
+  "Profiles open right now — pid, cdp, uptime, robot state and proxy.":
+    "当前打开的环境 — pid、cdp、运行时长、机器人状态与代理。",
+  "Each trigger runs the cookies robot on every selected profile, reading that profile's own robot.json (scroll speed, dwell, no-images / no-videos, headless). Batch start lets you fan out to up to 8 profiles with a concurrency cap, a per-slot stagger and automatic retries.":
+    "每个触发点会在选中的环境上跑一次 cookies 机器人，自动读取该环境自己的 robot.json（滚动速度、停留时长、不加载图片 / 视频、无头模式）。批量启动支持最多 8 个环境并发，可配并发上限、逐槽位错峰与自动重试。",
 
   // ---- Extension library ----
   "No extensions in the library yet.": "库里还没有扩展。",
@@ -460,9 +484,8 @@ export const zh: Record<string, string> = {
   "Direct": "直连",
   "— direct —": "— 直连 —",
   "— direct connection —": "— 直连 —",
-  "No UDP support — QUIC/HTTP-3 disabled at launch. Click for docs.":
-    "不支持 UDP——启动时禁用 QUIC/HTTP-3。点击查看文档。",
-  "ProxyShard residential": "ProxyShard 住宅",
+  "No UDP support — QUIC/HTTP-3 disabled at launch.":
+    "不支持 UDP——启动时禁用 QUIC/HTTP-3。",
 
   // ---- Proxy products / orders ----
   "Buy": "购买",
@@ -488,15 +511,11 @@ export const zh: Record<string, string> = {
   "Account": "账户",
   "dashboard": "控制台",
   "Open dashboard": "打开控制台",
-  "Open the ProxyShard dashboard in your browser": "在浏览器中打开 ProxyShard 控制台",
-  "Open proxyshard.com — residential SOCKS5 with UDP_ASSOCIATE + p0f-spoofed exit":
-    "打开 proxyshard.com — 住宅 SOCKS5，支持 UDP_ASSOCIATE + p0f 伪装出口",
   "API key": "API 密钥",
   "paste API key…": "粘贴 API 密钥…",
   "No key set yet.": "尚未设置密钥。",
   "Add a valid API key above to view traffic, manage orders, and buy proxies.":
     "在上方填入有效的 API 密钥，即可查看流量、管理订单与购买代理。",
-  "Paste your ProxyShard": "粘贴你的 ProxyShard",
   "Promo code (optional)": "优惠码（可选）",
   "Generate proxies": "生成代理",
   "Residential": "住宅",
@@ -566,6 +585,7 @@ export const zh: Record<string, string> = {
   "ip-api.com (45 req/min, HTTP)": "ip-api.com（45 次/分，HTTP）",
   "ipapi.co (1k/day, HTTPS)": "ipapi.co（1000 次/天，HTTPS）",
   "ipwho.is (10k/month, HTTPS)": "ipwho.is（1 万次/月，HTTPS）",
+  "IPPure (my.ippure.com, HTTPS)": "IPPure（my.ippure.com，HTTPS）",
   "On (send DNT: 1)": "开（发送 DNT: 1）",
 
   // ---- Network settings (hot apply) ----
@@ -760,6 +780,9 @@ export const zh: Record<string, string> = {
   "A fresh fingerprint config for this host's OS.": "为本机系统生成一份新的指纹配置。",
   "The same, for windows / macos / linux.": "同上，可指定 windows / macos / linux。",
   "The fingerprint library.": "指纹库。",
+  "Fingerprint consistency score and issues (static, plus live when the window is open).":
+    "指纹一致性评分与问题列表（静态检查；窗口打开时还会与真实浏览器实时对比）。",
+  "Send a test webhook POST with a given config.": "用给定配置发送一条测试 Webhook POST。",
   "List proxies.": "列出代理。",
   "Add a proxy.": "添加代理。",
   "Remove a proxy.": "删除代理。",
@@ -792,4 +815,98 @@ export const zh: Record<string, string> = {
   "Custom proxy is not configured yet — windows connect directly.": "自定义代理尚未配置——窗口将直连。",
   "Profiles with a bound proxy take over: Local network → Browser proxy → Target site; with chaining, the network environment becomes a hop before it.":
     "绑定代理的账号会改为：本地网络 → 浏览器代理 → 目标网站；开启链式后，网络环境会成为前置一跳。",
+
+  // ---- Webhook notifications ----
+  "Webhook notifications": "Webhook 通知",
+  "POSTs a signed JSON envelope to your endpoint whenever something notable happens — profile launch success / failure / exit, cookies robot lifecycle, engine install. The empty event list subscribes to everything. This is the heartbeat your automation dashboard reads instead of parsing local logs.":
+    "每当有重要事件发生——环境启动成功/失败/退出、Cookies 机器人生命周期、引擎安装——都会向你的端点 POST 一份签名 JSON。事件列表留空表示订阅全部。这是你的自动化后台读取心跳的来源，不必再去解析本地日志。",
+  "Events never block the launcher: one POST with a single retry, fire-and-forget.":
+    "事件绝不会阻塞启动器：每次只发一次 POST、自动重试一次，发完即忘。",
+  "Enable webhook notifications": "启用 Webhook 通知",
+  "Webhook URL": "Webhook URL",
+  "Signing secret (optional)": "签名密钥（可选）",
+  "HMAC-SHA256 — sent as X-Forxy-Signature": "HMAC-SHA256 —— 通过 X-Forxy-Signature 请求头发送",
+  "Events": "事件",
+  "Nothing selected means every event.": "不选择表示订阅全部事件。",
+  "Timeout (ms)": "超时（毫秒）",
+  "Test webhook": "测试 Webhook",
+  "Webhook URL is empty": "Webhook URL 为空",
+  "Webhook delivered — HTTP {v}": "Webhook 已送达 —— HTTP {v}",
+  "Webhook responded with HTTP {v}": "Webhook 返回 HTTP {v}",
+  "Profile launched": "环境启动成功",
+  "Profile launch failed": "环境启动失败",
+  "Profile exited": "环境已退出",
+  "Cookies robot started": "Cookies 机器人开始",
+  "Cookies robot finished": "Cookies 机器人完成",
+  "Cookies robot failed": "Cookies 机器人失败",
+  "Engine install done": "引擎安装完成",
+  "Engine install failed": "引擎安装失败",
+
+  // ---- Fingerprint check page ----
+  "Fingerprint check": "指纹检测",
+  "Pick a profile": "选择一个账号",
+  "Run check": "开始检测",
+  "Browser took too long to start \u2014 click Run check again once the window is up.": "浏览器启动超时——窗口打开后请再次点击“开始检测”。",
+  "Reads the fingerprint the running browser actually exposes \u2014 UA, timezone, screen, canvas/WebGL/audio hashes, fonts. Start the window first, or let the button launch it for you.": "读取正在运行的浏览器实际暴露的指纹——UA、时区、屏幕、Canvas/WebGL/Audio 哈希、字体。先启动窗口，或直接点击按钮由软件代为启动。",
+  "Browser window is not running \u2014 running a check will open it first.": "浏览器窗口未运行——检测前会先打开它。",
+  "Open & check": "打开并检测",
+  "Fingerprint coherence": "指纹一致性",
+  "Compared the stored fingerprint against what the running browser actually exposes — every item below is a real or potential leak.":
+    "已把存储的指纹与正在运行的浏览器实际暴露的值逐项对比——下面每一条都是真实或潜在的泄露点。",
+  "Static self-consistency only. Start the window, or connect CDP, to also compare against the live browser.":
+    "仅做了静态自洽检查。启动窗口（或连接 CDP）后即可与真实浏览器做实时对比。",
+  "No contradictions found — the fingerprint is internally consistent.":
+    "未发现矛盾——指纹内部自洽。",
+  "expected {v}": "期望 {v}",
+  "actual {v}": "实际 {v}",
+  "Browser & platform": "浏览器与平台",
+  "Language & time": "语言与时区",
+  "Screen & window": "屏幕与窗口",
+  "Hardware & storage": "硬件与存储",
+  "Canvas / WebGL / audio": "Canvas / WebGL / 音频",
+  "Detected": "检测到",
+  "User agent": "User agent",
+  "Webdriver flag": "Webdriver 标记",
+  "Plugins": "插件",
+  "MIME types": "MIME 类型",
+  "Languages": "语言列表",
+  "UTC offset": "UTC 偏移",
+  "Screen": "屏幕",
+  "Avail": "可用区域",
+  "Color depth": "色彩深度",
+  "Pixel ratio": "像素比",
+  "Window": "窗口",
+  "Device memory": "内存",
+  "Max touch points": "最大触点数",
+  "Cookies enabled": "Cookie 可用",
+  "Do-not-track": "DNT 标记",
+  "Storage": "存储",
+  "WebGL vendor": "WebGL 厂商",
+  "WebGL renderer": "WebGL 渲染器",
+  "WebGL version": "WebGL 版本",
+
+  // ---- Deep device APIs (fingerprint check) ----
+  "Deep device APIs": "设备与高级 API",
+  "Secure context": "安全上下文",
+  "Device APIs are hidden on non-secure pages (first screen / about:blank) — run the check on a real site for full coverage.": "当前页面不是安全上下文(首屏 / about:blank),USB、蓝牙、电池等 API 会被浏览器隐藏——在真实网站上检测才能看到完整结果。",
+  "WebGPU adapter": "WebGPU 适配器",
+  "WebGPU not exposed": "WebGPU 未暴露(navigator.gpu 不存在)",
+  "Software rendered / adapter details hidden by browser": "软件渲染或浏览器隐藏了适配器详情",
+  "Device APIs": "设备 API",
+  "HID": "HID",
+  "Serial": "串口",
+  "WebXR": "WebXR",
+  "Keyboard": "键盘",
+  "Gamepad": "手柄",
+  "Bluetooth available": "蓝牙可用",
+  "Battery": "电池",
+  "Charging": "充电中",
+  "Discharging": "放电中",
+  "Network info": "网络信息",
+  "UA client hints": "UA 客户端提示",
+  "UA high entropy": "UA 高熵提示",
+  "WebRTC candidates": "WebRTC 候选",
+  "All *.local — mDNS obfuscation is on, real LAN IP is not exposed to the site.": "全部为 *.local —— mDNS 混淆生效,真实内网 IP 未暴露给网站。",
+  "Supported": "支持",
+  "Not supported": "不支持",
 };

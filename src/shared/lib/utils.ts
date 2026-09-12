@@ -45,17 +45,9 @@ export function daysUntil(unixSecs: number): number {
   return Math.max(0, Math.ceil((unixSecs * 1000 - Date.now()) / 86_400_000));
 }
 
-// Single UTM tag appended to every outbound proxyshard.com link.
-export const UTM_QS = "utm_source=shardx&utm_medium=referral&utm_campaign=shardx-launcher";
-export const withUtm = (url: string) => url + (url.includes("?") ? "&" : "?") + UTM_QS;
-
-// ProxyShard dashboard (account, billing, API key).
-export const DASHBOARD_URL = withUtm("https://dashboard.proxyshard.com/");
-
-// Docs URL behind the proxy UDP/No-UDP pill.
-export const UDP_DOCS_URL = withUtm("https://docs.proxyshard.com/eng/our-products/about-udp");
-
-export const GH_REPO_URL = "https://github.com/ProxyShard/ShardBrowser";
+// No repo/docs URLs are configured yet: keep `withUtm` as a passthrough so
+// callers that still reference it keep working once a real URL is set.
+export const withUtm = (url: string) => url;
 
 /// Build accept-language chain (primary → base → English fallback).
 export function deriveAcceptLanguage(loc: string): string {
@@ -72,7 +64,7 @@ export function deriveLanguagesArray(loc: string): string[] {
   return [loc, base, "en-US", "en"];
 }
 
-// 12-char lowercase alnum sticky-session id (matches ProxyShard's `sid` form).
+// 12-char lowercase alnum sticky-session id for rotating residential proxies.
 export const randSid = () => {
   const a = "abcdefghijklmnopqrstuvwxyz0123456789";
   let s = "";

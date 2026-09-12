@@ -12,7 +12,7 @@ export type Settings = {
   helper_enabled?: boolean;
   /** Which field kinds it reacts to. Empty means all of them. */
   helper_triggers?: string[];
-  /** Profile's camera is ShardX's rather than the machine's. */
+  /** Profile's camera is the app's virtual camera rather than the machine's. */
   camera_enabled?: boolean;
   /** Hide to the tray on close instead of quitting. */
   minimize_to_tray?: boolean;
@@ -39,7 +39,41 @@ export type Settings = {
     api_key: string;
     model: string;
   } | null;
+  /** Webhook event notification for automation dashboards. */
+  webhook?: WebhookSettings | null;
 };
+
+/** Outbound webhook configuration (snake_case matches the Rust side). */
+export type WebhookSettings = {
+  enabled: boolean;
+  url: string;
+  /** Optional HMAC-SHA256 signing secret, sent as `X-Forxy-Signature`. */
+  secret: string;
+  /** Subscribed events; empty = all events. */
+  events: string[];
+  /** Request timeout in milliseconds. */
+  timeout_ms: number;
+};
+
+/** Webhook test result from `webhook_test` (HTTP status + trimmed body). */
+export type WebhookTestResult = {
+  status: number;
+  ok: boolean;
+  body: string;
+};
+
+/** All events the launcher can deliver, for the settings checklist. */
+export const WEBHOOK_EVENTS: { value: string; label: string }[] = [
+  { value: "profile.launched", label: "Profile launched" },
+  { value: "profile.launch_failed", label: "Profile launch failed" },
+  { value: "profile.exited", label: "Profile exited" },
+  { value: "robot.started", label: "Cookies robot started" },
+  { value: "robot.finished", label: "Cookies robot finished" },
+  { value: "robot.failed", label: "Cookies robot failed" },
+  { value: "schedule.triggered", label: "Scheduled task fired" },
+  { value: "engine.install_done", label: "Engine install done" },
+  { value: "engine.install_failed", label: "Engine install failed" },
+];
 
 /** Where profiles, user-data, extensions and the trash live. */
 export type DataRootInfo = {
@@ -90,3 +124,25 @@ export type McpInstall = {
   /** Pretty-printed JSON: the `mcpServers` block, token and URL already filled in. */
   config: string;
 };
+
+/** Exit IP/location of the OS proxy, mirrored from Rust proxy::GeoInfo. */
+export type SystemProxyGeo = {
+  ip: string;
+  country: string;
+  country_code: string;
+  region: string;
+  city: string;
+  isp: string;
+  timezone: string;
+  latitude: number;
+  longitude: number;
+  provider: string;
+  proxy?: boolean | null;
+  proxy_type?: string | null;
+  is_vpn?: boolean | null;
+  is_tor?: boolean | null;
+  is_hosting?: boolean | null;
+  fraud_score?: number | null;
+  risk?: string;
+};
+

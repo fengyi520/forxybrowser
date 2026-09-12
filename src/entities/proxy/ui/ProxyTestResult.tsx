@@ -1,6 +1,4 @@
-import { openUrl } from "@tauri-apps/plugin-opener";
 import Badge from "../../../shared/ui/Badge";
-import { UDP_DOCS_URL } from "../../../shared/lib/utils";
 import type { ProxyEntry, ProxyTestSnapshot } from "../model/types";
 
 export function ProxyTestResult({ snap, kind, busy }: {
@@ -26,24 +24,21 @@ export function ProxyTestResult({ snap, kind, busy }: {
           UDP means for QUIC + WebRTC. HTTP proxies never have UDP, but the
           badge still tells the user why QUIC will be force-disabled at launch. */}
       {snap.udp_ms != null && kind === "socks5" && (
-        <button
-          type="button"
-          className="cursor-pointer flex items-center border-0 bg-transparent p-0 transition-[filter,transform] hover:brightness-110 active:translate-y-px"
-          title={`UDP relay works (${snap.udp_ms} ms) — QUIC enabled at launch. Click for docs.`}
-          onClick={() => { openUrl(UDP_DOCS_URL).catch(() => { }); }}
-        >
-          <Badge color="primary" variant='filled' size="small">UDP</Badge>
-        </button>
+        <Badge
+          color="primary"
+          variant="filled"
+          size="small"
+          title={`UDP relay works (${snap.udp_ms} ms) — QUIC enabled at launch.`}
+        >UDP</Badge>
       )}
       {snap.udp_ms == null && (
-        <button
-          type="button"
-          className="status-pill-no-udp relative flex items-center cursor-pointer rounded-full border-0 bg-transparent p-0 transition-[filter,transform] hover:brightness-110 active:translate-y-px"
-          title="No UDP support — QUIC/HTTP-3 disabled at launch. Click for docs."
-          onClick={() => { openUrl(UDP_DOCS_URL).catch(() => { }); }}
-        >
-          <Badge color="error" variant='filled' size="small">UDP</Badge>
-        </button>
+        <Badge
+          color="error"
+          variant="filled"
+          size="small"
+          className="status-pill-no-udp relative"
+          title="No UDP support — QUIC/HTTP-3 disabled at launch."
+        >UDP</Badge>
       )}
       {snap.tcp_ms != null && snap.ip && (
         <span

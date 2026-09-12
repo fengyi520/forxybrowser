@@ -145,6 +145,16 @@ fn next_rand() -> u64 {
 
 async fn run(profile_id: String, cfg: RobotConfig) {
     eprintln!("[robot] {profile_id}: starting (speed={}, dwell={}ms)", cfg.scroll_speed, cfg.dwell_ms);
+    crate::webhook::fire(
+        "robot.started",
+        json!({
+            "profile_id": profile_id,
+            "speed": cfg.scroll_speed,
+            "dwell_ms": cfg.dwell_ms,
+            "headless": cfg.headless,
+            "close_after": cfg.close_after,
+        }),
+    );
     let urls: Vec<String> = if cfg.urls.is_empty() {
         DEFAULT_URLS.iter().map(|s| s.to_string()).collect()
     } else {
@@ -156,11 +166,13 @@ async fn run(profile_id: String, cfg: RobotConfig) {
     if Tracker::shared().cdp(&profile_id).is_none() {
         if Tracker::shared().running().iter().any(|r| r.profile_id == profile_id) {
             eprintln!("[robot] {profile_id}: running headed but no CDP — cannot drive it");
+            crate::webhook::fire("robot.failed", json!({ "profile_id": profile_id, "reason": "no_cdp_on_headed" }));
             finish(&profile_id);
             return;
         }
         if let Err(e) = launch::launch_profile_synced(&profile_id, true, cfg.headless, None, 0, "").await {
             eprintln!("[robot] {profile_id}: launch failed: {e}");
+            crate::webhook::fire("robot.failed", json!({ "profile_id": profile_id, "reason": "launch_failed", "error": e.to_string() }));
             finish(&profile_id);
             return;
         }
@@ -177,6 +189,7 @@ async fn run(profile_id: String, cfg: RobotConfig) {
     }
     if !ready {
         eprintln!("[robot] {profile_id}: CDP never came up");
+        crate::webhook::fire("robot.failed", json!({ "profile_id": profile_id, "reason": "cdp_timeout" }));
         finish(&profile_id);
         return;
     }
@@ -202,6 +215,13 @@ async fn run(profile_id: String, cfg: RobotConfig) {
         let _ = Tracker::shared().kill(&profile_id).await;
     }
     finish(&profile_id);
+    crate::webhook::fire(
+        "robot.finished",
+        json!({
+            "profile_id": profile_id,
+            "close_after": cfg.close_after,
+        }),
+    );
     eprintln!("[robot] {profile_id}: done");
 }
 

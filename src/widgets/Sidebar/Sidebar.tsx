@@ -6,12 +6,14 @@ import {
   NavFingerprintsIcon,
   NavSettingsIcon,
   NavExtensionsIcon,
+  EyeIcon,
   NavBookmarksIcon,
   NavTrashIcon,
   NavApiIcon,
   NavEnginesIcon,
   ShardLogo,
   SyncIcon,
+  ClockIcon,
 } from "../../shared/icons";
 import type { Section } from "../../shared/types";
 import { useNav } from "../../shared/model/navigation";
@@ -36,6 +38,7 @@ export function Sidebar() {
       label: t("Library"),
       items: [
         { id: "fingerprints", label: t("Fingerprints"), svg: <NavFingerprintsIcon className="size-[18px]" /> },
+        { id: "fingerprint-check", label: t("Fingerprint check"), svg: <EyeIcon className="size-[18px]" /> },
         { id: "engines", label: t("Engines"), svg: <NavEnginesIcon className="size-[18px]" /> },
         { id: "extensions", label: t("Extensions"), svg: <NavExtensionsIcon className="size-[18px]" /> },
         { id: "bookmarks", label: t("Bookmarks"), svg: <NavBookmarksIcon className="size-[18px]" /> },
@@ -44,6 +47,7 @@ export function Sidebar() {
     {
       label: t("System"),
       items: [
+        { id: "schedules", label: t("Schedules"), svg: <ClockIcon className="size-[18px]" /> },
         { id: "trash", label: t("Trash"), svg: <NavTrashIcon className="size-[18px]" /> },
         { id: "api", label: t("API"), svg: <NavApiIcon className="size-[18px]" /> },
         { id: "settings", label: t("Settings"), svg: <NavSettingsIcon className="size-[18px]" /> },
@@ -92,3 +96,4 @@ export function Sidebar() {
     </aside>
   );
 }
+

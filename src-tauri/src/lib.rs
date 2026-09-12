@@ -5,7 +5,9 @@ mod api;
 mod bookmarks;
 mod chain;
 mod cdp_min;
+mod coherence;
 mod cookies;
+mod detect;
 mod extensions;
 mod fingerprints;
 mod launch;
@@ -15,14 +17,16 @@ mod openai_api;
 mod process;
 mod profile;
 mod proxy;
-mod psapi;
 mod robot;
 mod runtime;
+mod scheduler;
 mod settings;
 mod store;
 mod sync_bus;
 mod sync_tabs;
 mod trash;
+mod vault;
+mod webhook;
 
 use serde_json::Value;
 
@@ -86,8 +90,8 @@ fn mcp_install(app: tauri::AppHandle) -> Result<Value, String> {
                 "command": "node",
                 "args": [entry],
                 "env": {
-                    "SHARDX_API": format!("http://127.0.0.1:{}", s.api_port),
-                    "SHARDX_TOKEN": token,
+                    "FORXY_API": format!("http://127.0.0.1:{}", s.api_port),
+                    "FORXY_TOKEN": token,
                 }
             }
         }
@@ -1012,41 +1016,166 @@ fn proxy_bulk_save(entries: Vec<proxy::ProxyEntry>) -> Result<usize, String> {
 
 // ---- Launcher ----
 
-#[tauri::command]
-async fn launch(profile_id: String, headless: Option<bool>) -> Result<u32, String> {
-    // UI launches keep CDP on so cookie edits hot-apply to a live window;
-    // CDP listens on 127.0.0.1 only. The bus goes along even with no group so
-    // the page helper has somewhere to report.
+/// Launch one profile exactly like the UI Launch button: CDP on, bound
+/// account cookies re-injected, cookies robot auto-start. Shared by the
+/// single-launch command and the throttled batch launch below.
+async fn launch_one_ui(profile_id: &str, headless: bool) -> Result<u32, String> {
     if migrate::in_progress() {
         return Err("profiles are being moved — try again when that finishes".into());
     }
     let b = bus().await?;
-    let outcome = launch::launch_profile_synced(
-        &profile_id,
-        true,
-        headless.unwrap_or(false),
-        None,
-        b.port,
-        &b.token,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let outcome = launch::launch_profile_synced(profile_id, true, headless, None, b.port, &b.token)
+        .await
+        .map_err(|e| e.to_string())?;
 
     // Re-inject the bound account cookies right after the browser is up, so
     // session cookies (which Chromium drops on exit) come back too.
-    if let Ok(list) = cookies::account_list(&profile_id) {
+    if let Ok(list) = cookies::account_list(profile_id) {
         if !list.is_empty() {
-            let _ = cdp_min::network_set_cookies(&profile_id, &list).await;
+            let _ = cdp_min::network_set_cookies(profile_id, &list).await;
         }
     }
 
     // Cookies robot: auto-run under this window when enabled in settings.
-    if let Ok(cfg) = robot::load(&profile_id) {
+    if let Ok(cfg) = robot::load(profile_id) {
         if cfg.enabled {
-            let _ = robot::start(&profile_id);
+            let _ = robot::start(profile_id);
         }
     }
     Ok(outcome.pid)
+}
+
+#[tauri::command]
+async fn launch(profile_id: String, headless: Option<bool>) -> Result<u32, String> {
+    launch_one_ui(&profile_id, headless.unwrap_or(false)).await
+}
+
+/// Batch-launch several profiles the way the UI Launch button does, but
+/// throttled: at most `concurrency` launches in flight (1..=8, default 2),
+/// stagger per-slot starts by `stagger_ms` (default 800), and retry each
+/// failed profile up to `retries` extra times (default 1 -> up to 2 tries).
+/// One failure never aborts the rest. Mirrors the HTTP API's
+/// `/profiles/batch/start` with the UI's cookie/robot behaviour on top.
+#[tauri::command]
+async fn batch_launch(
+    profile_ids: Vec<String>,
+    headless: Option<bool>,
+    concurrency: Option<usize>,
+    stagger_ms: Option<u64>,
+    retries: Option<u32>,
+) -> Result<Value, String> {
+    let headless = headless.unwrap_or(false);
+    let concurrency = concurrency.unwrap_or(2).clamp(1, 8);
+    let stagger_ms = stagger_ms.unwrap_or(800);
+    let retries = retries.unwrap_or(1).min(5);
+
+    // Dedupe while keeping the caller's order.
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = profile_ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut handles = Vec::new();
+    for (idx, id) in ids.into_iter().enumerate() {
+        let permit = match sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let slot = idx % concurrency;
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            if stagger_ms > 0 && slot > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(slot as u64 * stagger_ms)).await;
+            }
+            let mut last_err: Option<String> = None;
+            for attempt in 0..=retries {
+                match launch_one_ui(&id, headless).await {
+                    Ok(pid) => return (id.clone(), Ok(pid), attempt),
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        if attempt < retries {
+                            tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
+                        }
+                    }
+                }
+            }
+            (id.clone(), Err(last_err.unwrap_or_default()), retries)
+        }));
+    }
+    let mut started = Vec::new();
+    let mut failed = Vec::new();
+    for h in handles {
+        if let Ok((id, res, attempt)) = h.await {
+            match res {
+                Ok(pid) => started.push(serde_json::json!({
+                    "profile_id": id,
+                    "pid": pid,
+                    "headless": headless,
+                    "attempts": attempt + 1,
+                })),
+                Err(e) => failed.push(serde_json::json!({
+                    "profile_id": id,
+                    "error": e,
+                    "attempts": retries + 1,
+                })),
+            }
+        }
+    }
+    crate::notify_store_changed("profiles");
+    Ok(serde_json::json!({
+        "started": started,
+        "failed": failed,
+        "started_count": started.len(),
+        "failed_count": failed.len(),
+        "requested_count": started.len() + failed.len(),
+        "concurrency": concurrency,
+        "stagger_ms": stagger_ms,
+        "retries": retries,
+    }))
+}
+
+/// Stop several profiles in one request. Profiles that were not running are
+/// reported under `not_running` rather than an error.
+#[tauri::command]
+async fn batch_stop(profile_ids: Vec<String>) -> Result<Value, String> {
+    let tracker = crate::process::Tracker::shared();
+    let mut stopped = Vec::new();
+    let mut not_running = Vec::new();
+    for id in profile_ids {
+        match tracker.kill(&id).await {
+            Ok(true) => stopped.push(serde_json::json!({ "profile_id": id, "stopped": true })),
+            Ok(false) => not_running.push(serde_json::json!({ "profile_id": id, "stopped": false })),
+            Err(e) => stopped.push(serde_json::json!({ "profile_id": id, "stopped": false, "error": e.to_string() })),
+        }
+    }
+    crate::notify_store_changed("profiles");
+    Ok(serde_json::json!({
+        "stopped": stopped,
+        "not_running": not_running,
+        "stopped_count": stopped.len(),
+        "not_running_count": not_running.len(),
+    }))
+}
+
+
+/// Live fingerprint check for a running profile (browserleaks-style). Reads
+/// the values straight from the engine via CDP — no host-side guessing.
+#[tauri::command]
+async fn fingerprint_detect(profile_id: String) -> Result<Value, String> {
+    crate::detect::run(&profile_id).await.map_err(|e| e.to_string())
+}
+
+/// Fingerprint coherence check for a profile: static self-consistency of the
+/// stored config + (when running) a live comparison against what the browser
+/// actually exposes. Returns `{ score, live_checked, issues[] }`.
+#[tauri::command]
+async fn fingerprint_coherence(profile_id: String) -> Result<Value, String> {
+    let report = crate::coherence::run_for(&profile_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
 // ---- Window synchronisation ----
@@ -1443,6 +1572,50 @@ fn robot_running_all() -> Result<Vec<String>, String> {
     Ok(robot::running_ids())
 }
 
+// ---- Scheduled tasks (定时任务养号) ----
+
+/// All saved schedules (including per-run stats).
+#[tauri::command]
+fn schedules_list() -> Result<Vec<scheduler::ScheduledTask>, String> {
+    scheduler::list().map_err(|e| e.to_string())
+}
+
+/// Create (id = None) or update (id = Some) a schedule.
+#[tauri::command]
+fn schedule_save(
+    input: scheduler::TaskInput,
+    id: Option<String>,
+) -> Result<scheduler::ScheduledTask, String> {
+    let task = scheduler::upsert(input, id.as_deref()).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("schedules");
+    Ok(task)
+}
+
+#[tauri::command]
+fn schedule_delete(id: String) -> Result<bool, String> {
+    let removed = scheduler::delete(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("schedules");
+    Ok(removed)
+}
+
+/// Run a schedule right now (even when disabled), record it, return per-profile outcomes.
+#[tauri::command]
+async fn schedule_run_now(id: String) -> Result<Vec<Value>, String> {
+    let reports = scheduler::run_now(&id).await.map_err(|e| e.to_string())?;
+    crate::notify_store_changed("schedules");
+    Ok(reports
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "profile_id": r.profile_id,
+                "started": r.started,
+                "already_running": r.already_running,
+                "error": r.error,
+            })
+        })
+        .collect())
+}
+
 // ---- Settings ----
 
 #[tauri::command]
@@ -1450,10 +1623,29 @@ fn settings_get() -> Result<settings::Settings, String> {
     settings::load().map_err(|e| e.to_string())
 }
 
+/// Send a real webhook POST with the given config and report the outcome —
+/// powers the settings "Test" button (no API server round-trip needed).
+#[tauri::command]
+async fn webhook_test(cfg: webhook::WebhookSettings, event: String) -> Result<Value, String> {
+    crate::webhook::test(&cfg, &event).await.map_err(|e| e.to_string())
+}
+
 /// The OS-level proxy right now (Settings → Network shows it live).
 #[tauri::command]
 fn system_proxy_detect() -> Option<String> {
     settings::system_proxy()
+}
+
+/// The exit IP/location the world sees when traffic leaves the OS proxy.
+/// Fails when no OS proxy is configured or the geo provider is unreachable.
+#[tauri::command]
+async fn system_proxy_geo() -> Result<proxy::GeoInfo, String> {
+    let raw = settings::system_proxy()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "No OS proxy detected right now".to_string())?;
+    let entry = proxy::from_system(&raw)
+        .ok_or_else(|| format!("Could not parse OS proxy: {raw}"))?;
+    proxy::geo_check(&entry, None).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1595,230 +1787,6 @@ fn api_regenerate_token() -> Result<Value, String> {
     }))
 }
 
-// ---- ProxyShard billing API ----
-
-/// Saved billing-API key (empty string when unset).
-#[tauri::command]
-fn ps_get_key() -> Result<String, String> {
-    psapi::get_key().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn ps_set_key(key: String) -> Result<(), String> {
-    psapi::set_key(key).map_err(|e| e.to_string())
-}
-
-/// Account profile (email, active_orders, wallet_balance cents) — also acts
-/// as the "is the key valid?" probe.
-#[tauri::command]
-async fn ps_me() -> Result<Value, String> {
-    psapi::call("GET", "/user/api/me", &[], None)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ps_orders(status: String, offset: Option<i64>, limit: Option<i64>) -> Result<Value, String> {
-    let mut q = vec![("status".to_string(), status)];
-    if let Some(o) = offset {
-        q.push(("offset".into(), o.to_string()));
-    }
-    if let Some(l) = limit {
-        q.push(("limit".into(), l.to_string()));
-    }
-    psapi::call("GET", "/user/api/orders", &q, None)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ps_order(id: i64) -> Result<Value, String> {
-    psapi::call("GET", &format!("/user/api/orders/{id}"), &[], None)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ps_active(order_id: i64) -> Result<Value, String> {
-    psapi::call(
-        "GET",
-        "/user/api/proxies/active",
-        &[("order_id".into(), order_id.to_string())],
-        None,
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
-/// Pull an order's active proxies into the local proxy list. Returns count added.
-#[tauri::command]
-async fn ps_import_order(order_id: i64, kind: String) -> Result<usize, String> {
-    psapi::import_order_proxies(order_id, kind)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ps_products() -> Result<Value, String> {
-    psapi::call("GET", "/user/api/proxies/products", &[], None)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ps_available_count() -> Result<Value, String> {
-    psapi::call("GET", "/user/api/proxies/available-count", &[], None)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ps_calculate(
-    product: String,
-    location: Option<String>,
-    cycle: Option<String>,
-    quantity: Option<i64>,
-    promo_code: Option<String>,
-    addons_json: Option<String>,
-) -> Result<Value, String> {
-    let mut q = vec![("product".to_string(), product)];
-    if let Some(v) = location.filter(|s| !s.is_empty()) {
-        q.push(("location".into(), v));
-    }
-    if let Some(v) = cycle.filter(|s| !s.is_empty()) {
-        q.push(("cycle".into(), v));
-    }
-    if let Some(v) = quantity {
-        q.push(("quantity".into(), v.to_string()));
-    }
-    if let Some(v) = promo_code.filter(|s| !s.is_empty()) {
-        q.push(("promo_code".into(), v));
-    }
-    // JSON array of add-ons, e.g. [{"addon_key":"p0f_slots","qty":5}].
-    // reqwest URL-encodes the value.
-    if let Some(v) = addons_json.filter(|s| !s.is_empty()) {
-        q.push(("addons_json".into(), v));
-    }
-    psapi::call("GET", "/user/api/orders/calculate", &q, None)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ps_purchase(body: Value) -> Result<Value, String> {
-    psapi::call("POST", "/user/api/orders/purchase", &[], Some(body))
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// Buy extra GB of residential traffic for an order.
-#[tauri::command]
-async fn ps_add_bandwidth(id: i64, amount: i64, promo_code: Option<String>) -> Result<Value, String> {
-    let mut body = serde_json::json!({ "amount": amount });
-    if let Some(p) = promo_code.filter(|s| !s.is_empty()) {
-        body["promo_code"] = Value::String(p);
-    }
-    psapi::call(
-        "POST",
-        &format!("/user/api/orders/{id}/add-bandwidth"),
-        &[],
-        Some(body),
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
-/// Account-owner traffic for a residential proxy type ("standart" | "premium").
-#[tauri::command]
-async fn ps_profile_traffic(proxy_type: String) -> Result<Value, String> {
-    psapi::call(
-        "GET",
-        "/user/api/proxies/profile",
-        &[("proxy_type".into(), proxy_type)],
-        None,
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ps_renew(id: i64) -> Result<Value, String> {
-    psapi::call("POST", &format!("/user/api/orders/{id}/renew"), &[], None)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// Residential location reference data (for the proxy generator).
-#[tauri::command]
-async fn ps_countries(proxy_type: String) -> Result<Value, String> {
-    psapi::call(
-        "GET",
-        "/user/api/proxies/countries",
-        &[("proxy_type".into(), proxy_type)],
-        None,
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ps_regions(proxy_type: String, country_code: String) -> Result<Value, String> {
-    psapi::call(
-        "GET",
-        "/user/api/proxies/regions",
-        &[
-            ("proxy_type".into(), proxy_type),
-            ("country_code".into(), country_code),
-        ],
-        None,
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn ps_cities(proxy_type: String, country_code: String, region_code: String) -> Result<Value, String> {
-    psapi::call(
-        "GET",
-        "/user/api/proxies/cities",
-        &[
-            ("proxy_type".into(), proxy_type),
-            ("country_code".into(), country_code),
-            ("region_code".into(), region_code),
-        ],
-        None,
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
-/// Assign OS-fingerprint signatures to proxy IPs (consumes p0f slots).
-/// `items` is an array of `{ ip, signature }`.
-#[tauri::command]
-async fn ps_signature_set(order_id: i64, items: Value) -> Result<Value, String> {
-    psapi::call(
-        "POST",
-        &format!("/user/api/orders/{order_id}/signature/set"),
-        &[],
-        Some(serde_json::json!({ "items": items })),
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
-/// Set/clear an order's tag.
-#[tauri::command]
-async fn ps_set_tag(id: i64, tag: String) -> Result<Value, String> {
-    psapi::call(
-        "POST",
-        &format!("/user/api/orders/{id}/tag"),
-        &[],
-        Some(serde_json::json!({ "tag": tag })),
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Bring the main window back from the tray / minimized state and focus it.
 fn show_main_window(app: &tauri::AppHandle) {
@@ -1915,34 +1883,21 @@ pub fn run() {
             proxy_ai_parse,
             proxy_bulk_save,
             launch,
+            batch_launch,
+            batch_stop,
+            fingerprint_detect,
+            fingerprint_coherence,
             settings_get,
             settings_save,
+            webhook_test,
             system_proxy_detect,
+            system_proxy_geo,
             network_chain,
             sync_groups,
             sync_set_tabs,
             sync_tabs_enabled,
             api_info,
             api_regenerate_token,
-            ps_get_key,
-            ps_set_key,
-            ps_me,
-            ps_orders,
-            ps_order,
-            ps_active,
-            ps_import_order,
-            ps_products,
-            ps_available_count,
-            ps_calculate,
-            ps_purchase,
-            ps_add_bandwidth,
-            ps_profile_traffic,
-            ps_renew,
-            ps_set_tag,
-            ps_countries,
-            ps_regions,
-            ps_cities,
-            ps_signature_set,
             cookies_export,
             cookies_export_to_file,
             cookies_import,
@@ -1950,6 +1905,10 @@ pub fn run() {
             cookies_save_runtime,
             cookies_delete,
             robot_config_get,
+            schedules_list,
+            schedule_save,
+            schedule_delete,
+            schedule_run_now,
             robot_config_save,
             robot_start,
             robot_stop,
@@ -1971,6 +1930,10 @@ pub fn run() {
             // single command can read those folders. Idempotent, and skips
             // anything the user already has here.
             store::adopt_legacy_dir();
+
+            // Upgrade legacy-plaintext sensitive files (settings/proxies/account
+            // cookies) to the DPAPI-sealed vault format. Idempotent.
+            let _sealed = vault::migrate_all();
 
             {
                 use tauri::menu::{Menu, MenuItem};
@@ -2040,6 +2003,9 @@ pub fn run() {
                 Err(e) => eprintln!("[launcher] temporary purge failed: {e}"),
             }
 
+            // Scheduled tasks (定时任务养号) run regardless of the API toggle.
+            scheduler::ensure_running();
+
             // API task on the shared tokio runtime.
             match settings::ensure_secret() {
                 Ok(s) if s.api_enabled => {
@@ -2056,3 +2022,7 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+
+
+

@@ -210,9 +210,13 @@ export function EngineManagerCard() {
               <div className="mt-2.5">
                 <div className="mb-1 text-left text-paragraph-xs text-text-soft-400">
                   {prog.label} ·{" "}
-                  {prog.phase === "download"
-                    ? `${fmt(prog.received)} / ${fmt(prog.total)} (${prog.percent}%)`
-                    : "解压中…"}
+                  {prog.phase === "download" &&
+                    `${fmt(prog.received)} / ${fmt(prog.total)} (${prog.percent}%)`}
+                  {prog.phase === "retry" &&
+                    `下载失败，正在重试 (${prog.attempt ?? 1}/${prog.max ?? 3})…`}
+                  {prog.phase === "local" &&
+                    "正在从本地缓存解压…"}
+                  {prog.phase === "extract" && "解压中…"}
                 </div>
                 <ProgressBar value={prog.percent} color="primary" />
               </div>

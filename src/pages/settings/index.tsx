@@ -8,13 +8,15 @@ import type { RtUpdate } from "../../shared/types";
 import { Topbar } from "../../shared/ui/Topbar";
 import { CopyField } from "../../shared/ui/CopyField";
 import { toast } from "../../shared/model/toast";
-import type { Settings, ApiInfo } from "../../entities/settings";
-import { HELPER_KINDS } from "../../entities/settings";
+import type { Settings, ApiInfo, WebhookTestResult, SystemProxyGeo } from "../../entities/settings";
+import { HELPER_KINDS, WEBHOOK_EVENTS } from "../../entities/settings";
 import {
   settingsGet,
   settingsSave,
   systemProxyDetect,
+  systemProxyGeo,
   apiInfo,
+  webhookTest,
 } from "../../entities/settings";
 import { DataRootCard } from "../../features/manage-profiles/ui/DataRootCard";
 import { useT } from "../../shared/i18n";
@@ -98,7 +100,39 @@ export function SettingsPage() {
   });
   const [api, setApi] = useState<ApiInfo | null>(null);
   const [sysProxy, setSysProxy] = useState<string | null>(null);
+  const [sysGeo, setSysGeo] = useState<SystemProxyGeo | null>(null);
+  const [sysGeoErr, setSysGeoErr] = useState<string | null>(null);
+  const [sysGeoLoading, setSysGeoLoading] = useState(false);
+  const [whTest, setWhTest] = useState<WebhookTestResult | null>(null);
+  const [whTesting, setWhTesting] = useState(false);
   const refreshApi = () => apiInfo().then(setApi).catch(() => {});
+  /** Probe the exit IP/location the OS proxy hands the world. */
+  const runSysGeo = async () => {
+    setSysGeoLoading(true);
+    setSysGeoErr(null);
+    try {
+      setSysGeo(await systemProxyGeo());
+    } catch (e) {
+      setSysGeo(null);
+      setSysGeoErr(String(e));
+    } finally {
+      setSysGeoLoading(false);
+    }
+  };
+
+  /** Patch the webhook block, keeping the other fields intact. */
+  const setWebhook = (patch: Partial<NonNullable<Settings["webhook"]>>) =>
+    setS({
+      ...s,
+      webhook: {
+        enabled: s.webhook?.enabled ?? false,
+        url: s.webhook?.url ?? "",
+        secret: s.webhook?.secret ?? "",
+        events: s.webhook?.events ?? [],
+        timeout_ms: s.webhook?.timeout_ms ?? 5000,
+        ...patch,
+      },
+    });
 
   // Auto-save for the Network card. The launcher reads settings from disk on
   // every window launch, so writing on change is all it takes for a new window
@@ -185,11 +219,36 @@ export function SettingsPage() {
             ]}
           />
           {(s.network_mode ?? "direct") === "system" && (
-            <p className="m-0 text-paragraph-xs text-text-soft-400">
-              {sysProxy
-                ? t("Detected OS proxy: {v}", { v: sysProxy })
-                : t("No OS proxy detected right now — windows will connect directly.")}
-            </p>
+            <div className="flex flex-col gap-2">
+              <p className="m-0 text-paragraph-xs text-text-soft-400">
+                {sysProxy
+                  ? t("Detected OS proxy: {v}", { v: sysProxy })
+                  : t("No OS proxy detected right now — windows will connect directly.")}
+              </p>
+              {sysProxy && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="neutral"
+                    mode="stroke"
+                    size="small"
+                    isLoading={sysGeoLoading}
+                    onClick={runSysGeo}
+                  >
+                    {t("Test exit IP")}
+                  </Button>
+                  {sysGeo && (
+                    <span className="text-label-xs text-text-strong-950">
+                      <span className="font-mono">{sysGeo.ip}</span>
+                      {[sysGeo.country, sysGeo.region, sysGeo.city].filter(Boolean).length > 0 && (
+                        <> · {[sysGeo.country, sysGeo.region, sysGeo.city].filter(Boolean).join(" / ")}</>
+                      )}
+                      {sysGeo.isp ? <> · {sysGeo.isp}</> : null}
+                    </span>
+                  )}
+                  {sysGeoErr && <span className="text-label-xs text-error-base">{sysGeoErr}</span>}
+                </div>
+              )}
+            </div>
           )}
           {(s.network_mode ?? "direct") === "custom" && (
             <div className="grid grid-cols-2 gap-3">
@@ -404,6 +463,7 @@ export function SettingsPage() {
             { value: "ip-api.com", label: "ip-api.com (45 req/min, HTTP)" },
             { value: "ipapi.co", label: "ipapi.co (1k/day, HTTPS)" },
             { value: "ipwho.is", label: "ipwho.is (10k/month, HTTPS)" },
+            { value: "ippure", label: "IPPure (my.ippure.com, HTTPS)" },
           ]}
         />
       </SettingsCard>
@@ -417,6 +477,121 @@ export function SettingsPage() {
           checked={s.api_log_enabled ?? true}
           onChange={(checked) => setS({ ...s, api_log_enabled: checked })}
         />
+      </SettingsCard>
+
+      <SettingsCard title={t("Webhook notifications")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("POSTs a signed JSON envelope to your endpoint whenever something notable happens — profile launch success / failure / exit, cookies robot lifecycle, engine install. The empty event list subscribes to everything. This is the heartbeat your automation dashboard reads instead of parsing local logs.")}
+          <br />
+          {t("Events never block the launcher: one POST with a single retry, fire-and-forget.")}
+        </p>
+        <div className="flex flex-col gap-3">
+          <Switch
+            label={t("Enable webhook notifications")}
+            checked={s.webhook?.enabled ?? false}
+            onChange={(checked) => setWebhook({ enabled: checked })}
+          />
+          {(s.webhook?.enabled ?? false) && (
+            <>
+              <Input
+                label={t("Webhook URL")}
+                inputSize="small"
+                value={s.webhook?.url ?? ""}
+                onChange={(e) => setWebhook({ url: e.target.value })}
+                placeholder="https://example.com/hooks/forxybrowser"
+              />
+              <Input
+                label={t("Signing secret (optional)")}
+                inputSize="small"
+                type="password"
+                value={s.webhook?.secret ?? ""}
+                onChange={(e) => setWebhook({ secret: e.target.value })}
+                placeholder={t("HMAC-SHA256 — sent as X-Forxy-Signature")}
+              />
+              <div>
+                <div className="mb-1.5 text-label-xs text-text-sub-600">{t("Events")}</div>
+                <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+                  {t("Nothing selected means every event.")}
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {WEBHOOK_EVENTS.map((ev) => {
+                    const picked = (s.webhook?.events ?? []).includes(ev.value);
+                    return (
+                      <button
+                        key={ev.value}
+                        type="button"
+                        onClick={() => {
+                          const cur = s.webhook?.events ?? [];
+                          setWebhook({
+                            events: picked
+                              ? cur.filter((x) => x !== ev.value)
+                              : [...cur, ev.value],
+                          });
+                        }}
+                        className={`rounded-6 px-2 py-1 text-paragraph-xs ring-1 ring-inset transition-colors ${
+                          picked
+                            ? "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24"
+                            : "text-text-sub-600 ring-stroke-soft-200 hover:bg-bg-weak-50"
+                        }`}
+                      >
+                        {t(ev.label)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <Input
+                label={t("Timeout (ms)")}
+                inputSize="small"
+                type="number"
+                value={String(s.webhook?.timeout_ms ?? 5000)}
+                onChange={(e) => setWebhook({ timeout_ms: Math.max(500, Number(e.target.value) || 500) })}
+              />
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Button
+                  variant="neutral"
+                  mode="stroke"
+                  size="small"
+                  isLoading={whTesting}
+                  onClick={async () => {
+                    const cur = s.webhook;
+                    if (!cur?.url.trim()) {
+                      toast.err(t("Webhook URL is empty"));
+                      return;
+                    }
+                    setWhTesting(true);
+                    try {
+                      const res = await webhookTest(
+                        {
+                          enabled: true,
+                          url: cur.url,
+                          secret: cur.secret ?? "",
+                          events: cur.events ?? [],
+                          timeout_ms: cur.timeout_ms ?? 5000,
+                        },
+                        "profile.launched",
+                      );
+                      setWhTest(res);
+                      if (res.ok) toast.ok(t("Webhook delivered — HTTP {v}", { v: String(res.status) }));
+                      else toast.err(t("Webhook responded with HTTP {v}", { v: String(res.status) }));
+                    } catch (e) {
+                      toast.err(String(e));
+                    } finally {
+                      setWhTesting(false);
+                    }
+                  }}
+                >
+                  {t("Test webhook")}
+                </Button>
+                {whTest && (
+                  <span className="text-label-2xs text-text-soft-400">
+                    HTTP {whTest.status} · {whTest.body.slice(0, 80) || "—"}
+                  </span>
+                )}
+              </div>
+            </>
+          )}
+        </div>
       </SettingsCard>
 
       <SettingsCard title={t("Startup first screen")}>

@@ -11,6 +11,7 @@ export { ProfileCookieEditor } from "./ui/ProfileCookieEditor";
 export { ProfileRobotDialog } from "./ui/ProfileRobotDialog";
 
 export { ProfileRowActions } from "./ui/ProfileRowActions";
+export { BatchLaunchDialog } from "./ui/BatchLaunchDialog";
 export { BulkActionsBar } from "./ui/BulkActionsBar";
 export { NewProfileButton } from "./ui/NewProfileButton";
 export { NewProfileDialog } from "./ui/NewProfileDialog";

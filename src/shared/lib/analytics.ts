@@ -10,9 +10,9 @@ import { getVersion } from "@tauri-apps/api/app";
 const MEASUREMENT_ID = ""; // forxybrowser: upstream GA4 telemetry disabled
 const ENDPOINT = "https://www.google-analytics.com/g/collect";
 /** Reported as the page: GA4 would otherwise log `tauri://localhost`. */
-const APP_URL = "https://launcher.proxyshard.com/";
+const APP_URL = "";
 
-const CLIENT_ID_KEY = "shardx-analytics-client-id";
+const CLIENT_ID_KEY = "forxybrowser-analytics-client-id";
 
 /** One id per install; without it every launch would count as a new user. */
 function clientId(): string {
@@ -44,11 +44,11 @@ function hostOs(): string {
   return "unknown";
 }
 
-/** Why the last send did what it did; readable as `__shardxAnalytics`. */
+/** Why the last send did what it did; readable as `__forxybrowserAnalytics`. */
 type Status = { sent: boolean; reason: string; client_id?: string; version?: string };
 
 function report(status: Status): void {
-  (window as any).__shardxAnalytics = status;
+  (window as any).__forxybrowserAnalytics = status;
   console.info("[analytics]", status);
 }
 

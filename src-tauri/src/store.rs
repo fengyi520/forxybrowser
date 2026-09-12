@@ -79,7 +79,7 @@ pub fn adopt_legacy_dir() {
         return;
     }
 
-    for name in ["proxies.json", "bookmarks.json", "psapi.json"] {
+    for name in ["proxies.json", "bookmarks.json"] {
         copy_file_if_absent(&old_root.join(name), &new_root.join(name));
     }
     for name in ["fingerprints", "profiles", "extensions", "trash"] {
@@ -163,9 +163,3 @@ pub fn bookmarks_path() -> Result<PathBuf> {
     Ok(config_root()?.join("bookmarks.json"))
 }
 
-/// ProxyShard billing-API config (Bearer key). Kept in its own file so the
-/// Settings page (which round-trips the whole Settings struct) can never
-/// clobber the saved key.
-pub fn psapi_path() -> Result<PathBuf> {
-    Ok(config_root()?.join("psapi.json"))
-}

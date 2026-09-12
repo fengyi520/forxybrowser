@@ -1,0 +1,155 @@
+/** Profile-targeted scheduled tasks (定时任务). snake_case matches the Rust side. */
+
+export type ScheduleTrigger =
+  | { type: "interval"; interval_ms: number }
+  | { type: "daily"; time: string }
+  | { type: "weekly"; weekday: number; time: string };
+
+/** User-editable payload for create / update (`schedule_save`). */
+export type TaskInput = {
+  name: string;
+  enabled: boolean;
+  profile_ids: string[];
+  trigger: ScheduleTrigger;
+  /** "YYYY-MM-DD" window; empty = unbounded. */
+  start_date: string;
+  /** "YYYY-MM-DD" window; empty = unbounded. */
+  end_date: string;
+};
+
+/** One persisted schedule, including per-run statistics. */
+export type ScheduledTask = TaskInput & {
+  id: string;
+  /** UTC RFC3339 creation time; also the anchor for interval timing. */
+  created_at: string;
+  last_run_at: string | null;
+  last_run_date: string | null;
+  /** Human summary, e.g. "started 3, already running 1". */
+  last_run_result: string | null;
+  run_count: number;
+};
+
+/** Outcome of one profile inside a schedule run (`schedule_run_now`). */
+export type RunReport = {
+  profile_id: string;
+  started: boolean;
+  already_running: boolean;
+  error: string | null;
+};
+
+/** A profile's cookies-robot configuration (robot.json), read at run time. */
+export type RobotConfig = {
+  enabled: boolean;
+  scroll_speed: number;
+  dwell_ms: number;
+  no_images: boolean;
+  no_videos: boolean;
+  close_after: boolean;
+  headless: boolean;
+  urls: string[];
+};
+
+/** Weekday numbering used by the backend: 1 = Monday … 7 = Sunday. */
+export const WEEKDAY_LABELS = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/** Human description of a trigger, e.g. "Every 2h" / "Daily 02:30" / "Fri 09:00". */
+export function describeTrigger(t: ScheduleTrigger): string {
+  if (t.type === "interval") {
+    const ms = t.interval_ms;
+    const mins = Math.round(ms / 60_000);
+    if (mins < 60) return `Every ${mins} min`;
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return m === 0 ? `Every ${h}h` : `Every ${h}h ${m}m`;
+  }
+  if (t.type === "daily") return `Daily ${t.time}`;
+  return `${WEEKDAY_LABELS[t.weekday] ?? "?"} ${t.time}`;
+}
+
+/** Approximately when this task fires next (local time), or null when inactive. */
+export function nextRunAt(t: ScheduledTask, now = new Date()): Date | null {
+  if (!t.enabled) return null;
+  const today = fmtDate(now);
+  if (t.start_date && today < t.start_date) {
+    const d = parseDate(t.start_date);
+    if (d) return d;
+    return null;
+  }
+  if (t.end_date && today > t.end_date) return null;
+
+  const tr = t.trigger;
+  if (tr.type === "interval") {
+    const base = t.last_run_at ? new Date(t.last_run_at) : new Date(t.created_at);
+    if (Number.isNaN(base.getTime())) return null;
+    const next = new Date(base.getTime() + tr.interval_ms);
+    return next > now ? next : now;
+  }
+  if (tr.type === "daily") {
+    return nextTimeOn(now, tr.time, null, ranToday(t, today));
+  }
+  return nextTimeOn(now, tr.time, tr.weekday, ranToday(t, today));
+}
+
+function ranToday(t: ScheduledTask, todayLocal: string): boolean {
+  return t.last_run_date === todayLocal;
+}
+
+function fmtDate(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function parseDate(s: string): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function nextTimeOn(
+  now: Date,
+  hhmm: string,
+  weekday: number | null,
+  alreadyRanToday: boolean,
+): Date {
+  const parts = hhmm.split(":").map((x) => Number(x) || 0);
+  const [h = 0, min = 0] = parts;
+  const cand = new Date(now);
+  cand.setHours(h, min, 0, 0);
+  if (weekday !== null) {
+    const iso = cand.getDay() === 0 ? 7 : cand.getDay(); // Mon=1..Sun=7
+    let diff = weekday - iso;
+    if (diff < 0) diff += 7;
+    if (diff === 0) {
+      // Target weekday is today: due now if not run yet and the time passed,
+      // otherwise later today, otherwise next week.
+      if (alreadyRanToday) diff += 7;
+      else if (cand.getTime() <= now.getTime()) return now;
+    }
+    cand.setDate(cand.getDate() + diff);
+  } else if (alreadyRanToday || cand.getTime() <= now.getTime()) {
+    // Already ran today, or the time passed and the backend catches up now.
+    if (cand.getTime() <= now.getTime() && !alreadyRanToday) return now;
+    cand.setDate(cand.getDate() + 1);
+  }
+  return cand;
+}
+
+/** Compact "HH:MM" of a local date, e.g. "02:30". */
+export function fmtTime(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** Relative "3m ago"-style label for a UTC timestamp. */
+export function fmtAgo(utc: string, now = Date.now()): string {
+  const t = new Date(utc).getTime();
+  if (Number.isNaN(t)) return "";
+  const s = Math.max(0, Math.floor((now - t) / 1000));
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}

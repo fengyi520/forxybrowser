@@ -14,10 +14,11 @@ import {
   profileSetPin, profileSetFolder, profileBindProxy, profileImport,
   profileCreateFromTemplate, processList, processKill, launch, syncLaunch,
   folderDelete, cookiesExportToFile, cookiesImport,
+  batchLaunch, batchStop, type BatchLaunchOptions,
 } from "../model/api";
 import { defaultForm, fromStored, toStored } from "../model/form";
 
-const FOLDERS_KEY = "shardx-folders";
+const FOLDERS_KEY = "forxybrowser-folders";
 
 const loadFolderRegistry = (): string[] => {
   try { return JSON.parse(localStorage.getItem(FOLDERS_KEY) || "[]"); }
@@ -118,7 +119,7 @@ export type ProfileStore = {
   deleteFolder: (f: string) => Promise<void>;
   createFromTemplate: (tplId: string) => Promise<void>;
 
-  bulkLaunch: () => Promise<void>;
+  bulkLaunch: (opts?: BatchLaunchOptions) => Promise<void>;
   /** Launches the selection as one synchronised group. */
   bulkLaunchSynced: () => Promise<void>;
   /** Group currently being synchronised, or null. */
@@ -481,18 +482,44 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     }
   },
 
-  bulkLaunch: async () => {
+  bulkLaunch: async (opts) => {
     const { selected, running } = get();
-    for (const id of selected) {
-      if (running[id]) continue;
-      try { await launch(id); } catch {}
+    const ids = [...selected].filter((id) => !running[id]);
+    if (ids.length === 0) {
+      get().clearSelected();
+      return;
+    }
+    try {
+      const res = await batchLaunch(ids, opts);
+      if (res.failed_count > 0) {
+        const sample = res.failed.map((f) => f.profile_id).slice(0, 3).join(", ");
+        toast.err(
+          `Started ${res.started_count}, failed ${res.failed_count}` +
+          (sample ? ` (${sample}${res.failed_count > 3 ? ", …" : ""})` : "")
+        );
+      } else {
+        toast.ok(`Started ${res.started_count} profile${res.started_count === 1 ? "" : "s"}`);
+      }
+      get().reload();
+      storeBus.emit("profiles");
+    } catch (e) {
+      toast.err(String(e));
     }
     get().clearSelected();
   },
 
   bulkStop: async () => {
-    for (const id of get().selected) {
-      try { await processKill(id); } catch {}
+    const ids = [...get().selected];
+    if (ids.length === 0) return;
+    try {
+      const res = await batchStop(ids);
+      if (res.stopped_count > 0) {
+        toast.ok(`Stopped ${res.stopped_count} profile${res.stopped_count === 1 ? "" : "s"}`);
+      }
+      get().reload();
+      storeBus.emit("profiles");
+    } catch (e) {
+      toast.err(String(e));
     }
     get().clearSelected();
   },

@@ -4,7 +4,7 @@
 //   Linux: AES-128-CBC,  key = PBKDF2(peanuts,       saltysalt, 1)
 //   Win:   AES-256-GCM,  key = DPAPI-unwrapped Local State os_crypt.encrypted_key
 
-use crate::profile;
+use crate::{profile, vault};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -524,7 +524,7 @@ pub fn account_path(profile_id: &str) -> Result<PathBuf> {
 pub fn account_list(profile_id: &str) -> Result<Vec<Cookie>> {
     let path = account_path(profile_id)?;
     if path.exists() {
-        let body = std::fs::read_to_string(&path)
+        let body = vault::read_text(&path)
             .with_context(|| format!("read {}", path.display()))?;
         return serde_json::from_str(&body).context("parse account_cookies.json");
     }
@@ -532,7 +532,7 @@ pub fn account_list(profile_id: &str) -> Result<Vec<Cookie>> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    let _ = std::fs::write(&path, serde_json::to_string_pretty(&list)?);
+    vault::write_text(&path, &serde_json::to_string_pretty(&list)?)?;
     Ok(list)
 }
 
@@ -543,6 +543,7 @@ pub fn account_save(profile_id: &str, cookies: &[Cookie]) -> Result<usize> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    std::fs::write(&path, serde_json::to_string_pretty(cookies)?)?;
+    vault::write_text(&path, &serde_json::to_string_pretty(cookies)?)?;
     Ok(cookies.len())
 }
+
