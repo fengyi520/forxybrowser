@@ -9,6 +9,7 @@ import {
   NavBookmarksIcon,
   NavTrashIcon,
   NavApiIcon,
+  NavEnginesIcon,
   ShardLogo,
   SyncIcon,
 } from "../../shared/icons";
@@ -35,6 +36,7 @@ export function Sidebar() {
       label: t("Library"),
       items: [
         { id: "fingerprints", label: t("Fingerprints"), svg: <NavFingerprintsIcon className="size-[18px]" /> },
+        { id: "engines", label: t("Engines"), svg: <NavEnginesIcon className="size-[18px]" /> },
         { id: "extensions", label: t("Extensions"), svg: <NavExtensionsIcon className="size-[18px]" /> },
         { id: "bookmarks", label: t("Bookmarks"), svg: <NavBookmarksIcon className="size-[18px]" /> },
       ],

@@ -2,6 +2,7 @@ export type Theme = "dark" | "light";
 export type Section =
   | "browsers"
   | "proxies"
+  | "engines"
   | "proxyshard"
   | "fingerprints"
   | "extensions"

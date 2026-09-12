@@ -10,6 +10,7 @@ import { ProxiesPage } from "../pages/proxies";
 import { SyncPage } from "../pages/sync";
 import { FingerprintsPage } from "../pages/fingerprints";
 import { ExtensionsPage } from "../pages/extensions";
+import { EnginesPage } from "../pages/engines";
 import { BookmarksPage } from "../pages/bookmarks";
 import { TrashPage } from "../pages/trash";
 import { ApiPage } from "../pages/api";
@@ -39,6 +40,7 @@ export function App() {
             {section === "proxies" && <ProxiesPage />}
             {section === "sync" && <SyncPage />}
             {section === "fingerprints" && <FingerprintsPage />}
+            {section === "engines" && <EnginesPage />}
             {section === "extensions" && <ExtensionsPage />}
             {section === "bookmarks" && <BookmarksPage />}
             {section === "trash" && <TrashPage />}

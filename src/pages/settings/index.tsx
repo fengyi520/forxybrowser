@@ -7,7 +7,6 @@ import { SettingsCard } from "../../shared/ui/SettingsCard";
 import type { RtUpdate } from "../../shared/types";
 import { Topbar } from "../../shared/ui/Topbar";
 import { CopyField } from "../../shared/ui/CopyField";
-import { EngineManagerCard } from "./EngineManagerCard";
 import { toast } from "../../shared/model/toast";
 import type { Settings, ApiInfo } from "../../entities/settings";
 import { HELPER_KINDS } from "../../entities/settings";
@@ -528,11 +527,6 @@ export function SettingsPage() {
           placeholder={"--disable-background-timer-throttling\n--window-size=1280,800"}
         />
       </SettingsCard>
-
-      <SettingsCard title={t("Browser engines")}>
-        <EngineManagerCard />
-      </SettingsCard>
-
 
       <SettingsCard title={t("Version & updates")}>
         <VersionCard />

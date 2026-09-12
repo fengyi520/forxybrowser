@@ -10,7 +10,7 @@ import { useNav } from "../../shared/model/navigation";
  * The engine is intentionally never fetched on app start (previously the app
  * pulled ~190 MB from the CDN on first run, which failed with "os error 32"
  * while an old copy was held open). Users install/update engines explicitly
- * from Settings - Browser engines.
+ * from the dedicated Engines page.
  */
 export function FirstRunGate({ children }: { children: ReactNode }) {
   // null = still querying the backend; true = reveal the app.
@@ -46,7 +46,7 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
         return;
       }
       // Unsupported platform or engine present: let the user in. Available
-      // updates are surfaced in Settings - Browser engines, never auto-run.
+      // updates are surfaced on the Engines page, never auto-run.
       setInstalled(true);
     })();
 
@@ -57,9 +57,9 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
     return <>{children}</>;
   }
 
-  const goSettings = () => {
+  const goEngines = () => {
     setInstalled(true);
-    setSection("settings");
+    setSection("engines");
   };
 
   return (
@@ -67,9 +67,9 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
       <div className="w-[480px] px-9 py-8 text-center">
         <div className="mb-2 text-title-h6">浏览器引擎未安装</div>
         <div className="mb-4 text-paragraph-xs text-text-soft-400">
-          打开软件时不再自动下载引擎。请到
-          <span className="mx-1 font-medium text-text-strong-950">设置 → 浏览器引擎</span>
-          手动选择并下载你需要的浏览器引擎（可安装多个，随时更新或删除）。
+          打开软件时不再自动下载引擎。请到左侧
+          <span className="mx-1 font-medium text-text-strong-950">浏览器引擎</span>
+          页面手动选择并下载你需要的引擎（可安装多个，随时更新或删除）。
         </div>
 
         {err && (
@@ -79,10 +79,10 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
         )}
 
         <div className="flex justify-center gap-2">
-          <Button variant="primary" mode="filled" size="small" onClick={goSettings}>
-            前往设置下载引擎
+          <Button variant="primary" mode="filled" size="small" onClick={goEngines}>
+            前往浏览器引擎页
           </Button>
-          <Button variant="neutral" mode="stroke" size="small" onClick={goSettings}>
+          <Button variant="neutral" mode="stroke" size="small" onClick={goEngines}>
             稍后再说
           </Button>
         </div>
