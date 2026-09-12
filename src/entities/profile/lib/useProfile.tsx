@@ -7,7 +7,7 @@ import { clip } from "../../../shared/lib/clipboard";
 import { readTextFile } from "../../../shared/lib/utils";
 import { storeBus } from "../../../shared/lib/storeBus";
 import { proxyList, type ProxyEntry } from "../../proxy";
-import { fingerprintList, type FingerprintEntry } from "../../fingerprint";
+import { fingerprintList, fingerprintNew, type FingerprintEntry } from "../../fingerprint";
 import type { ProfileMeta, ProfileForm } from "../model/types";
 import {
   profileList, profileGet, profileSave, profileDelete, profileClone,
@@ -103,7 +103,7 @@ export type ProfileStore = {
   clearSelected: () => void;
 
   expand: (id: string) => Promise<void>;
-  newProfile: () => void;
+  newProfile: () => Promise<void>;
   cancelEdit: () => void;
   saveDraft: () => Promise<void>;
 
@@ -272,7 +272,29 @@ export const useProfile = create<ProfileStore>((set, get) => ({
     const stored = await profileGet(id);
     set({ draft: fromStored(stored), expanded: id });
   },
-  newProfile: () => set({ draft: defaultForm(), expanded: "__new__" }),
+  newProfile: async () => {
+    // New profiles start from a freshly generated random fingerprint instead of
+    // the static defaultForm(): the store already has the library, so make the
+    // default action the good one — a blank form would debut with a "real"
+    // host-OS default and then snap GPU on mount.
+    let draft = defaultForm();
+    try {
+      const cfg = await fingerprintNew();
+      draft = {
+        ...fromStored(cfg),
+        // A brand-new profile starts clean: no name, no attachments.
+        name: "",
+        notes: "",
+        proxy_id: null,
+        engine_id: null,
+        color: "",
+        extensions: [],
+      };
+    } catch {
+      // Library empty/missing -> fall back to the blank form (editor snaps GPU).
+    }
+    set({ draft, expanded: "__new__" });
+  },
   cancelEdit: () => set({ expanded: null, draft: null }),
 
   saveDraft: async () => {

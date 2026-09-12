@@ -831,8 +831,42 @@ fn enrich_picks_for_preset(preset_id: String) -> Result<PresetEnrichPicks, Strin
     })
 }
 
-// ---- Fingerprint library ----
+/// Editor "Randomize": draw a random library fingerprint (platform-scoped when
+/// given; host OS otherwise, falling back to the whole library when the OS has
+/// no entries) and return a fully enriched FingerprintConfig **with** `_meta`
+/// so the UI can map it into a ProfileForm via fromStored() — nothing persists.
+#[tauri::command]
+fn fingerprint_new(platform: Option<String>) -> Result<serde_json::Value, String> {
+    let want = platform
+        .as_deref()
+        .map(normalize_fingerprint_platform)
+        .unwrap_or_else(host_platform);
+    let all = fingerprints::list_all().map_err(|e| e.to_string())?;
+    if all.is_empty() {
+        return Err("fingerprint library is empty".into());
+    }
+    let matching: Vec<fingerprints::LibraryEntry> = all
+        .iter()
+        .filter(|e| e.platform.eq_ignore_ascii_case(&want))
+        .cloned()
+        .collect();
+    let pool = if matching.is_empty() { &all } else { &matching };
+    let idx = (uuid::Uuid::new_v4().as_bytes()[0] as usize) % pool.len();
+    let cfg = build_fingerprint_config(main_window().as_ref(), &pool[idx].id)?;
+    Ok(serde_json::Value::Object(cfg))
+}
 
+/// Normalize UI/vocabulary platform names to library vocabulary.
+fn normalize_fingerprint_platform(p: &str) -> String {
+    match p.trim().to_lowercase().as_str() {
+        "windows" | "win" => "Windows".into(),
+        "linux" => "Linux".into(),
+        "mac" | "macos" | "osx" | "darwin" => "macOS".into(),
+        other => other.to_string(),
+    }
+}
+
+// ---- Fingerprint library ----
 #[tauri::command]
 fn fingerprint_list() -> Result<Vec<fingerprints::LibraryEntry>, String> {
     fingerprints::list_all().map_err(|e| e.to_string())
@@ -1857,6 +1891,7 @@ pub fn run() {
             host_platform,
             profile_create_from_template,
             enrich_picks_for_preset,
+            fingerprint_new,
             fingerprint_list,
             fingerprint_get,
             fingerprint_import,

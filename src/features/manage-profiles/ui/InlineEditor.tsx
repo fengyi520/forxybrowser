@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, SegmentControl, Textarea } from "@proxyshard/shardx-ui-kit";
+import { useT } from "../../../shared/i18n";
+import { toast } from "../../../shared/lib/toast";
 import { Field } from "../../../shared/ui/Field";
 import { NumField } from "../../../shared/ui/NumField";
 import { Pair } from "../../../shared/ui/Pair";
@@ -18,8 +20,9 @@ import {
 } from "../../../shared/constants";
 import type { ProfileForm, GeoMode, WebRtcMode } from "../../../entities/profile";
 import type { FingerprintEntry } from "../../../entities/fingerprint";
+import { fingerprintNew } from "../../../entities/fingerprint";
 import type { ProxyEntry } from "../../../entities/proxy";
-import { enrichPicksForPreset } from "../../../entities/profile";
+import { enrichPicksForPreset, fromStored } from "../../../entities/profile";
 
 function SectionHeading({ children }: { children: React.ReactNode }) {
   return (
@@ -43,6 +46,35 @@ export function InlineEditor({
   embedded?: boolean;
 }) {
   const f = draft;
+  const t = useT();
+
+  const [randomizing, setRandomizing] = useState(false);
+  const applyRandom = async () => {
+    if (randomizing) return;
+    setRandomizing(true);
+    try {
+      const cfg = await fingerprintNew(osFilter);
+      const next = fromStored(cfg);
+      // Refresh the OS tabs so the form matches what actually came back.
+      if (cfg?.navigator?.platform) setOsFilter(cfg.navigator.platform);
+      setDraft({
+        ...next,
+        // User-owned identity/attachments survive a re-roll.
+        name: f.name,
+        notes: f.notes,
+        proxy_id: f.proxy_id,
+        engine_id: f.engine_id,
+        color: f.color,
+        extensions: f.extensions,
+      });
+      toast.ok(t("Randomized a fresh fingerprint"));
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setRandomizing(false);
+    }
+  };
+
   const u = <K extends keyof ProfileForm>(k: K, v: ProfileForm[K]) => setDraft({ ...f, [k]: v });
 
   // OS filter init from bound fingerprint's platform; new profile uses host OS.
@@ -140,15 +172,27 @@ export function InlineEditor({
             />
           </label>
 
-          <label className="flex flex-col gap-1">
-            <CSSelect
-              value={f.gpu_preset_id}
-              onChange={(v) => setGpu(v)}
-              title="GPU / device (from Fingerprint Library)"
-              placeholder={`— no ${osFilter} fingerprints in library —`}
-              options={gpusForOs.map((g) => ({ value: g.id, label: g.label }))}
-            />
-          </label>
+          <div className="flex items-end gap-2">
+            <label className="flex min-w-0 flex-1 flex-col gap-1">
+              <CSSelect
+                value={f.gpu_preset_id}
+                onChange={(v) => setGpu(v)}
+                title="GPU / device (from Fingerprint Library)"
+                placeholder={`— no ${osFilter} fingerprints in library —`}
+                options={gpusForOs.map((g) => ({ value: g.id, label: g.label }))}
+              />
+            </label>
+            <Button
+              variant="neutral"
+              mode="stroke"
+              size="small"
+              className="shrink-0"
+              disabled={randomizing}
+              onClick={applyRandom}
+            >
+              {randomizing ? "…" : t("Randomize fingerprint")}
+            </Button>
+          </div>
 
           <Field label="User-Agent" value={f.user_agent} onChange={(v) => u("user_agent", v)} mono />
 

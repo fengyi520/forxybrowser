@@ -108,6 +108,8 @@ export const zh: Record<string, string> = {
   "Page {p} of {total} · {n} proxies": "第 {p} / {total} 页 · 共 {n} 个代理",
   "New profile": "新建环境",
   "New Profile": "新建环境",
+  "Randomize fingerprint": "一键随机指纹",
+  "Randomized a fresh fingerprint": "已生成全新随机指纹",
   "From template": "从模板创建",
   "Import profiles": "导入环境",
   "All": "全部",
