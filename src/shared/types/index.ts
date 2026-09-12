@@ -62,6 +62,20 @@ export type RtProgress = {
   total: number;
   percent: number;
 };
+export type RtEngineStatus = {
+  id: string;
+  label: string;
+  archive_key: string;
+  installed: boolean;
+  binary_path: string | null;
+  installed_etag: string | null;
+  remote_etag: string | null;
+  update_available: boolean;
+  installed_version: string | null;
+  remote_version: string | null;
+  engine_build: string | null;
+  needs_newer_launcher: boolean;
+};
 export type RtUpdate = {
   current: string;
   latest: string | null;

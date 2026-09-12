@@ -1,8 +1,16 @@
-//! Self-bootstrapping runtime: download ShardX browser + Widevine from R2.
-//! Emits `runtime:progress` and `runtime:done` events to the Tauri frontend.
+//! Browser engine store: download/extract/migrate engine archives from R2.
+//! Emits `runtime:progress` / `runtime:done` events to the Tauri frontend.
+//!
+//! Multiple engines are supported — each archive is an independently
+//! installable engine (id = archive key minus `.zip`), extracted into its own
+//! `<runtime>/<root_dir>/` folder. Installing is always explicit (Settings /
+//! first-run gate), never automatic on app start. Extraction is staged into a
+//! temp dir and swapped into place only after a successful download, so a
+//! locked file can never abort a re-install halfway.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::{Emitter, Window};
@@ -31,41 +39,183 @@ pub struct PlatformSpec {
 
 /// Archives required for this host; None on unsupported platforms.
 pub fn host_spec() -> Option<PlatformSpec> {
+    let e = default_engine_spec()?;
+    Some(PlatformSpec {
+        browser: ArchiveSpec {
+            key: e.archive_key,
+            label: e.label,
+        },
+        widevine: e.widevine_key.map(|k| ArchiveSpec {
+            key: k,
+            label: "Widevine CDM".into(),
+        }),
+    })
+}
+
+/// One downloadable browser engine on this host. Multiple engines live side
+/// by side; each is identified by its archive key (minus `.zip`) and extracted
+/// into its own `<runtime>/<root_dir>/` folder.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct EngineSpec {
+    /// Stable id: the archive key without the `.zip` suffix.
+    pub id: String,
+    pub label: String,
+    pub archive_key: String,
+    /// Directory the archive extracts to, under the runtime dir.
+    pub root_dir: String,
+    /// Relative path of the main executable inside `root_dir`.
+    pub binary_rel: String,
+    /// Optional Widevine CDM archive key for this engine.
+    pub widevine_key: Option<String>,
+    /// Directory the widevine archive extracts to (key minus `.zip`).
+    pub widevine_root: Option<String>,
+}
+
+/// Engines known to this platform when the remote manifest is unreachable.
+pub fn builtin_engines() -> Vec<EngineSpec> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    return Some(PlatformSpec {
-        browser: ArchiveSpec {
-            key: "ShardX-Mac-arm64.zip".into(),
-            label: "ShardX browser (macOS arm64)".into(),
-        },
-        widevine: Some(ArchiveSpec {
-            key: "ShardX-Widevine-Mac-arm64.zip".into(),
-            label: "Widevine CDM".into(),
-        }),
-    });
+    return vec![EngineSpec {
+        id: "ShardX-Mac-arm64".into(),
+        label: "ShardX browser (macOS arm64)".into(),
+        archive_key: "ShardX-Mac-arm64.zip".into(),
+        root_dir: "ShardX-Mac-arm64".into(),
+        binary_rel: "ShardX.app/Contents/MacOS/ShardX".into(),
+        widevine_key: Some("ShardX-Widevine-Mac-arm64.zip".into()),
+        widevine_root: Some("ShardX-Widevine-Mac-arm64".into()),
+    }];
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    return Some(PlatformSpec {
-        browser: ArchiveSpec {
-            key: "ShardX-Windows.zip".into(),
-            label: "ShardX browser (Windows x64)".into(),
-        },
-        widevine: Some(ArchiveSpec {
-            key: "ShardX-Widevine-Win.zip".into(),
-            label: "Widevine CDM".into(),
-        }),
-    });
+    return vec![EngineSpec {
+        id: "ShardX-Windows".into(),
+        label: "ShardX browser (Windows x64)".into(),
+        archive_key: "ShardX-Windows.zip".into(),
+        root_dir: "ShardX-Windows".into(),
+        binary_rel: "chrome.exe".into(),
+        widevine_key: Some("ShardX-Widevine-Win.zip".into()),
+        widevine_root: Some("ShardX-Widevine-Win".into()),
+    }];
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    return Some(PlatformSpec {
-        browser: ArchiveSpec {
-            key: "ShardX-Linux.zip".into(),
-            label: "ShardX browser (Linux x64)".into(),
-        },
-        widevine: Some(ArchiveSpec {
-            key: "ShardX-Widevine-Linux.zip".into(),
-            label: "Widevine CDM".into(),
-        }),
-    });
-    #[allow(unreachable_code)]
+    return vec![EngineSpec {
+        id: "ShardX-Linux".into(),
+        label: "ShardX browser (Linux x64)".into(),
+        archive_key: "ShardX-Linux.zip".into(),
+        root_dir: "ShardX-Linux".into(),
+        binary_rel: "chrome".into(),
+        widevine_key: Some("ShardX-Widevine-Linux.zip".into()),
+        widevine_root: Some("ShardX-Widevine-Linux".into()),
+    }];
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    vec![]
+}
+
+/// The engine used by default when neither a profile nor the settings pick one.
+pub fn default_engine_spec() -> Option<EngineSpec> {
+    builtin_engines().into_iter().next()
+}
+
+/// Detect extra browser engines the remote manifest advertises: any archive key
+/// matching this platform's layout that is not Widevine / fingerprints. This is
+/// how new engines appear without shipping a new launcher.
+fn discover_engines(remote: &RemoteManifest) -> Vec<EngineSpec> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for key in remote.archives.keys() {
+        if !is_platform_browser_key(key) || seen.contains(key) {
+            continue;
+        }
+        if let Some(spec) = engine_from_key(key) {
+            seen.insert(key.clone());
+            out.push(spec);
+        }
+    }
+    out
+}
+
+fn is_platform_browser_key(key: &str) -> bool {
+    if key.contains("Widevine") || key.contains("Fingerprint") {
+        return false;
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return key.ends_with("-Mac-arm64.zip");
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    return key.ends_with("-Windows.zip");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return key.ends_with("-Linux.zip");
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    false
+}
+
+/// Build an engine spec from a discovered archive key.
+fn engine_from_key(key: &str) -> Option<EngineSpec> {
+    let id = key.strip_suffix(".zip")?.to_string();
+    let (binary_rel, widevine_key, widevine_root) = platform_layout()?;
+    Some(EngineSpec {
+        label: human_engine_label(&id),
+        id: id.clone(),
+        archive_key: key.to_string(),
+        root_dir: id,
+        binary_rel,
+        widevine_key,
+        widevine_root,
+    })
+}
+
+fn human_engine_label(id: &str) -> String {
+    match id {
+        "ShardX-Windows" => return "ShardX browser (Windows x64)".into(),
+        "ShardX-Mac-arm64" => return "ShardX browser (macOS arm64)".into(),
+        "ShardX-Linux" => return "ShardX browser (Linux x64)".into(),
+        _ => {}
+    }
+    id.to_string()
+}
+
+/// Binary layout conventions for this platform, shared by discovered engines.
+fn platform_layout() -> Option<(String, Option<String>, Option<String>)> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return Some((
+        "ShardX.app/Contents/MacOS/ShardX".into(),
+        Some("ShardX-Widevine-Mac-arm64.zip".into()),
+        Some("ShardX-Widevine-Mac-arm64".into()),
+    ));
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    return Some((
+        "chrome.exe".into(),
+        Some("ShardX-Widevine-Win.zip".into()),
+        Some("ShardX-Widevine-Win".into()),
+    ));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return Some((
+        "chrome".into(),
+        Some("ShardX-Widevine-Linux.zip".into()),
+        Some("ShardX-Widevine-Linux".into()),
+    ));
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
     None
+}
+
+/// Every installable engine on this host: manifest-discovered + builtin.
+fn host_engines(remote: &RemoteManifest) -> Vec<EngineSpec> {
+    let mut specs = discover_engines(remote);
+    // Builtin specs fill gaps when the manifest is unreachable or silent about
+    // a known archive id.
+    for b in builtin_engines() {
+        if !specs.iter().any(|s| s.id == b.id) {
+            specs.push(b);
+        }
+    }
+    specs
 }
 
 /// Runtime dir under the platform data dir; kept outside the launcher bundle.
@@ -75,39 +225,30 @@ pub fn runtime_dir() -> Result<PathBuf> {
         .join("forxybrowser")
         .join("runtime"))
 }
-
-/// Path to the chrome binary inside the extracted runtime.
+/// Path to the chrome binary inside the default engine's extracted runtime.
+/// Kept as a back-compat alias for launch/status code that predates multi-engine.
 pub fn binary_path() -> Result<PathBuf> {
-    let base = runtime_dir()?;
-    #[cfg(target_os = "macos")]
-    return Ok(base
-        .join("ShardX-Mac-arm64")
-        .join("ShardX.app")
-        .join("Contents")
-        .join("MacOS")
-        .join("ShardX"));
-    #[cfg(target_os = "windows")]
-    return Ok(base.join("ShardX-Windows").join("chrome.exe"));
-    #[cfg(target_os = "linux")]
-    return Ok(base.join("ShardX-Linux").join("chrome"));
+    let Some(spec) = default_engine_spec() else {
+        anyhow::bail!("no browser engine archive published for this platform")
+    };
+    engine_binary(&spec)
+}
+
+/// Absolute path to an engine's main executable.
+pub fn engine_binary(spec: &EngineSpec) -> Result<PathBuf> {
+    Ok(runtime_dir()?.join(&spec.root_dir).join(&spec.binary_rel))
+}
+
+/// Absolute directory an engine extracts into.
+pub fn engine_dir(spec: &EngineSpec) -> Result<PathBuf> {
+    Ok(runtime_dir()?.join(&spec.root_dir))
 }
 
 fn manifest_path() -> Result<PathBuf> {
     Ok(runtime_dir()?.join("manifest.json"))
 }
 
-/// Top-level dir (under runtime_dir) the engine archive extracts into. Wiped
-/// before a re-extract so stale files from the previous version can't linger.
-fn engine_root_dir() -> &'static str {
-    #[cfg(target_os = "macos")]
-    return "ShardX-Mac-arm64";
-    #[cfg(target_os = "windows")]
-    return "ShardX-Windows";
-    #[cfg(target_os = "linux")]
-    return "ShardX-Linux";
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    return "ShardX-Engine";
-}
+
 
 // Bundled fingerprint library (cross-platform); seeds fingerprints dir on first run.
 const FINGERPRINTS_ARCHIVE_KEY: &str = "ShardX-Fingerprints.zip";
@@ -115,6 +256,7 @@ const FINGERPRINTS_TOP_DIR: &str = "shardx-fingerprints";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 struct Manifest {
+    // ---- Legacy single-engine fields (kept for back-compat reads/writes) ----
     browser_etag: Option<String>,
     widevine_etag: Option<String>,
     fingerprints_etag: Option<String>,
@@ -140,18 +282,46 @@ struct Manifest {
     /// updated the app but whose stored etag already matched).
     #[serde(default)]
     installed_chromium_version: Option<String>,
+    /// Per-engine install stamps, keyed by engine id. The source of truth for
+    /// multi-engine installs; the legacy fields above are folded in on load.
+    #[serde(default)]
+    engines: HashMap<String, EngineInstallState>,
+}
+
+/// Install-state recorded per engine in the local manifest.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+struct EngineInstallState {
+    browser_etag: Option<String>,
+    widevine_etag: Option<String>,
+    chromium_version: Option<String>,
+    engine_build: Option<String>,
+}
+
+/// One engine's status, as reported to the UI.
+#[derive(Serialize, Clone, Debug)]
+pub struct EngineStatus {
+    pub id: String,
+    pub label: String,
+    pub archive_key: String,
+    pub installed: bool,
+    pub binary_path: Option<PathBuf>,
+    pub installed_etag: Option<String>,
+    pub remote_etag: Option<String>,
+    pub update_available: bool,
+    pub installed_version: Option<String>,
+    pub remote_version: Option<String>,
+    pub engine_build: Option<String>,
+    pub needs_newer_launcher: bool,
 }
 
 /// Chromium version of the engine actually on disk (ground truth), read from
 /// the bundle layout: the macOS Framework `Versions/<ver>/` dir, the Windows
 /// `<ver>.manifest` file. Returns `None` on Linux (no on-disk marker) — callers
-/// fall back to the stored `installed_chromium_version`.
-fn installed_engine_version() -> Option<String> {
-    let base = runtime_dir().ok()?;
+/// fall back to the recorded `chromium_version`.
+fn installed_version_in(root: &Path) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        let versions = base
-            .join("ShardX-Mac-arm64")
+        let versions = root
             .join("ShardX.app")
             .join("Contents")
             .join("Frameworks")
@@ -167,13 +337,12 @@ fn installed_engine_version() -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let dir = base.join("ShardX-Windows");
         // Marker is the `<version>.manifest` sidecar next to chrome.exe. Require
         // the stem to parse as a dotted version so a stray/leftover file can't
         // feed a bogus version into the update check.
         let looks_like_version =
             |s: &str| s.split('.').count() >= 2 && s.starts_with(|c: char| c.is_ascii_digit());
-        for ent in fs::read_dir(&dir).ok()?.flatten() {
+        for ent in fs::read_dir(root).ok()?.flatten() {
             let p = ent.path();
             if p.extension().and_then(|s| s.to_str()) == Some("manifest") {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
@@ -187,42 +356,63 @@ fn installed_engine_version() -> Option<String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = base;
+        let _ = root;
         None
     }
 }
 
-/// Effective installed engine version. Trusts the version recorded at install
-/// time (authoritative — written only after a successful download+extract) over
-/// re-reading it off disk, whose layout varies per-OS and can carry stale files
-/// from a previous version (a leftover `<old>.manifest` made Windows re-download
-/// forever). On-disk detection is the fallback for legacy installs that predate
-/// `installed_chromium_version`.
+/// Effective installed engine version for `spec`. Trusts the version recorded
+/// at install time (authoritative — written only after a successful
+/// download+extract) over re-reading it off disk, whose layout varies per-OS
+/// and can carry stale files from a previous version. On-disk detection is the
+/// fallback for legacy installs that predate `chromium_version`.
 /// Build stamp on disk: `<engine>/shardx-build` when the archive ships one,
 /// else what was recorded at install time.
-fn installed_engine_build(local: &Manifest) -> Option<String> {
+fn installed_engine_build(local: &Manifest, spec: &EngineSpec) -> Option<String> {
     let from_disk = runtime_dir()
         .ok()
-        .map(|base| base.join(engine_root_dir()).join("shardx-build"))
+        .map(|base| base.join(&spec.root_dir).join("shardx-build"))
         .and_then(|p| fs::read_to_string(p).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    from_disk.or_else(|| local.installed_engine_build.clone())
+    from_disk.or_else(|| engine_state(local, &spec.id).and_then(|s| s.engine_build.clone()))
 }
 
-fn effective_installed_version(local: &Manifest) -> Option<String> {
-    local
-        .installed_chromium_version
-        .clone()
-        .or_else(installed_engine_version)
+fn effective_installed_version(local: &Manifest, spec: &EngineSpec) -> Option<String> {
+    engine_state(local, &spec.id)
+        .and_then(|s| s.chromium_version.clone())
+        .or_else(|| {
+            let base = runtime_dir().ok()?;
+            installed_version_in(&base.join(&spec.root_dir))
+        })
+}
+
+fn engine_state<'a>(local: &'a Manifest, id: &str) -> Option<&'a EngineInstallState> {
+    local.engines.get(id)
 }
 
 fn load_manifest() -> Manifest {
     let Ok(p) = manifest_path() else { return Manifest::default() };
-    fs::read_to_string(p)
+    let mut m = fs::read_to_string(p)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .and_then(|s| serde_json::from_str::<Manifest>(&s).ok())
+        .unwrap_or_default();
+    // Fold legacy single-engine stamps into the per-engine map once, so older
+    // installs keep showing as installed after the multi-engine upgrade.
+    if m.engines.is_empty() && m.browser_etag.is_some() {
+        if let Some(spec) = default_engine_spec() {
+            m.engines.insert(
+                spec.id,
+                EngineInstallState {
+                    browser_etag: m.browser_etag.clone(),
+                    widevine_etag: m.widevine_etag.clone(),
+                    chromium_version: m.installed_chromium_version.clone(),
+                    engine_build: m.installed_engine_build.clone(),
+                },
+            );
+        }
+    }
+    m
 }
 
 fn save_manifest(m: &Manifest) -> Result<()> {
@@ -249,7 +439,6 @@ pub struct RuntimeStatus {
     pub min_launcher_version: Option<String>,
     pub launcher_version: String,
 }
-
 #[derive(Default)]
 struct RemoteManifest {
     archives: std::collections::HashMap<String, String>,
@@ -468,7 +657,6 @@ pub async fn ensure_profiles_migrated() {
     local.applied_signature = Some(sig);
     let _ = save_manifest(&local);
 }
-
 /// Dotted-numeric comparison. Non-numeric parts compare as 0, which is what
 /// makes "2.0.2-rc1" sort with "2.0.2" rather than below every release.
 fn version_lt(a: &str, b: &str) -> bool {
@@ -500,55 +688,122 @@ fn engine_needs_newer_launcher(m: &RemoteManifest) -> bool {
         .is_some_and(|min| version_lt(launcher_version(), min))
 }
 
-/// Whether the published engine differs from the one on disk: Chromium version,
-/// `engine_build`, or the archive hash. Any one of them is enough, and an
-/// unknown local value is not a mismatch.
-fn engine_outdated(local: &Manifest, remote: &RemoteManifest, browser_key: &str) -> bool {
+/// Whether the published engine differs from the one on disk for `spec`:
+/// Chromium version, `engine_build`, or the archive hash. Any one of them is
+/// enough, and an unknown local value is not a mismatch.
+fn engine_outdated(local: &Manifest, remote: &RemoteManifest, spec: &EngineSpec) -> bool {
     let version_moved = remote
         .chromium_version
         .as_deref()
-        .is_some_and(|rv| effective_installed_version(local).as_deref() != Some(rv));
+        .is_some_and(|rv| effective_installed_version(local, spec).as_deref() != Some(rv));
     let differs = |have: Option<String>, want: Option<&str>| match (have, want) {
         (Some(h), Some(w)) => !h.is_empty() && h != w,
         _ => false,
     };
-    let build_moved = differs(installed_engine_build(local), remote.engine_build.as_deref());
+    let build_moved = differs(
+        installed_engine_build(local, spec),
+        remote.engine_build.as_deref(),
+    );
     let hash_moved = differs(
-        local.browser_etag.clone(),
-        remote.archives.get(browser_key).map(|s| s.as_str()),
+        engine_state(local, &spec.id).and_then(|s| s.browser_etag.clone()),
+        remote.archives.get(&spec.archive_key).map(|s| s.as_str()),
     );
     version_moved || build_moved || hash_moved
 }
 
+/// Status of one engine, including update availability.
+fn engine_status_for(local: &Manifest, remote: &RemoteManifest, spec: &EngineSpec) -> EngineStatus {
+    let bin = engine_binary(spec).ok();
+    let installed = bin.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let state = engine_state(local, &spec.id);
+    let needs_newer_launcher = engine_needs_newer_launcher(remote);
+    let update_available = installed && !needs_newer_launcher && engine_outdated(local, remote, spec);
+    EngineStatus {
+        id: spec.id.clone(),
+        label: spec.label.clone(),
+        archive_key: spec.archive_key.clone(),
+        installed,
+        binary_path: bin.filter(|p| p.exists()),
+        installed_etag: state.and_then(|s| s.browser_etag.clone()),
+        remote_etag: remote.archives.get(&spec.archive_key).cloned(),
+        update_available,
+        installed_version: if installed {
+            effective_installed_version(local, spec)
+        } else {
+            None
+        },
+        remote_version: remote.chromium_version.clone(),
+        engine_build: remote.engine_build.clone(),
+        needs_newer_launcher,
+    }
+}
+
+/// List every installable engine with its current install/update state.
+#[tauri::command]
+pub async fn runtime_engines() -> Result<Vec<EngineStatus>, String> {
+    let local = load_manifest();
+    let remote = fetch_manifest().await;
+    let engines = host_engines(&remote);
+    Ok(engines
+        .iter()
+        .map(|s| engine_status_for(&local, &remote, s))
+        .collect())
+}
+
 #[tauri::command]
 pub async fn runtime_status() -> Result<RuntimeStatus, String> {
-    let spec = host_spec();
-    let installed = binary_path().map(|p| p.exists()).unwrap_or(false);
-    let mut m = load_manifest();
-    let manifest = fetch_manifest().await;
-    let remote = spec
-        .as_ref()
-        .and_then(|s| manifest.archives.get(&s.browser.key).cloned());
+    let mut local = load_manifest();
+    let remote = fetch_manifest().await;
+    let engines = host_engines(&remote);
+    let installed = engines
+        .iter()
+        .any(|s| engine_binary(s).map(|p| p.exists()).unwrap_or(false));
     // Manifest unreachable → everything reads None and we assume up to date.
-    let needs_newer_launcher = engine_needs_newer_launcher(&manifest);
+    let needs_newer_launcher = engine_needs_newer_launcher(&remote);
 
-    // An engine installed before build stamps has none recorded, and unknown is
-    // never a mismatch — so adopt one once, or the first bump never lands.
-    if installed && manifest.engine_build.is_some() && installed_engine_build(&m).is_none() {
-        let mut adopt = m.clone();
-        adopt.installed_engine_build = manifest.engine_build.clone();
-        if save_manifest(&adopt).is_ok() {
-            m = adopt;
+    // Engines installed before build stamps have none recorded, and unknown is
+    // never a mismatch — so adopt them once, or the first bump never lands.
+    if remote.engine_build.is_some() {
+        let mut changed = false;
+        for s in &engines {
+            if !engine_binary(s).map(|p| p.exists()).unwrap_or(false) {
+                continue;
+            }
+            let mut st = local.engines.get(&s.id).cloned().unwrap_or_default();
+            if st.engine_build.is_none() {
+                st.engine_build = remote.engine_build.clone();
+                changed = true;
+            }
+            if st.chromium_version.is_none() {
+                if let Some(v) = runtime_dir()
+                    .ok()
+                    .and_then(|b| installed_version_in(&b.join(&s.root_dir)))
+                {
+                    st.chromium_version = Some(v);
+                    changed = true;
+                }
+            }
+            if changed {
+                local.engines.insert(s.id.clone(), st);
+            }
+        }
+        if changed {
+            let _ = save_manifest(&local);
         }
     }
 
-    let update_available = installed
-        && !needs_newer_launcher
-        && spec
-            .as_ref()
-            .is_some_and(|s| engine_outdated(&m, &manifest, &s.browser.key));
+    // Primary engine for the legacy single-engine fields reported below:
+    // prefer the first installed one, else the first advertised.
+    let primary = engines
+        .iter()
+        .find(|s| engine_binary(s).map(|p| p.exists()).unwrap_or(false))
+        .or_else(|| engines.first())
+        .cloned();
+    let update_available = primary
+        .as_ref()
+        .is_some_and(|s| !needs_newer_launcher && engine_outdated(&local, &remote, s));
     // Stamp present AND dir has ≥1 .json (catches user-nuked dir).
-    let fingerprints_installed = m.fingerprints_etag.is_some()
+    let fingerprints_installed = local.fingerprints_etag.is_some()
         && crate::store::fingerprints_dir()
             .map(|d| {
                 fs::read_dir(&d)
@@ -561,179 +816,38 @@ pub async fn runtime_status() -> Result<RuntimeStatus, String> {
             })
             .unwrap_or(false);
 
+    let primary_bin = primary
+        .as_ref()
+        .map(engine_binary)
+        .and_then(Result::ok)
+        .filter(|p| p.exists());
+
     Ok(RuntimeStatus {
         installed,
-        binary_path: if installed { binary_path().ok() } else { None },
-        installed_browser_etag: m.browser_etag,
-        remote_browser_etag: remote,
+        binary_path: primary_bin,
+        installed_browser_etag: primary
+            .as_ref()
+            .and_then(|s| engine_state(&local, &s.id).and_then(|st| st.browser_etag.clone())),
+        remote_browser_etag: primary
+            .as_ref()
+            .and_then(|s| remote.archives.get(&s.archive_key).cloned()),
         update_available,
-        spec,
+        spec: host_spec(),
         fingerprints_installed,
         needs_newer_launcher,
-        min_launcher_version: manifest.min_launcher_version,
+        min_launcher_version: remote.min_launcher_version,
         launcher_version: launcher_version().to_string(),
     })
 }
 
-#[tauri::command]
-pub async fn runtime_install(window: Window, force: bool) -> Result<RuntimeStatus, String> {
-    let spec = host_spec().ok_or("Host platform has no published ShardX archive")?;
-    let base = runtime_dir().map_err(|e| e.to_string())?;
-    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+// ---- install ----
 
-    let installed_now = binary_path().map(|p| p.exists()).unwrap_or(false);
-    let local = load_manifest();
-    let manifest = fetch_manifest().await;
-
-    // Refused rather than installed: this build could not configure it.
-    if engine_needs_newer_launcher(&manifest) {
-        return Err(format!(
-            "This engine build needs forxybrowser {} or newer — you are on {}. Update the launcher first.",
-            manifest.min_launcher_version.as_deref().unwrap_or("?"),
-            launcher_version(),
-        ));
-    }
-
-    // Manifest unreachable → don't force a re-download.
-    let need_browser =
-        force || !installed_now || engine_outdated(&local, &manifest, &spec.browser.key);
-    let browser_etag = if need_browser {
-        // Wipe the old engine tree first. The archive extracts *over* the
-        // existing dir but never deletes files the new version dropped — most
-        // critically the previous `<version>.manifest`, which lingers beside the
-        // new one and poisons version detection into an endless re-download (and
-        // stale DLLs/.so could be loaded). Applies to win + linux + mac alike.
-        let _ = fs::remove_dir_all(base.join(engine_root_dir()));
-        download_and_extract(&window, &spec.browser, &base)
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        local.browser_etag.clone().unwrap_or_default()
-    };
-
-    let widevine_etag = if let Some(wv) = &spec.widevine {
-        // Re-download Widevine only when browser changed or manifest lacks a stamp.
-        if need_browser || local.widevine_etag.is_none() {
-            let etag = download_and_extract(&window, wv, &base)
-                .await
-                .map_err(|e| e.to_string())?;
-            place_widevine(&base).map_err(|e| e.to_string())?;
-            Some(etag)
-        } else {
-            local.widevine_etag.clone()
-        }
-    } else {
-        None
-    };
-
-    // Fingerprint seed: overwrites bundled templates, leaves user-added files;
-    // skipped when the etag matches. User-added FP get version-migrated below.
-    let fp_remote = manifest.archives.get(FINGERPRINTS_ARCHIVE_KEY).map(|s| s.as_str());
-    let fp_etag = install_fingerprints(&window, force, local.fingerprints_etag.as_deref(), fp_remote)
-        .await
-        .map_err(|e| e.to_string())?
-        .or(local.fingerprints_etag);
-
-    // Migrate already-created profiles AND the fingerprint library (incl.
-    // user-added) to the new engine descriptor (UA + client_hints incl. grease).
-    // Runs only when the version-or-grease signature changed since last time.
-    let target_ver = manifest
-        .chromium_version
-        .clone()
-        .unwrap_or_else(|| CHROMIUM_VERSION.to_string());
-    let sig = format!(
-        "{target_ver}|{}|{}|{}",
-        manifest.grease_brand.as_deref().unwrap_or(""),
-        manifest.grease_version.as_deref().unwrap_or(""),
-        manifest.tls.as_ref().map(|t| t.to_string()).unwrap_or_default(),
-    );
-    if local.applied_signature.as_deref() != Some(sig.as_str()) {
-        let n = migrate_all_to(
-            &target_ver,
-            manifest.grease_brand.as_deref(),
-            manifest.grease_version.as_deref(),
-            manifest.tls.as_ref(),
-        );
-        if n > 0 {
-            eprintln!("[runtime] migrated {n} profile/fingerprint file(s) to {sig}");
-        }
-    }
-
-    save_manifest(&Manifest {
-        browser_etag: Some(browser_etag),
-        widevine_etag,
-        fingerprints_etag: fp_etag,
-        applied_chromium_version: Some(target_ver.clone()),
-        applied_signature: Some(sig),
-        // Authoritative: we just successfully extracted exactly target_ver (the
-        // old tree was wiped first). Recording the known value beats re-reading
-        // it off disk, which is what let a leftover `<old>.manifest` keep the
-        // version "stuck" and re-download every launch.
-        installed_chromium_version: Some(target_ver),
-        // Carried through when nothing was downloaded.
-        installed_engine_build: if need_browser {
-            manifest.engine_build.clone()
-        } else {
-            local.installed_engine_build.clone()
-        },
-    })
-    .map_err(|e| e.to_string())?;
-
-    let _ = window.emit("runtime:done", ());
-    runtime_status().await
+/// Whether `spec`'s binary is present on disk.
+fn installed_binary(spec: &EngineSpec) -> bool {
+    engine_binary(spec).map(|p| p.exists()).unwrap_or(false)
 }
 
-/// Download + seed fingerprint library. Bundled templates are always
-/// overwritten (so version bumps propagate); user-added files are left in place.
-async fn install_fingerprints(
-    window: &Window,
-    force: bool,
-    local_etag: Option<&str>,
-    remote_etag: Option<&str>,
-) -> Result<Option<String>> {
-    if !force {
-        if let (Some(local), Some(remote)) = (local_etag, remote_etag) {
-            if local == remote {
-                return Ok(None);
-            }
-        }
-    }
-
-    let dir = crate::store::fingerprints_dir()?;
-    let spec = ArchiveSpec {
-        key: FINGERPRINTS_ARCHIVE_KEY.into(),
-        label: "Fingerprint library".into(),
-    };
-    // Stage outside fingerprints_dir to keep the zip wrapper dir out of the library.
-    let staging = dir.join(".staging");
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging)?;
-    let etag = download_and_extract(window, &spec, &staging).await?;
-
-    let src = staging.join(FINGERPRINTS_TOP_DIR);
-    let walk = if src.exists() { src } else { staging.clone() };
-    let mut added = 0;
-    let mut overwritten = 0;
-    for ent in fs::read_dir(&walk)? {
-        let ent = ent?;
-        let p = ent.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        // Always overwrite bundled templates so engine-version bumps reach
-        // existing libraries. User-added fingerprints (names not in the bundle)
-        // are never iterated here, so they stay untouched.
-        let dst = dir.join(p.file_name().unwrap());
-        let existed = dst.exists();
-        fs::copy(&p, &dst)?;
-        if existed { overwritten += 1; } else { added += 1; }
-    }
-    let _ = fs::remove_dir_all(&staging);
-    eprintln!("[runtime] fingerprints sync: added={added} overwritten={overwritten}");
-    Ok(Some(etag))
-}
-
-/// Stream archive → temp file → extract; emits `runtime:progress` events.
+/// Stream archive -> temp file -> extract; emits `runtime:progress` events.
 async fn download_and_extract(window: &Window, spec: &ArchiveSpec, base: &Path) -> Result<String> {
     let url = format!("{PUB_BASE}/{}", spec.key);
     let mut resp = reqwest::Client::new().get(&url).send().await?.error_for_status()?;
@@ -835,7 +949,7 @@ async fn download_and_extract(window: &Window, spec: &ArchiveSpec, base: &Path) 
 
     // Linux/mac archives produced on Windows lose every Unix exec bit;
     // restore +x on every ELF/Mach-O file under the runtime tree (not
-    // just the main binary — chrome spawns chrome_crashpad_handler,
+    // just the main binary - chrome spawns chrome_crashpad_handler,
     // chrome_sandbox, etc., and they all need the exec bit).
     #[cfg(unix)]
     {
@@ -880,17 +994,106 @@ fn fix_unix_exec_bits(root: &Path) {
     walk(root, MAGIC);
 }
 
-/// Move Widevine to `<Framework>.framework/Versions/<ver>/Libraries/WidevineCdm/`.
-#[cfg(target_os = "macos")]
-fn place_widevine(base: &Path) -> Result<()> {
-    let src = base
-        .join("ShardX-Widevine-Mac-arm64")
-        .join("WidevineCdm");
+/// Move the just-extracted `staging` tree into `dest`, replacing a previous
+/// install. Never swallows a failed delete of the old tree: on Windows a
+/// directory held open by a running browser fails with os error 32, which we
+/// surface as a clear "close the windows first" error instead of aborting a
+/// re-install half-way (a previous bug left half-extracted engines behind).
+fn swap_staged_dir(staging: &Path, root_dir: &str, dest: &Path) -> Result<()> {
+    let src = {
+        let candidate = staging.join(root_dir);
+        if candidate.exists() {
+            candidate
+        } else {
+            staging.to_path_buf()
+        }
+    };
+    match fs::remove_dir_all(dest) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            anyhow::bail!(
+                "浏览器引擎文件被占用 ({}), 请先关闭所有使用该引擎的浏览器窗口再重试",
+                e
+            )
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&src, dest)?;
+    // Best-effort: wipe leftover staging files (zip tmp, empty dirs).
+    let _ = fs::remove_dir_all(staging);
+    Ok(())
+}
+
+/// Download + extract `spec` into a staging dir, then swap it over the old
+/// engine dir. Returns the archive etag.
+async fn install_engine(window: &Window, spec: &EngineSpec, base: &Path) -> Result<String> {
+    let staging = base.join(format!(".staging-{}", spec.id));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let browser = ArchiveSpec {
+        key: spec.archive_key.clone(),
+        label: spec.label.clone(),
+    };
+    let etag = download_and_extract(window, &browser, &staging).await?;
+    swap_staged_dir(&staging, &spec.root_dir, &base.join(&spec.root_dir))?;
+    Ok(etag)
+}
+
+/// Download Widevine for `spec` (when the engine ships one), then move the CDM
+/// into the engine's runtime dir. No-op (None) for engines without Widevine.
+async fn install_widevine(
+    window: &Window,
+    spec: &EngineSpec,
+    base: &Path,
+) -> Result<Option<String>> {
+    let Some(wv_key) = &spec.widevine_key else { return Ok(None) };
+    let wv = ArchiveSpec {
+        key: wv_key.clone(),
+        label: "Widevine CDM".into(),
+    };
+    let staging = base.join(format!(".staging-{}-widevine", spec.id));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let etag = download_and_extract(window, &wv, &staging).await?;
+    place_widevine(&staging, &base.join(&spec.root_dir), spec)?;
+    let _ = fs::remove_dir_all(&staging);
+    Ok(Some(etag))
+}
+
+/// Move WidevineCdm from the extracted widevine staging tree into the engine's
+/// runtime dir. Windows flat layout: `WidevineCdm/` sits beside chrome.exe.
+#[cfg(target_os = "windows")]
+fn place_widevine(staging: &Path, engine_dir: &Path, spec: &EngineSpec) -> Result<()> {
+    use anyhow::Context;
+    let Some(wv_root) = &spec.widevine_root else { return Ok(()) };
+    let src = staging.join(wv_root).join("WidevineCdm");
     if !src.exists() {
         return Ok(());
     }
-    let dst = base
-        .join("ShardX-Mac-arm64")
+    let dst = engine_dir.join("WidevineCdm");
+    if dst.exists() {
+        let _ = fs::remove_dir_all(&dst);
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&src, &dst).context("move WidevineCdm into engine dir")?;
+    Ok(())
+}
+
+/// macOS framework layout: `<Framework>.framework/Versions/<ver>/Libraries/`.
+#[cfg(target_os = "macos")]
+fn place_widevine(staging: &Path, engine_dir: &Path, spec: &EngineSpec) -> Result<()> {
+    use anyhow::Context;
+    let Some(wv_root) = &spec.widevine_root else { return Ok(()) };
+    let src = staging.join(wv_root).join("WidevineCdm");
+    if !src.exists() {
+        return Ok(());
+    }
+    let dst = engine_dir
         .join("ShardX.app")
         .join("Contents")
         .join("Frameworks")
@@ -902,42 +1105,252 @@ fn place_widevine(base: &Path) -> Result<()> {
     if dst.exists() {
         let _ = fs::remove_dir_all(&dst);
     }
-    fs::create_dir_all(dst.parent().context("widevine parent")?)?;
-    fs::rename(&src, &dst)?;
-    let _ = fs::remove_dir(base.join("ShardX-Widevine-Mac-arm64"));
-    Ok(())
-}
-
-/// Windows flat layout: WidevineCdm/ sits beside chrome.exe.
-#[cfg(target_os = "windows")]
-fn place_widevine(base: &Path) -> Result<()> {
-    let src = base.join("ShardX-Widevine-Win").join("WidevineCdm");
-    if !src.exists() {
-        return Ok(());
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
     }
-    let dst = base.join("ShardX-Windows").join("WidevineCdm");
-    if dst.exists() {
-        let _ = fs::remove_dir_all(&dst);
-    }
-    fs::rename(&src, &dst)?;
-    let _ = fs::remove_dir(base.join("ShardX-Widevine-Win"));
+    fs::rename(&src, &dst).context("move WidevineCdm into framework")?;
     Ok(())
 }
 
 /// Linux: WidevineCdm/ next to chrome binary (flat layout).
 #[cfg(target_os = "linux")]
-fn place_widevine(base: &Path) -> Result<()> {
-    let src = base.join("ShardX-Widevine-Linux").join("WidevineCdm");
+fn place_widevine(staging: &Path, engine_dir: &Path, spec: &EngineSpec) -> Result<()> {
+    use anyhow::Context;
+    let Some(wv_root) = &spec.widevine_root else { return Ok(()) };
+    let src = staging.join(wv_root).join("WidevineCdm");
     if !src.exists() {
         return Ok(());
     }
-    let dst = base.join("ShardX-Linux").join("WidevineCdm");
+    let dst = engine_dir.join("WidevineCdm");
     if dst.exists() {
         let _ = fs::remove_dir_all(&dst);
     }
-    fs::rename(&src, &dst)?;
-    let _ = fs::remove_dir(base.join("ShardX-Widevine-Linux"));
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&src, &dst).context("move WidevineCdm into engine dir")?;
     Ok(())
+}
+
+/// Download + seed fingerprint library. Bundled templates are always
+/// overwritten (so version bumps propagate); user-added files are left in place.
+async fn install_fingerprints(
+    window: &Window,
+    force: bool,
+    local_etag: Option<&str>,
+    remote_etag: Option<&str>,
+) -> Result<Option<String>> {
+    if !force {
+        if let (Some(local), Some(remote)) = (local_etag, remote_etag) {
+            if local == remote {
+                return Ok(None);
+            }
+        }
+    }
+
+    let dir = crate::store::fingerprints_dir()?;
+    let spec = ArchiveSpec {
+        key: FINGERPRINTS_ARCHIVE_KEY.into(),
+        label: "Fingerprint library".into(),
+    };
+    // Stage outside fingerprints_dir to keep the zip wrapper dir out of the library.
+    let staging = dir.join(".staging");
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let etag = download_and_extract(window, &spec, &staging).await?;
+
+    let src = staging.join(FINGERPRINTS_TOP_DIR);
+    let walk = if src.exists() { src } else { staging.clone() };
+    let mut added = 0;
+    let mut overwritten = 0;
+    for ent in fs::read_dir(&walk)? {
+        let ent = ent?;
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        // Always overwrite bundled templates so engine-version bumps reach
+        // existing libraries. User-added fingerprints (names not in the bundle)
+        // are never iterated here, so they stay untouched.
+        let dst = dir.join(p.file_name().unwrap());
+        let existed = dst.exists();
+        fs::copy(&p, &dst)?;
+        if existed { overwritten += 1; } else { added += 1; }
+    }
+    let _ = fs::remove_dir_all(&staging);
+    eprintln!("[runtime] fingerprints sync: added={added} overwritten={overwritten}");
+    Ok(Some(etag))
+}
+
+/// Remove an installed engine's files + manifest stamp. Refuses while any
+/// browser window is running (files may be held open; Windows os error 32).
+#[tauri::command]
+pub async fn runtime_uninstall(engine_id: String) -> Result<RuntimeStatus, String> {
+    let remote = fetch_manifest().await;
+    let spec = host_engines(&remote)
+        .into_iter()
+        .find(|s| s.id == engine_id)
+        .ok_or_else(|| format!("unknown engine: {engine_id}"))?;
+
+    let running = crate::process::Tracker::shared().running();
+    if !running.is_empty() {
+        return Err("有浏览器窗口正在运行，请先关闭所有浏览器窗口后再删除引擎。".into());
+    }
+
+    let dir = engine_dir(&spec).map_err(|e| e.to_string())?;
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "浏览器引擎文件被占用 ({}), 请先关闭所有使用该引擎的浏览器窗口再重试",
+                e
+            ))
+        }
+    }
+
+    let mut m = load_manifest();
+    // Remove the engine's manifest stamp.
+    m.engines.remove(&spec.id);
+    // The legacy single-engine stamps mirror the default engine only. Clear
+    // them when that is the engine being removed.
+    if default_engine_spec().as_ref().is_some_and(|d| d.id == spec.id) {
+        m.browser_etag = None;
+        m.widevine_etag = None;
+        m.installed_chromium_version = None;
+        m.installed_engine_build = None;
+    }
+    let _ = save_manifest(&m);
+
+    runtime_status().await
+}
+/// Install (or force-reinstall) one engine by id and return the full status.
+/// Never runs on app start: the UI calls it explicitly from Settings.
+#[tauri::command]
+pub async fn runtime_install(
+    window: Window,
+    engine_id: String,
+    force: bool,
+) -> Result<RuntimeStatus, String> {
+    let remote = fetch_manifest().await;
+    let spec = host_engines(&remote)
+        .into_iter()
+        .find(|s| s.id == engine_id)
+        .ok_or_else(|| format!("unknown engine: {engine_id}"))?;
+
+    // Refused rather than installed: this build could not configure it.
+    if engine_needs_newer_launcher(&remote) {
+        return Err(format!(
+            "This engine build needs forxybrowser {} or newer — you are on {}. Update the launcher first.",
+            remote.min_launcher_version.as_deref().unwrap_or("?"),
+            launcher_version(),
+        ));
+    }
+
+    let base = runtime_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+
+    let local = load_manifest();
+    let installed_now = installed_binary(&spec);
+    let need_browser = force || !installed_now || engine_outdated(&local, &remote, &spec);
+
+    // A running browser holds engine files open (Windows os error 32). Refuse
+    // politely instead of letting the swap fail half-way.
+    let running = crate::process::Tracker::shared().running();
+    if need_browser && !running.is_empty() {
+        return Err("有浏览器窗口正在运行，请先关闭所有浏览器窗口后再下载/更新引擎。".into());
+    }
+
+    let browser_etag = if need_browser {
+        install_engine(&window, &spec, &base)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        local
+            .engines
+            .get(&spec.id)
+            .and_then(|s| s.browser_etag.clone())
+            .unwrap_or_default()
+    };
+
+    let existing_wv = local
+        .engines
+        .get(&spec.id)
+        .and_then(|s| s.widevine_etag.clone());
+    let widevine_etag = if need_browser || existing_wv.is_none() {
+        install_widevine(&window, &spec, &base)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        existing_wv
+    };
+
+    // Fingerprint seed: overwrites bundled templates, leaves user-added files;
+    // skipped when the etag matches. User-added FP get version-migrated below.
+    let fp_remote = remote
+        .archives
+        .get(FINGERPRINTS_ARCHIVE_KEY)
+        .map(|s| s.as_str());
+    let fp_etag = install_fingerprints(
+        &window,
+        force,
+        local.fingerprints_etag.as_deref(),
+        fp_remote,
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .or(local.fingerprints_etag.clone());
+
+    // Migrate already-created profiles AND the fingerprint library (incl.
+    // user-added) to the new engine descriptor (UA + client_hints incl. grease).
+    // Runs only when the version-or-grease signature changed since last time.
+    let target_ver = remote
+        .chromium_version
+        .clone()
+        .unwrap_or_else(|| CHROMIUM_VERSION.to_string());
+    let sig = format!(
+        "{target_ver}|{}|{}|{}",
+        remote.grease_brand.as_deref().unwrap_or(""),
+        remote.grease_version.as_deref().unwrap_or(""),
+        remote.tls.as_ref().map(|t| t.to_string()).unwrap_or_default(),
+    );
+    if local.applied_signature.as_deref() != Some(sig.as_str()) {
+        let n = migrate_all_to(
+            &target_ver,
+            remote.grease_brand.as_deref(),
+            remote.grease_version.as_deref(),
+            remote.tls.as_ref(),
+        );
+        if n > 0 {
+            eprintln!("[runtime] migrated {n} profile/fingerprint file(s) to {sig}");
+        }
+    }
+
+    let mut m = local;
+    let mut st = m.engines.get(&spec.id).cloned().unwrap_or_default();
+    st.browser_etag = Some(browser_etag.clone());
+    st.widevine_etag = widevine_etag.clone();
+    st.chromium_version = Some(target_ver.clone());
+    if need_browser {
+        st.engine_build = remote.engine_build.clone();
+    }
+    m.engines.insert(spec.id.clone(), st);
+
+    // Keep the legacy single-engine fields in sync so any older status reader
+    // still sees the primary engine's stamps.
+    m.browser_etag = Some(browser_etag);
+    m.widevine_etag = widevine_etag;
+    m.fingerprints_etag = fp_etag;
+    m.applied_chromium_version = Some(target_ver.clone());
+    m.applied_signature = Some(sig);
+    m.installed_chromium_version = Some(target_ver);
+    if need_browser {
+        m.installed_engine_build = remote.engine_build.clone();
+    }
+    save_manifest(&m).map_err(|e| e.to_string())?;
+
+    let _ = window.emit("runtime:done", ());
+    runtime_status().await
 }
 
 // ---- launcher self-update check ----
@@ -978,15 +1391,10 @@ pub async fn launcher_update_check(app: tauri::AppHandle) -> Result<LauncherVers
     let current = app.package_info().version.to_string();
 
     let url = format!("https://api.github.com/repos/{LAUNCHER_RELEASE_REPO}/releases/latest");
-    let client = match reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .user_agent(format!("forxybrowser/{current}"))
         .build()
-    {
-        Ok(c) => c,
-        Err(e) => return Ok(LauncherVersionInfo {
-            current, latest: None, update_available: false, release_url: None,
-        }).map_err(|_: String| e.to_string()),
-    };
+        .map_err(|e| e.to_string())?;
 
     let resp = client
         .get(&url)

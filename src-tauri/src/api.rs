@@ -640,6 +640,7 @@ async fn stop_profile(Path(id): Path<String>) -> ApiResult {
 }
 
 async fn export_cookies(Path(id): Path<String>) -> ApiResult {
+
     // Live browser when it is up, otherwise the bound account snapshot.
     let cookies = if crate::is_profile_running(&id) {
         match crate::cdp_min::network_get_cookies(&id).await {
@@ -652,6 +653,107 @@ async fn export_cookies(Path(id): Path<String>) -> ApiResult {
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
     Ok(Json(json!({ "cookies": cookies })))
+}
+#[derive(Deserialize, Default)]
+struct BatchStartReq {
+    profile_ids: Vec<String>,
+    #[serde(default)]
+    headless: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct BatchStopReq {
+    profile_ids: Vec<String>,
+}
+
+/// Launch several profiles in one request. Each profile reports its own
+/// outcome; a failure in one does not abort the rest.
+async fn batch_start_profiles(Json(body): Json<BatchStartReq>) -> ApiResult {
+    let headless = body.headless;
+    let mut started = Vec::new();
+    let mut failed = Vec::new();
+    for id in body.profile_ids {
+        match crate::launch::launch_profile(&id, true, headless).await {
+            Ok(outcome) => started.push(json!({
+                "profile_id": id,
+                "pid": outcome.pid,
+                "headless": headless,
+                "cdp": outcome.cdp,
+            })),
+            Err(e) => failed.push(json!({ "profile_id": id, "error": e.to_string() })),
+        }
+    }
+    crate::notify_store_changed("profiles");
+    Ok(Json(json!({
+        "started": started,
+        "failed": failed,
+        "started_count": started.len(),
+        "failed_count": failed.len(),
+    })))
+}
+
+/// Stop several profiles in one request. Profiles that were not running are
+/// reported under `not_running` rather than an error.
+async fn batch_stop_profiles(Json(body): Json<BatchStopReq>) -> ApiResult {
+    let tracker = crate::process::Tracker::shared();
+    let mut stopped = Vec::new();
+    let mut not_running = Vec::new();
+    for id in body.profile_ids {
+        match tracker.kill(&id).await {
+            Ok(true) => stopped.push(json!({ "profile_id": id, "stopped": true })),
+            Ok(false) => not_running.push(json!({ "profile_id": id, "stopped": false })),
+            Err(e) => stopped.push(json!({ "profile_id": id, "stopped": false, "error": e.to_string() })),
+        }
+    }
+    crate::notify_store_changed("profiles");
+    Ok(Json(json!({
+        "stopped": stopped,
+        "not_running": not_running,
+        "stopped_count": stopped.len(),
+        "not_running_count": not_running.len(),
+    })))
+}
+
+/// Start a profile by its short quick-start code; body `{ "headless": true }`.
+#[derive(Deserialize, Default)]
+struct StartByCodeReq {
+    #[serde(default)]
+    headless: bool,
+}
+
+async fn start_profile_by_code(
+    Path(code): Path<String>,
+    body: Option<Json<StartByCodeReq>>,
+) -> ApiResult {
+    let headless = body.map(|Json(b)| b.headless).unwrap_or(false);
+    let profiles = crate::profile::list_all()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let target = profiles
+        .into_iter()
+        .find(|p| {
+            p.quick_code
+                .as_deref()
+                .map(|c| c.eq_ignore_ascii_case(&code))
+                .unwrap_or(false)
+        });
+    let Some(target) = target else {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            format!("no profile with quick code `{code}`"),
+        ));
+    };
+    let outcome = crate::launch::launch_profile(&target.id, true, headless)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::notify_store_changed("profiles");
+    Ok(Json(json!({
+        "profile_id": target.id,
+        "name": target.name,
+        "quick_code": code,
+        "pid": outcome.pid,
+        "headless": headless,
+        "cdp": outcome.cdp,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1048,6 +1150,9 @@ pub async fn serve(secret: String, port: u16) {
         .route("/profiles/temporary", post(create_temporary))
         .route("/profiles/:id", get(get_profile).patch(edit_profile).delete(delete_profile))
         .route("/profiles/:id/start", post(start_profile))
+        .route("/profiles/start-by-code/:code", post(start_profile_by_code))
+        .route("/profiles/batch/start", post(batch_start_profiles))
+        .route("/profiles/batch/stop", post(batch_stop_profiles))
         .route("/profiles/:id/stop", post(stop_profile))
         .route("/profiles/:id/cookies", get(export_cookies).post(import_cookies))
         .route("/profiles/:id/robot", get(robot_get).post(robot_save))

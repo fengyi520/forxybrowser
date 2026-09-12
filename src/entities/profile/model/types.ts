@@ -19,6 +19,8 @@ export type ProfileMeta = {
   color: string | null;
   /// Extension ids from the library, loaded at launch.
   extensions: string[];
+  /// Short quick-start code; lets automation start a profile without its id.
+  quick_code: string | null;
 };
 
 export type ProfileForm = {

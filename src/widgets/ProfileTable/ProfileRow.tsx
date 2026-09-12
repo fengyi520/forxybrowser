@@ -8,6 +8,7 @@ import { fmtTs, fmtUptime } from "../../shared/lib/utils";
 import { useProfile, type ProfileMeta } from "../../entities/profile";
 import type { ProxyEntry } from "../../entities/proxy";
 import { ProfileInlineEditor, ProfileRowActions } from "../../features/manage-profiles";
+import { toast } from "../../shared/model/toast";
 
 export function ProfileRow({ profile, proxy, onMenu }: {
   profile: ProfileMeta;
@@ -42,6 +43,7 @@ export function ProfileRow({ profile, proxy, onMenu }: {
   // Per-profile action menu shared by right-click and the ⋮ button.
   const menu = (): ContextItem[] => [
     { label: isRunning ? "Stop" : "Launch", onClick: () => startStop(p) },
+    { label: "Copy quick code", onClick: () => copyQuickCode() },
     { label: "Edit", onClick: () => expand(p.id) },
     { label: "Clone", onClick: () => cloneProfile(p.id) },
     { label: p.pinned ? "Unpin" : "Pin to top", onClick: () => togglePin(p) },
@@ -58,6 +60,28 @@ export function ProfileRow({ profile, proxy, onMenu }: {
     { sep: true, label: "", onClick: () => {} },
     { label: "Delete", onClick: () => remove(p.id), danger: true },
   ];
+
+  /// Copy this profile's short quick-start code to the clipboard.
+  const copyQuickCode = async () => {
+    const code = p.quick_code;
+    if (!code) {
+      toast.err("This profile has no quick code yet");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = code;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    toast.ok(`Quick code ${code} copied`);
+  };
 
   return (
     <div
@@ -128,7 +152,18 @@ export function ProfileRow({ profile, proxy, onMenu }: {
             )}
             <span data-i18n-skip>{p.name}</span>
           </div>
-          <div className="mono mt-0.5 overflow-hidden text-ellipsis whitespace-nowrap text-[10.5px] text-text-disabled-300">{p.id.slice(0, 8)}</div>
+          <div className="mono mt-0.5 flex items-center gap-1.5 overflow-hidden text-ellipsis whitespace-nowrap text-[10.5px] text-text-disabled-300">
+            {p.id.slice(0, 8)}
+            {p.quick_code && (
+              <span
+                className="cursor-pointer rounded-4 bg-bg-weak-50 px-1 py-px text-[10px] font-bold tracking-[0.5px] text-primary-base"
+                title="Quick start code — click to copy"
+                onClick={(e) => { e.stopPropagation(); copyQuickCode(); }}
+              >
+                {p.quick_code}
+              </span>
+            )}
+          </div>
         </div>
         <div>
           <Badge color={isRunning ? "success" : "gray"} variant='filled' size="small" dot>

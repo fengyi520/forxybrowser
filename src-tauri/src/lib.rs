@@ -485,6 +485,7 @@ pub fn save_profile_core(
         total_runtime_ms: stored.meta.total_runtime_ms,
         color: stored.meta.color,
         extensions: stored.meta.extensions,
+        quick_code: stored.meta.quick_code,
     })
 }
 
@@ -1839,7 +1840,9 @@ pub fn run() {
             robot_running_all,
             mcp_download,
             mcp_install,
+            runtime::runtime_engines,
             runtime::runtime_status,
+            runtime::runtime_uninstall,
             runtime::runtime_install,
             runtime::launcher_update_check,
         ])

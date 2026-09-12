@@ -26,6 +26,9 @@ pub struct ProfileMeta {
     /// Extension ids from the library, loaded at launch.
     #[serde(default)]
     pub extensions: Vec<String>,
+    /// Short quick-start code; lets automation start a profile without its id.
+    #[serde(default)]
+    pub quick_code: Option<String>,
 }
 
 /// On-disk `<profiles_dir>/<id>.json`: FingerprintConfig + `_meta` envelope.
@@ -73,6 +76,9 @@ pub struct StoredMeta {
     /// Extension ids from the library.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<String>,
+    /// Short quick-start code; lets automation start a profile without its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_code: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -142,6 +148,7 @@ pub fn list_all() -> Result<Vec<ProfileMeta>> {
             total_runtime_ms: stored.meta.total_runtime_ms,
             color: stored.meta.color,
             extensions: stored.meta.extensions,
+            quick_code: stored.meta.quick_code,
         });
     }
     // Pinned first, then newest-first by created_at; name fallback for same-second ties.
@@ -269,10 +276,20 @@ pub fn save_raw(stored: &mut StoredProfile) -> Result<()> {
             if stored.meta.total_runtime_ms == 0 {
                 stored.meta.total_runtime_ms = existing.meta.total_runtime_ms;
             }
+            // quick_code is owned by the launcher (the UI never sends it), so
+            // edits carry the stored one through instead of minting a new code.
+            if stored.meta.quick_code.is_none() {
+                stored.meta.quick_code = existing.meta.quick_code;
+            }
         }
     }
     if stored.meta.created_at.is_none() {
         stored.meta.created_at = Some(chrono_now_iso());
+    }
+    // Mint a unique short code for brand-new profiles (and any legacy ones that
+    // predate quick codes) so automation can always target them by code.
+    if stored.meta.quick_code.is_none() {
+        stored.meta.quick_code = Some(make_quick_code());
     }
     // The id is now final (freshly minted for new profiles, carried through for
     // edits) — derive per-profile noise seeds from it so each profile gets a
@@ -330,6 +347,8 @@ pub fn clone_profile(id: &str) -> Result<ProfileMeta> {
     src.meta.last_launched_at = None;
     src.meta.created_at = None;
     src.meta.pinned = false;
+    // The copy gets its own quick code — save_raw mints one.
+    src.meta.quick_code = None;
     src.config
         .insert("name".into(), serde_json::Value::String(format!("{old_name} (copy)")));
     // Re-randomize CPU/RAM/platform_version so the copy doesn't collide on those axes.
@@ -357,6 +376,7 @@ pub fn clone_profile(id: &str) -> Result<ProfileMeta> {
         total_runtime_ms: 0,
         color: src.meta.color,
         extensions: src.meta.extensions,
+        quick_code: src.meta.quick_code,
     })
 }
 
@@ -447,6 +467,46 @@ pub fn user_data_dir(id: &str) -> Result<PathBuf> {
     let p = store::user_data_root()?.join(id);
     std::fs::create_dir_all(&p)?;
     Ok(p)
+}
+
+/// 6-char unambiguous quick code (drops 0/O/1/I/l). Retries on collision so a
+/// brand-new profile never steals an existing profile's code.
+fn make_quick_code() -> String {
+    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz";
+    let used = used_quick_codes();
+    loop {
+        let mut code = String::with_capacity(6);
+        for _ in 0..6 {
+            let mut byte = [0u8; 1];
+            if getrandom::getrandom(&mut byte).is_ok() {
+                code.push(ALPHABET[(byte[0] as usize) % ALPHABET.len()] as char);
+            } else {
+                // Extremely unlikely; fall back to a deterministic character so
+                // the generator still terminates.
+                code.push(ALPHABET[(used.len() + code.len()) % ALPHABET.len()] as char);
+            }
+        }
+        if !used.contains(&code) {
+            return code;
+        }
+    }
+}
+
+/// Every quick code currently persisted across all profiles.
+fn used_quick_codes() -> std::collections::HashSet<String> {
+    let mut used = std::collections::HashSet::new();
+    let Ok(dir) = store::profiles_dir() else { return used; };
+    let Ok(rd) = fs::read_dir(dir) else { return used; };
+    for entry in rd.flatten() {
+        let Ok(body) = fs::read_to_string(entry.path()) else { continue; };
+        let Ok(stored): std::result::Result<StoredProfile, _> = serde_json::from_str(&body) else {
+            continue;
+        };
+        if let Some(code) = stored.meta.quick_code {
+            used.insert(code);
+        }
+    }
+    used
 }
 
 fn chrono_now_iso() -> String {
