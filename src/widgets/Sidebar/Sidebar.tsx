@@ -2,8 +2,10 @@ import type { ReactNode } from "react";
 import { cn } from "@proxyshard/shardx-ui-kit";
 import {
   NavBrowsersIcon,
+  NavAccountsIcon,
   RouteIcon,
   NavFingerprintsIcon,
+  NavTemplatesIcon,
   NavSettingsIcon,
   NavExtensionsIcon,
   EyeIcon,
@@ -11,6 +13,9 @@ import {
   NavTrashIcon,
   NavApiIcon,
   NavEnginesIcon,
+  NavAgentIcon,
+  NavProxiesIcon,
+  NavScriptsIcon,
   ShardLogo,
   SyncIcon,
   ClockIcon,
@@ -30,7 +35,11 @@ export function Sidebar() {
       label: t("Workspace"),
       items: [
         { id: "browsers", label: t("Browsers"), svg: <NavBrowsersIcon className="size-[18px]" /> },
+        { id: "accounts", label: t("Accounts"), svg: <NavAccountsIcon className="size-[18px]" /> },
+        { id: "agent", label: t("Agent"), svg: <NavAgentIcon className="size-[18px]" /> },
+        { id: "scripts", label: t("Scripts"), svg: <NavScriptsIcon className="size-[18px]" /> },
         { id: "proxies", label: t("Proxies"), svg: <RouteIcon className="size-[18px]" /> },
+        { id: "proxy-pool", label: t("Proxy pools"), svg: <NavProxiesIcon className="size-[18px]" /> },
         { id: "sync", label: t("Window sync"), svg: <SyncIcon className="size-[18px]" /> },
       ],
     },
@@ -38,6 +47,7 @@ export function Sidebar() {
       label: t("Library"),
       items: [
         { id: "fingerprints", label: t("Fingerprints"), svg: <NavFingerprintsIcon className="size-[18px]" /> },
+        { id: "fingerprint-templates", label: t("Fingerprint templates"), svg: <NavTemplatesIcon className="size-[18px]" /> },
         { id: "fingerprint-check", label: t("Fingerprint check"), svg: <EyeIcon className="size-[18px]" /> },
         { id: "engines", label: t("Engines"), svg: <NavEnginesIcon className="size-[18px]" /> },
         { id: "extensions", label: t("Extensions"), svg: <NavExtensionsIcon className="size-[18px]" /> },

@@ -8,16 +8,16 @@
 //      (a stealth-patched Playwright) so the automation stays undetected.
 //
 // Config via env:
-//   SHARDX_API    base URL of the launcher API  (default http://127.0.0.1:40325)
-//   SHARDX_TOKEN  Bearer token from Settings → Automation API  (required)
+//   FORXY_API / SHARDX_API      base URL of the launcher API  (default http://127.0.0.1:40326)
+//   FORXY_TOKEN / SHARDX_TOKEN   Bearer token from Settings → Automation API  (required)
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { chromium } from "playwright";
 
-const API = (process.env.SHARDX_API || "http://127.0.0.1:40325").replace(/\/+$/, "");
-const TOKEN = process.env.SHARDX_TOKEN || "";
+const API = (process.env.FORXY_API || process.env.SHARDX_API || "http://127.0.0.1:40326").replace(/\/+$/, "");
+const TOKEN = process.env.FORXY_TOKEN || process.env.SHARDX_TOKEN || "";
 
 // ---------- HTTP API helper ----------
 

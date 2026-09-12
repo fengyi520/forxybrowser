@@ -1,20 +1,25 @@
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import { Checkbox, cn } from "@proxyshard/shardx-ui-kit";
 import Badge from "../../shared/ui/Badge";
-import { PinIconApp } from "../../shared/icons";
+import { PinIconApp, RouteIcon } from "../../shared/icons";
 import type { ContextItem } from "../../shared/types";
 import { CountryFlag } from "../../shared/ui/CountryFlag";
 import { fmtTs, fmtUptime } from "../../shared/lib/utils";
 import { useProfile, type ProfileMeta } from "../../entities/profile";
 import type { ProxyEntry } from "../../entities/proxy";
+import { buildProfileChain, type NetworkEnvSnapshot } from "./networkChain";
 import { ProfileInlineEditor, ProfileRowActions } from "../../features/manage-profiles";
+import { useT } from "../../shared/i18n";
 import { toast } from "../../shared/model/toast";
 
-export function ProfileRow({ profile, proxy, onMenu }: {
+export function ProfileRow({ profile, proxy, netEnv, onMenu }: {
   profile: ProfileMeta;
   proxy: ProxyEntry | null;
+  /** Global Settings -> Network environment snapshot (shared across rows). */
+  netEnv?: NetworkEnvSnapshot | null;
   onMenu: (e: React.MouseEvent, items: ContextItem[]) => void;
 }) {
+  const t = useT();
   const p = profile;
   const isRunning = useProfile((s) => !!s.running[p.id]);
   const runningSince = useProfile((s) => s.running[p.id]);
@@ -39,6 +44,36 @@ export function ProfileRow({ profile, proxy, onMenu }: {
   // Shift-presses are handled in mousedown only: a click on the checkbox's
   // <label> reaches the row twice, and applying the range twice would undo it.
   const shiftPress = useRef(false);
+
+  // Network path this profile's window takes, shown as a small chain glyph
+  // with the hop-by-hop detail (addresses + caveats) on hover.
+  const chain = useMemo(
+    () => buildProfileChain(profile, proxy, netEnv ?? null),
+    [profile, proxy, netEnv],
+  );
+  const chainTooltip = chain
+    ? [
+        `${t("Network chain")}：${chain.hops.map((h) => t(h.label)).join(" → ")}`,
+        ...chain.hops.filter((h) => h.detail).map((h) => `${t(h.label)}: ${h.detail}`),
+        ...(chain.note ? [t(chain.note)] : []),
+      ].join("\n")
+    : t("Network chain unavailable");
+  const chainGlyph = chain ? (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center gap-0.5 rounded-4 px-1 py-px leading-none",
+        chain.hops.length > 2
+          ? "bg-primary-alpha-10 text-primary-base"
+          : "bg-bg-weak-50 text-text-soft-400",
+      )}
+      title={chainTooltip}
+    >
+      <RouteIcon className="size-3" />
+      {chain.hops.length > 2 && (
+        <span className="text-[10px] font-bold leading-none">{chain.hops.length - 2}</span>
+      )}
+    </span>
+  ) : null;
 
   // Per-profile action menu shared by right-click and the ⋮ button.
   const menu = (): ContextItem[] => [
@@ -177,6 +212,7 @@ export function ProfileRow({ profile, proxy, onMenu }: {
         >
           {proxy ? (
             <div className="flex min-w-0 items-center gap-2 overflow-hidden">
+              {chainGlyph}
               <Badge
                 size="small"
                 variant="filled"
@@ -194,7 +230,12 @@ export function ProfileRow({ profile, proxy, onMenu }: {
                 <span className="mono small text-text-sub-600">{proxy.host}:{proxy.port}</span>
               </span>
             </div>
-          ) : <span className="text-paragraph-xs text-text-soft-400">— direct —</span>}
+          ) : (
+            <span className="flex min-w-0 items-center gap-2 overflow-hidden text-paragraph-xs text-text-soft-400">
+              {chainGlyph}
+              <span>— direct —</span>
+            </span>
+          )}
         </div>
         <div
           className="min-w-0 cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap text-paragraph-xs text-text-sub-600 transition-colors hover:text-primary-base"

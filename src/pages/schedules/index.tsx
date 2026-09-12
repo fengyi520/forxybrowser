@@ -4,6 +4,7 @@ import { Topbar } from "../../shared/ui/Topbar";
 import { Field } from "../../shared/ui/Field";
 import { CSSelect } from "../../shared/ui/CSSelect";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
+import { useT } from "../../shared/i18n";
 import { AddIcon, ClockIcon, DeleteIcon, PlayIcon } from "../../shared/icons";
 import { useProfile } from "../../entities/profile";
 import { useSchedules, emptyTask } from "../../entities/schedule";
@@ -11,10 +12,12 @@ import {
   robotConfigGet,
   WEEKDAY_LABELS,
   describeTrigger,
+  describeRunResult,
   fmtAgo,
   nextRunAt,
 } from "../../entities/schedule";
-import type { ScheduledTask, TaskInput, ScheduleTrigger } from "../../entities/schedule";
+import type { ScheduledTask, TaskInput, ScheduleTrigger, Translate } from "../../entities/schedule";
+import { scriptsList, type Script } from "../../entities/script";
 
 /// Cached robot-enabled state per profile, so the list does not re-fetch every render.
 const robotCache = new Map<string, boolean | null>();
@@ -33,10 +36,11 @@ function useRobotEnabled(id: string): boolean | null {
 
 function RobotBadge({ id }: { id: string }) {
   const on = useRobotEnabled(id);
+  const t = useT();
   if (on === null) return null;
   return (
     <span
-      title="Cookies robot in this profile's own robot.json"
+      title={t("Cookies robot in this profile's own robot.json")}
       className={cn(
         "shrink-0 rounded-4 px-1.5 py-px text-[10px] font-medium ring-1 ring-inset",
         on
@@ -44,23 +48,25 @@ function RobotBadge({ id }: { id: string }) {
           : "bg-bg-weak-50 text-text-soft-400 ring-stroke-soft-200",
       )}
     >
-      robot {on ? "on" : "off"}
+      {t(on ? "robot on" : "robot off")}
     </span>
   );
 }
 
-function nextRunLabel(t: ScheduledTask): string {
-  const d = nextRunAt(t);
-  if (!d) return "paused";
+function nextRunLabel(item: ScheduledTask, tr: Translate): string {
+  const d = nextRunAt(item);
+  if (!d) return tr("paused");
   const diff = d.getTime() - Date.now();
-  if (diff <= 60_000) return "due now";
-  if (diff < 3_600_000) return `in ${Math.max(1, Math.round(diff / 60_000))} min`;
-  return `in ${Math.round(diff / 3_600_000)}h`;
+  if (diff <= 60_000) return tr("due now");
+  if (diff < 3_600_000) return tr("in {n} min", { n: Math.max(1, Math.round(diff / 60_000)) });
+  return tr("in {n}h", { n: Math.round(diff / 3_600_000) });
 }
 function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => void }) {
+  const t = useT();
   const save = useSchedules((s) => s.save);
   const profiles = useProfile((s) => s.profiles);
   const [d, setD] = useState<TaskInput>(() => ({
+    action: initial.action ?? { kind: "robot" },
     name: initial.name,
     enabled: initial.enabled,
     profile_ids: initial.profile_ids,
@@ -68,6 +74,10 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
     start_date: initial.start_date,
     end_date: initial.end_date,
   }));
+  const [scripts, setScripts] = useState<Script[]>([]);
+  useEffect(() => {
+    scriptsList().then(setScripts).catch(() => setScripts([]));
+  }, []);
   const [intervalMins, setIntervalMins] = useState(
     initial.trigger.type === "interval" ? Math.round(initial.trigger.interval_ms / 60_000) : 60,
   );
@@ -104,12 +114,12 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
     <DialogModal
       open
       onClose={onClose}
-      title={initial.id ? "Edit schedule" : "New schedule"}
-      subtitle="到期自动给选中的环境跑一次 cookies 机器人"
-      confirmLabel="Save"
+      title={initial.id ? t("Edit schedule") : t("New schedule")}
+      subtitle={t("Runs the cookies robot on the selected environments automatically when due")}
+      confirmLabel={t("Save")}
       onConfirm={commit}
       isDisabled={!isValid}
-      cancelLabel="Cancel"
+      cancelLabel={t("Cancel")}
       onCancel={onClose}
       maxWidthClassName="max-w-[560px]"
     >
@@ -117,24 +127,24 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
         <div className="flex items-end justify-between gap-4">
           <div className="flex-1">
             <Field
-              label="Name"
+              label={t("Name")}
               value={d.name}
               onChange={(v) => setD({ ...d, name: v })}
-              placeholder="e.g. Night browsing - FB batch"
+              placeholder={t("e.g. Night browsing - FB batch")}
             />
           </div>
           <div className="flex items-center gap-2 pb-1">
-            <span className="text-label-xs text-text-soft-400">Enabled</span>
+            <span className="text-label-xs text-text-soft-400">{t("Enabled")}</span>
             <Switch checked={d.enabled} onChange={(c) => setD({ ...d, enabled: c })} />
           </div>
         </div>
 
         <div>
-          <div className="mb-1.5 text-label-xs text-text-soft-400">Trigger</div>
+          <div className="mb-1.5 text-label-xs text-text-soft-400">{t("Trigger")}</div>
           <div className="flex flex-wrap items-end gap-3">
             <div className="w-44">
               <CSSelect
-                title="Type"
+                title={t("Type")}
                 value={d.trigger.type}
                 onChange={(kind) => {
                   if (kind === "interval")
@@ -143,15 +153,15 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
                   else setTrigger({ type: "weekly", weekday: 1, time: "09:00" });
                 }}
                 options={[
-                  { value: "interval", label: "Every interval" },
-                  { value: "daily", label: "Every day at" },
-                  { value: "weekly", label: "Every week on" },
+                  { value: "interval", label: t("Every interval") },
+                  { value: "daily", label: t("Every day at") },
+                  { value: "weekly", label: t("Every week on") },
                 ]}
               />
             </div>
             {d.trigger.type === "interval" && (
               <Field
-                label="Interval (minutes)"
+                label={t("Interval (minutes)")}
                 value={String(intervalMins)}
                 onChange={(v) => {
                   const n = Math.max(1, Number(v) || 0);
@@ -165,7 +175,7 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
 
             {d.trigger.type === "daily" && (
               <Field
-                label="Time (HH:MM)"
+                label={t("Time (HH:MM)")}
                 value={d.trigger.time}
                 onChange={(v) => setTrigger({ type: "daily", time: v })}
                 placeholder="09:00"
@@ -177,17 +187,17 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
               <>
                 <div className="w-36">
                   <CSSelect
-                    title="Weekday"
+                    title={t("Weekday")}
                     value={d.trigger.weekday}
                     onChange={(wd) => setTrigger({ ...d.trigger, weekday: wd } as ScheduleTrigger)}
                     options={[1, 2, 3, 4, 5, 6, 7].map((n) => ({
                       value: n,
-                      label: WEEKDAY_LABELS[n],
+                      label: t(WEEKDAY_LABELS[n]),
                     }))}
                   />
                 </div>
                 <Field
-                  label="Time (HH:MM)"
+                  label={t("Time (HH:MM)")}
                   value={d.trigger.time}
                   onChange={(v) => setTrigger({ ...d.trigger, time: v } as ScheduleTrigger)}
                   placeholder="09:00"
@@ -199,16 +209,50 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
         </div>
 
         <div>
+          <div className="mb-1.5 text-label-xs text-text-soft-400">{t("When due, run")}</div>
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="w-44">
+              <CSSelect
+                title={t("Action")}
+                value={d.action.kind}
+                onChange={(kind) => {
+                  if (kind === "robot") setD({ ...d, action: { kind: "robot" } });
+                  else setD({ ...d, action: { kind: "script", script_id: scripts[0]?.id ?? "" } });
+                }}
+                options={[
+                  { value: "robot", label: t("Cookies robot") },
+                  { value: "script", label: t("Automation script") },
+                ]}
+              />
+            </div>
+            {d.action.kind === "script" && (
+              <div className="w-64">
+                <CSSelect
+                  title={t("Script")}
+                  value={d.action.script_id}
+                  onChange={(script_id) => setD({ ...d, action: { kind: "script", script_id } })}
+                  options={[
+                    { value: "", label: t("Pick a script") },
+                    ...scripts.map((s) => ({ value: s.id, label: s.name || s.id })),
+                  ]}
+                  isSearchable
+                />
+              </div>
+            )}
+          </div>
+        </div>
+
+<div>
           <div className="mb-1.5 flex items-center gap-2 text-label-xs text-text-soft-400">
-            Profiles
+            {t("Environments")}
             <span className="font-normal text-text-soft-400/70">
-              ({d.profile_ids.length} selected)
+              ({t("{n} selected", { n: d.profile_ids.length })})
             </span>
           </div>
           <div className="max-h-48 space-y-1 overflow-y-auto rounded-8 p-1 ring-1 ring-inset ring-stroke-soft-200">
             {profiles.length === 0 && (
               <p className="m-0 px-2 py-2 text-paragraph-xs text-text-soft-400">
-                No profiles yet - create environments on the Browsers page first.
+                {t("No profiles yet - create environments on the Browsers page first.")}
               </p>
             )}
             {profiles.map((p) => (
@@ -230,13 +274,13 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
 
         <div className="grid grid-cols-2 gap-3">
           <Field
-            label="Start date (empty = now)"
+            label={t("Start date (empty = now)")}
             type="date"
             value={d.start_date}
             onChange={(v) => setD({ ...d, start_date: v })}
           />
           <Field
-            label="End date (empty = forever)"
+            label={t("End date (empty = forever)")}
             type="date"
             value={d.end_date}
             onChange={(v) => setD({ ...d, end_date: v })}
@@ -244,15 +288,16 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
         </div>
 
         <p className="m-0 text-paragraph-xs text-text-soft-400">
-          The cookies robot uses each profile's own robot.json - scroll speed, dwell time,
-          no-images / no-videos, close-after and headless are read automatically when the
-          schedule fires. Turn the robot on per profile in its robot settings.
+          {d.action.kind === "script"
+            ? t("Runs the selected automation script on each environment when due, using that profile's own fingerprint, proxy and cookies.")
+            : t("The cookies robot uses each profile's own robot.json - scroll speed, dwell time, no-images / no-videos, close-after and headless are read automatically when the schedule fires. Turn the robot on per profile in its robot settings.")}
         </p>
       </div>
     </DialogModal>
   );
 }
 export function SchedulesPage() {
+  const tr = useT();
   const init = useSchedules((s) => s.init);
   const items = useSchedules((s) => s.items);
   const editing = useSchedules((s) => s.editing);
@@ -302,7 +347,7 @@ export function SchedulesPage() {
 
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <div>
-          <h1 className="m-0 text-title-h5 text-text-strong-950">Schedules</h1>
+          <h1 className="m-0 text-title-h5 text-text-strong-950">{tr("Schedules")}</h1>
           <p className="m-0 mt-1 max-w-[70ch] text-paragraph-xs text-text-soft-400">
             定时任务：选一批环境，到点自动跑 cookies 机器人养号，机器人参数用每个环境自己的设置。
           </p>
@@ -312,42 +357,49 @@ export function SchedulesPage() {
           leftIcon={<AddIcon className="size-4" />}
           onClick={() => setEditing(newTask())}
         >
-          New schedule
+          {tr("New schedule")}
         </Button>
       </div>
 
       <div className="overflow-hidden rounded-12 bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
         <div className={cn(col, "border-b border-stroke-soft-200 bg-bg-weak-50/60 px-4 py-2 text-subheading-2xs text-text-soft-400")}>
-          <div>Name</div>
-          <div>Trigger</div>
-          <div>Profiles</div>
-          <div>Last run</div>
-          <div className="text-right">Actions</div>
+          <div>{tr("Name")}</div>
+          <div>{tr("Trigger")}</div>
+          <div>{tr("Environments")}</div>
+          <div>{tr("Last run")}</div>
+          <div className="text-right">{tr("Actions")}</div>
         </div>
         {shown.map((t) => (
           <div key={t.id} className={cn(col, "border-t border-stroke-soft-200 px-4 py-2.5 first:border-t-0 transition-colors hover:bg-bg-weak-50")}>
             <div className="min-w-0">
-              <div className="flex min-w-0 cursor-pointer items-center gap-2" onClick={() => setEditing(t)} title="Edit">
+              <div className="flex min-w-0 cursor-pointer items-center gap-2" onClick={() => setEditing(t)} title={tr("Edit")}>
                 <ClockIcon className={cn("size-4 shrink-0", t.enabled ? "text-primary-base" : "text-text-soft-400")} />
                 <span className="truncate text-label-xs text-text-strong-950 transition-colors hover:text-primary-base">
-                  {t.name || "Untitled schedule"}
+                  {t.name || tr("Untitled schedule")}
                 </span>
               </div>
               <div className="mt-0.5 flex items-center gap-1.5 pl-6">
                 <Switch
                   checked={t.enabled}
                   onChange={() => toggleEnabled(t)}
-                  title={t.enabled ? "Click to pause" : "Click to enable"}
+                  title={t.enabled ? tr("Click to pause") : tr("Click to enable")}
                 />
                 <span className="text-paragraph-xs text-text-soft-400">
-                  {t.enabled ? "on" : "paused"} · {t.run_count} run{t.run_count === 1 ? "" : "s"}
+                  {t.enabled ? tr("on") : tr("paused")} · {t.run_count} {t.run_count === 1 ? tr("run") : tr("runs")}
                 </span>
               </div>
             </div>
 
             <div className="min-w-0">
-              <div className="truncate text-label-xs text-text-sub-600">{describeTrigger(t.trigger)}</div>
-              <div className="mt-0.5 text-paragraph-xs text-text-soft-400">{nextRunLabel(t)}</div>
+              <div className="truncate text-label-xs text-text-sub-600">
+                {describeTrigger(t.trigger, tr)}
+                {t.action?.kind === "script" && (
+                  <span className="ml-1.5 rounded-4 bg-primary-alpha-10 px-1.5 py-0.5 text-[10px] font-medium text-primary-base ring-1 ring-inset ring-primary-alpha-24">
+                    {tr("script")}
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 text-paragraph-xs text-text-soft-400">{nextRunLabel(t, tr)}</div>
             </div>
 
             <div className="flex min-w-0 flex-wrap items-center gap-1">
@@ -365,16 +417,16 @@ export function SchedulesPage() {
                 <span className="text-paragraph-xs text-text-soft-400">+{t.profile_ids.length - 5}</span>
               )}
               {t.profile_ids.length === 0 && (
-                <span className="text-paragraph-xs text-text-soft-400">no profiles</span>
+                <span className="text-paragraph-xs text-text-soft-400">{tr("no profiles")}</span>
               )}
             </div>
 
             <div className="min-w-0">
               <div className="truncate text-label-xs text-text-sub-600" title={t.last_run_result ?? ""}>
-                {t.last_run_result ?? "never"}
+                {describeRunResult(t.last_run_result ?? "", tr)}
               </div>
               <div className="mt-0.5 text-paragraph-xs text-text-soft-400">
-                {t.last_run_at ? fmtAgo(t.last_run_at) : ""}
+                {t.last_run_at ? fmtAgo(t.last_run_at, tr) : ""}
               </div>
             </div>
 
@@ -383,17 +435,17 @@ export function SchedulesPage() {
                 variant="neutral" mode="stroke" size="2xsmall"
                 leftIcon={<PlayIcon className="size-3.5" />}
                 onClick={() => runNow(t)}
-                title="Run now"
+                title={tr("Run now")}
               >
-                Run
+                {tr("Run")}
               </Button>
               <Button
                 variant="error" mode="ghost" size="2xsmall"
                 leftIcon={<DeleteIcon className="size-3.5" />}
                 onClick={() => remove(t)}
-                title="Delete"
+                title={tr("Delete")}
               >
-                <span className="sr-only">Delete</span>
+                <span className="sr-only">{tr("Delete")}</span>
               </Button>
             </div>
           </div>
@@ -403,10 +455,9 @@ export function SchedulesPage() {
             <div className="grid size-14 place-items-center rounded-[14px] bg-primary-alpha-10 text-primary-base ring-1 ring-inset ring-primary-alpha-24">
               <ClockIcon className="size-6" />
             </div>
-            <h3 className="m-0 text-label-sm text-text-strong-950">No schedules yet</h3>
+            <h3 className="m-0 text-label-sm text-text-strong-950">{tr("No schedules yet")}</h3>
             <p className="m-0 max-w-[420px] text-paragraph-sm text-text-sub-600">
-              Pick a few profiles and a trigger - the cookies robot runs on each profile with
-              that profile's own scroll speed, dwell time and headless settings.
+              {tr("Pick a few profiles and a trigger - the cookies robot runs on each profile with that profile's own scroll speed, dwell time and headless settings.")}
             </p>
           </div>
         )}

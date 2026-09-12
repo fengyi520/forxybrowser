@@ -20,6 +20,29 @@ const SNIFF_JS: &str = r##"(async () => {
     for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
     return (h >>> 0).toString(16).padStart(8, "0");
   };
+  // --- WebRTC ICE candidate helpers -------------------------------------
+  const parseCandidate = (raw) => {
+    const t = String(raw).split(/\s+/);
+    if (t.length >= 8 && t[6] === "typ") {
+      return { raw, type: t[7], protocol: t[2], address: t[4], port: parseInt(t[5], 10) || 0 };
+    }
+    return { raw, type: "unknown", protocol: "", address: "", port: 0 };
+  };
+  const isPrivateIp = (ip) => {
+    if (!ip) return true;
+    if (ip.indexOf(":") >= 0) {
+      const l = ip.toLowerCase();
+      return l === "::1" || l.startsWith("fe80") || l.startsWith("fd") || l.startsWith("fc") || l.startsWith("::");
+    }
+    const p = ip.split(".").map(Number);
+    if (p.length !== 4) return true;
+    if (p[0] === 10 || p[0] === 127 || p[0] === 0 || p[0] >= 224) return true;
+    if (p[0] === 169 && p[1] === 254) return true;
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    return false;
+  };
+
   const out = {};
   out.userAgent = navigator.userAgent || null;
   out.platform = navigator.platform || null;
@@ -206,8 +229,24 @@ const SNIFF_JS: &str = r##"(async () => {
     try {
       const pc = new RTCPeerConnection({ iceServers: [] });
       const cands = [];
-      const finish = (timeout) => { try { pc.close(); } catch (e) {} resolve({ supported: true, candidates: cands, timeout: !!timeout }); };
-      pc.onicecandidate = (e) => { if (e.candidate) cands.push(e.candidate.candidate); else finish(false); };
+      const finish = (timeout) => {
+        try { pc.close(); } catch (e) {}
+        // Keep raw candidate strings for the UI, plus the structured parse and
+        // the public srflx/prflx IPs — the proxy-exit comparison happens
+        // server-side in coherence.rs and is surfaced in the coherence list.
+        const publicIps = [];
+        const seen = new Set();
+        for (const c of cands) {
+          if (c.type !== "srflx" && c.type !== "prflx") continue;
+          if (!c.address || c.address.endsWith(".local")) continue;
+          if (isPrivateIp(c.address)) continue;
+          if (seen.has(c.address)) continue;
+          seen.add(c.address);
+          publicIps.push(c.address);
+        }
+        resolve({ supported: true, candidates: cands.map((c) => c.raw), parsed: cands, publicIps, timeout: !!timeout });
+      };
+      pc.onicecandidate = (e) => { if (e.candidate) cands.push(parseCandidate(e.candidate.candidate)); else finish(false); };
       try { pc.addTransceiver("audio", { direction: "recvonly" }); } catch (e) {}
       try { pc.createDataChannel("probe"); } catch (e) {}
       pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => { try { pc.close(); } catch (e) {} resolve({ supported: false, error: "offer failed" }); });

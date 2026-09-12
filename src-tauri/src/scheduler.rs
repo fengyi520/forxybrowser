@@ -56,6 +56,8 @@ impl Trigger {
 /// User-editable payload for create / update.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskInput {
+    #[serde(default)]
+    pub action: TaskAction,
     pub name: String,
     #[serde(default)]
     pub enabled: bool,
@@ -73,6 +75,8 @@ pub struct TaskInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScheduledTask {
+    #[serde(default)]
+    pub action: TaskAction,
     pub id: String,
     pub name: String,
     pub enabled: bool,
@@ -94,6 +98,7 @@ pub struct ScheduledTask {
 impl Default for ScheduledTask {
     fn default() -> Self {
         Self {
+            action: TaskAction::Robot,
             id: String::new(),
             name: String::new(),
             enabled: true,
@@ -111,12 +116,23 @@ impl Default for ScheduledTask {
 }
 
 /// Outcome of one profile inside a schedule run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RunReport {
     pub profile_id: String,
     pub started: bool,
     pub already_running: bool,
     pub error: Option<String>,
+}
+
+/// What a schedule fires when due: the cookies robot, or an automation script.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskAction {
+    /// Run the per-profile cookies robot (养号).
+    #[default]
+    Robot,
+    /// Run one saved automation script on each profile of the task.
+    Script { script_id: String },
 }
 
 // ---- storage & in-process registry ----
@@ -176,6 +192,7 @@ pub fn upsert(input: TaskInput, existing_id: Option<&str>) -> Result<ScheduledTa
         let Some(task) = tasks.iter_mut().find(|t| t.id == id) else {
             return Err(anyhow!("no schedule `{id}`"));
         };
+        task.action = input.action;
         task.name = input.name;
         task.enabled = input.enabled;
         task.profile_ids = input.profile_ids;
@@ -187,6 +204,7 @@ pub fn upsert(input: TaskInput, existing_id: Option<&str>) -> Result<ScheduledTa
         return Ok(out);
     }
     let task = ScheduledTask {
+        action: input.action,
         id: uuid::Uuid::new_v4().to_string(),
         name: input.name,
         enabled: input.enabled,
@@ -277,9 +295,17 @@ fn parse_hhmm(s: &str) -> Result<NaiveTime> {
 /// Start the robot on every profile of the task, two at a time. Never fails
 /// the caller; a profile that errors is reported in the returned list.
 pub async fn run_task(task: &ScheduledTask) -> Vec<RunReport> {
+    match &task.action {
+        TaskAction::Robot => run_robot_on_profiles(&task.profile_ids).await,
+        TaskAction::Script { script_id } => run_script_on_profiles(&task.profile_ids, script_id).await,
+    }
+}
+
+/// Launch the cookies robot on every profile, two at a time.
+async fn run_robot_on_profiles(ids: &[String]) -> Vec<RunReport> {
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
     let mut handles = Vec::new();
-    for id in &task.profile_ids {
+    for id in ids {
         let permit = match sem.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => break,
@@ -303,6 +329,34 @@ pub async fn run_task(task: &ScheduledTask) -> Vec<RunReport> {
     out
 }
 
+/// Run one saved automation script on every profile, two at a time.
+async fn run_script_on_profiles(ids: &[String], script_id: &str) -> Vec<RunReport> {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+    let mut handles = Vec::new();
+    for id in ids {
+        let permit = match sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let id = id.clone();
+        let script_id = script_id.to_string();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            match crate::scripts::start(&id, &script_id, false) {
+                Ok(true) => RunReport { profile_id: id, started: true, already_running: false, error: None },
+                Ok(false) => RunReport { profile_id: id, started: false, already_running: true, error: None },
+                Err(e) => RunReport { profile_id: id, started: false, already_running: false, error: Some(e.to_string()) },
+            }
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            out.push(r);
+        }
+    }
+    out
+}
 fn summarize(reports: &[RunReport]) -> String {
     let started = reports.iter().filter(|r| r.started).count();
     let already = reports.iter().filter(|r| r.already_running).count();
@@ -339,17 +393,25 @@ pub async fn execute_and_mark(task: &ScheduledTask) -> Vec<RunReport> {
     if let Err(e) = mark_ran(&task.id, &reports) {
         eprintln!("[scheduler] {}: mark_ran failed: {e}", task.id);
     }
+    let action = match &task.action {
+        TaskAction::Robot => "robot".to_string(),
+        TaskAction::Script { script_id } => format!("script:{script_id}"),
+    };
     crate::webhook::fire(
         "schedule.triggered",
         json!({
             "schedule_id": task.id,
             "schedule_name": task.name,
+            "action": action,
             "profile_ids": task.profile_ids,
             "started": reports.iter().filter(|r| r.started).count(),
             "already_running": reports.iter().filter(|r| r.already_running).count(),
             "failed": reports.iter().filter(|r| r.error.is_some()).count(),
         }),
     );
+    // Proactive health scan after each run: new cookie-expiry / failing
+    // proxy alerts are pushed through the webhook immediately.
+    crate::alerts::fire_health_alerts();
     reports
 }
 

@@ -1,10 +1,15 @@
 export type Theme = "dark" | "light";
 export type Section =
   | "browsers"
+  | "agent"
+  | "accounts"
   | "proxies"
+  | "proxy-pool"
   | "engines"
+  | "scripts"
   | "fingerprint-check"
   | "fingerprints"
+  | "fingerprint-templates"
   | "extensions"
   | "bookmarks"
   | "schedules"

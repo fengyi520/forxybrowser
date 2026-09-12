@@ -3,67 +3,67 @@ import { invoke } from "@tauri-apps/api/core";
 import { Alert, Button } from "@proxyshard/shardx-ui-kit";
 import type { RtStatus } from "../../shared/types";
 import { useNav } from "../../shared/model/navigation";
+import type { SystemProxyGeo } from "../../entities/settings/model/types";
 
-/**
- * Startup guard - checks the browser engine WITHOUT downloading anything.
- *
- * The engine is intentionally never fetched on app start (previously the app
- * pulled ~190 MB from the CDN on first run, which failed with "os error 32"
- * while an old copy was held open). Users install/update engines explicitly
- * from the dedicated Engines page.
- */
 export function FirstRunGate({ children }: { children: ReactNode }) {
-  // null = still querying the backend; true = reveal the app.
-  const [installed, setInstalled] = useState<boolean | null>(null);
+  // The app shell renders immediately so the first paint never waits on the
+  // IPC roundtrip. The gate only overlays once the backend CONFIRMS no engine
+  // is installed; available updates surface on the Engines page, and an
+  // unreachable backend never blocks the app.
+  const [noEngine, setNoEngine] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [ipEnv, setIpEnv] = useState<SystemProxyGeo | null>(null);
+  const [ipLoading, setIpLoading] = useState(false);
+  const [ipErr, setIpErr] = useState<string | null>(null);
   const setSection = useNav((s) => s.setSection);
+
+  const probeEnv = async () => {
+    if (ipLoading) return;
+    setIpLoading(true);
+    setIpErr(null);
+    setIpEnv(null);
+    try {
+      const geo = await invoke<SystemProxyGeo>("ip_env_probe");
+      setIpEnv(geo);
+    } catch (e: any) {
+      setIpErr(String(e));
+    } finally {
+      setIpLoading(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
 
-    // Plain-browser dev (vite without Tauri): no IPC - skip the gate so the
-    // UI can be previewed; launch attempts will surface their own errors.
-    if (!("__TAURI_INTERNALS__" in window)) {
-      setInstalled(true);
-      return;
-    }
+    // Plain-browser dev (vite without Tauri): no IPC - skip the check so the
+    // UI can be previewed; launch attempts surface their own errors.
+    if (!("__TAURI_INTERNALS__" in window)) return;
 
     (async () => {
-      let status: RtStatus;
       try {
-        status = await invoke<RtStatus>("runtime_status");
+        const status = await invoke<RtStatus>("runtime_status");
+        if (!cancelled) {
+          setNoEngine(!status.installed);
+          if (!status.installed) probeEnv(); // warm the IP-environment card on the gate
+        }
       } catch (e: any) {
-        // Only fail when the backend itself is unreachable - do not block the
-        // app for a missing engine; the settings page still lets them install.
-        if (!cancelled) { setInstalled(true); setErr(String(e)); }
-        return;
+        if (!cancelled) setErr(String(e));
       }
-      if (cancelled) return;
-
-      // No engine installed yet - show guidance instead of auto-downloading.
-      if (!status.installed) {
-        setInstalled(false);
-        return;
-      }
-      // Unsupported platform or engine present: let the user in. Available
-      // updates are surfaced on the Engines page, never auto-run.
-      setInstalled(true);
     })();
 
     return () => { cancelled = true; };
   }, []);
 
-  if (installed) {
-    return <>{children}</>;
-  }
-
   const goEngines = () => {
-    setInstalled(true);
+    setNoEngine(false);
     setSection("engines");
   };
 
   return (
-    <div className="fixed inset-0 z-1000 flex items-center justify-center bg-bg-weak-50 text-text-strong-950">
+    <>
+      {children}
+      {noEngine && (
+        <div className="fixed inset-0 z-1000 flex items-center justify-center bg-bg-weak-50 text-text-strong-950">
       <div className="w-[480px] px-9 py-8 text-center">
         <div className="mb-2 text-title-h6">浏览器引擎未安装</div>
         <div className="mb-4 text-paragraph-xs text-text-soft-400">
@@ -78,6 +78,39 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
           </Alert>
         )}
 
+        <div className="mb-5 rounded-12 bg-bg-white-0 p-4 text-left ring-1 ring-inset ring-stroke-soft-200">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="text-subheading-2xs text-text-soft-400">
+              当前 IP 环境（直连 · IPPure）
+            </div>
+            <Button
+              variant="neutral"
+              mode="stroke"
+              size="small"
+              isLoading={ipLoading}
+              onClick={probeEnv}
+            >
+              重新检测
+            </Button>
+          </div>
+          {ipErr ? (
+            <div className="text-paragraph-xs text-error-base">{ipErr}</div>
+          ) : ipEnv ? (
+            <div className="flex flex-col gap-1">
+              <div className="break-all font-mono text-title-h6 text-text-strong-950">
+                {ipEnv.ip}
+              </div>
+              <div className="text-paragraph-xs text-text-soft-400">
+                {[ipEnv.country, ipEnv.region, ipEnv.city].filter(Boolean).join(" / ")}
+                {ipEnv.isp ? ` · ${ipEnv.isp}` : ""}
+                {ipEnv.timezone ? ` · ${ipEnv.timezone}` : ""}
+              </div>
+            </div>
+          ) : (
+            <div className="text-paragraph-xs text-text-soft-400">检测中…</div>
+          )}
+        </div>
+
         <div className="flex justify-center gap-2">
           <Button variant="primary" mode="filled" size="small" onClick={goEngines}>
             前往浏览器引擎页
@@ -88,5 +121,8 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
         </div>
       </div>
     </div>
+
+      )}
+    </>
   );
 }

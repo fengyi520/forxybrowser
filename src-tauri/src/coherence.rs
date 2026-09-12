@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::{detect, process, profile};
+use crate::{detect, process, profile, proxy};
 
 /// Severity string is kept stable for the UI: "info" | "warning" | "error".
 #[derive(Debug, Clone, Serialize)]
@@ -58,11 +58,35 @@ pub async fn run_for(profile_id: &str) -> Result<CoherenceReport> {
     cfg.remove("_meta");
 
     let mut issues = check_static(&cfg);
+
+    // Proxy context for the WebRTC leak check: whether a proxy is bound and
+    // its last known exit IP (from the proxy test history), so a mismatched
+    // public srflx address can be flagged as the host's real IP leaking.
+    let proxy_bound = stored.meta.proxy_id.as_deref().is_some_and(|id| !id.is_empty())
+        || stored.meta.inline_proxy.is_some();
+    let proxy_exit_ip: Option<String> = stored
+        .meta
+        .proxy_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .and_then(proxy::latest_test)
+        .or_else(|| {
+            stored
+                .meta
+                .inline_proxy
+                .as_ref()
+                .map(|p| p.id.as_str())
+                .filter(|id| !id.is_empty())
+                .and_then(proxy::latest_test)
+        })
+        .map(|snap| snap.ip)
+        .filter(|ip| !ip.is_empty());
+
     let mut live_checked = false;
     if process::Tracker::shared().cdp(profile_id).is_some() {
         live_checked = true;
         match detect::run(profile_id).await {
-            Ok(actual) => issues.extend(check_live(&cfg, &actual)),
+            Ok(actual) => issues.extend(check_live(&cfg, &actual, proxy_bound, proxy_exit_ip.as_deref())),
             Err(e) => issues.push(CoherenceIssue::info(
                 "live",
                 format!("正在运行但无法读取浏览器实际指纹：{e}"),
@@ -337,7 +361,12 @@ pub fn check_static(cfg: &Map<String, Value>) -> Vec<CoherenceIssue> {
 // Live comparison: config vs what the running browser actually exposes
 // ---------------------------------------------------------------------------
 
-pub fn check_live(cfg: &Map<String, Value>, actual: &Value) -> Vec<CoherenceIssue> {
+pub fn check_live(
+    cfg: &Map<String, Value>,
+    actual: &Value,
+    proxy_bound: bool,
+    proxy_exit_ip: Option<&str>,
+) -> Vec<CoherenceIssue> {
     let mut out = Vec::new();
     let a = actual.as_object();
     let nav = cfg.get("navigator").and_then(|v| v.as_object());
@@ -459,7 +488,90 @@ pub fn check_live(cfg: &Map<String, Value>, actual: &Value) -> Vec<CoherenceIssu
         }
     }
 
+    // WebRTC — ICE candidates expose the public srflx IP the browser really
+    // egresses from. With a proxy bound, any public IP other than the proxy's
+    // exit IP is the host's real IP leaking (the classic WebRTC leak).
+    if let Some(w) = a.and_then(|x| x.get("webrtc")).and_then(|v| v.as_object()) {
+        check_webrtc(w, proxy_bound, proxy_exit_ip, &mut out);
+    }
+
     out
+}
+
+/// WebRTC leak check: compare the public srflx/prflx ICE addresses the browser
+/// exposed against the proxy's known exit IP. With a proxy bound, a public IP
+/// that is not the exit IP means the engine fell back to unproxied UDP and the
+/// host's real IP leaked into the ICE candidates.
+fn check_webrtc(
+    w: &Map<String, Value>,
+    proxy_bound: bool,
+    proxy_exit_ip: Option<&str>,
+    out: &mut Vec<CoherenceIssue>,
+) {
+    let public_ips: Vec<String> = w
+        .get("publicIps")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let joined = public_ips.join(", ");
+
+    if public_ips.is_empty() {
+        out.push(CoherenceIssue::info(
+            "webrtc.live",
+            "WebRTC 未暴露公网 IP（候选为 mDNS/私有地址，或被中继/策略隐藏）",
+            None,
+            None,
+        ));
+        return;
+    }
+    if !proxy_bound {
+        out.push(CoherenceIssue::info(
+            "webrtc.live",
+            format!("未绑定代理，WebRTC ICE 直接暴露主机公网 IP：{joined}（预期行为）"),
+            None,
+            Some(joined),
+        ));
+        return;
+    }
+    match proxy_exit_ip {
+        Some(expected) if !expected.is_empty() => {
+            let leaked: Vec<&str> = public_ips
+                .iter()
+                .filter(|ip| ip.as_str() != expected)
+                .map(|s| s.as_str())
+                .collect();
+            if leaked.is_empty() {
+                out.push(CoherenceIssue::info(
+                    "webrtc.live",
+                    format!("WebRTC ICE 公网 IP {joined} 与代理出口一致，无泄露"),
+                    Some(expected.to_string()),
+                    Some(joined),
+                ));
+            } else {
+                out.push(CoherenceIssue::error(
+                    "webrtc.live",
+                    format!(
+                        "WebRTC 泄露：ICE 候选暴露公网 IP {}（代理出口应为 {expected}，不一致即宿主真实 IP 泄漏）",
+                        leaked.join(", ")
+                    ),
+                    Some(expected.to_string()),
+                    Some(leaked.join(", ")),
+                ));
+            }
+        }
+        _ => {
+            out.push(CoherenceIssue::warning(
+                "webrtc.live",
+                format!("检测到 WebRTC 公网候选 {joined}，但拿不到该代理的出口 IP 快照，无法确认是否泄露"),
+                None,
+                Some(joined),
+            ));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

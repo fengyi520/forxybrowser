@@ -12,6 +12,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { ensureIcon } from "./profileIcon.js";
 import { hasAutoFields, resolveAutoFields } from "./autoResolve.js";
 import { geoCheckVia, type GeoInfo } from "./geo.js";
 import { Profile, userDataDir, applyEngineVersion } from "./profile.js";
@@ -73,6 +74,11 @@ export interface LaunchOptions {
   probeTimeoutMs?: number;
   /** Custom user-data-dir root. Defaults to ./shardx-profiles/<id>/. */
   userDataDir?: string;
+  /** Per-profile accent (hex like "#e5484d"); derived from the name when
+   *  omitted. Drives the generated window icon + the omnibox name pill. */
+  color?: string;
+  /** Explicit icon PNG; overrides the generated badge. */
+  icon?: string;
 }
 
 export class BrowserSession {
@@ -131,7 +137,10 @@ export class Browser {
     const udpOk = proxyUdpMs !== null;
     const quicEnabled = opts.quic ?? (parsed !== null && udpOk);
     let webrtcMode: WebRtcMode = opts.webrtc ?? "auto";
-    if (webrtcMode === "auto" && parsed !== null && !udpOk) webrtcMode = "tcp_only";
+    // auto + proxy: never trust the SOCKS5 UDP relay for WebRTC. When the
+    // relay stalls, Chromium falls back to direct UDP and the host's real
+    // public IP leaks into ICE candidates — always pin to TCP-only instead.
+    if (webrtcMode === "auto" && parsed !== null) webrtcMode = "tcp_only";
 
     // ---- profile + udd ----------------------------------------------
     const udd = userDataDir(this.runtime, profile.id, opts.userDataDir);
@@ -149,6 +158,20 @@ export class Browser {
       `--user-data-dir=${udd}`,
       "--no-first-run",
     ];
+    // Per-profile window icon -- same badging as the desktop launcher
+    // (`--shardx-profile-icon` / `--shardx-profile-pill-color`), so SDK
+    // windows carry the profile's colour instead of a blank tab icon.
+    try {
+      const rawColor = (opts.color ?? (profile.config["color"] as string | undefined) ?? "").trim();
+      const pillColor = rawColor || undefined;
+      const iconPath = opts.icon ?? ensureIcon(this.runtime.root,
+        ((profile.config["name"] as string | undefined) ?? profile.id ?? "anonymous").trim() || profile.id,
+        pillColor);
+      argv.push(`--shardx-profile-icon=${iconPath}`);
+      if (pillColor) argv.push(`--shardx-profile-pill-color=${pillColor}`);
+    } catch (e) {
+      console.error("[shardx] profile icon unavailable:", e); // cosmetic, never fatal
+    }
     if (!profile.hasWebGPU) argv.push("--disable-features=WebGPU");
     if (!opts.headless && !opts.cdp) {
       argv.push("--restore-last-session", "--hide-crash-restore-bubble");

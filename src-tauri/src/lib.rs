@@ -1,4 +1,5 @@
 // forxybrowser — Tauri backend.
+#![recursion_limit = "512"]
 
 mod profile_icon;
 mod api;
@@ -18,9 +19,17 @@ mod process;
 mod profile;
 mod proxy;
 mod robot;
+mod scripts;
 mod runtime;
 mod scheduler;
+mod sessions;
 mod settings;
+mod accounts;
+mod agent_script;
+mod agent_tools;
+mod alerts;
+mod fingerprint_templates;
+mod proxy_pool;
 mod store;
 mod sync_bus;
 mod sync_tabs;
@@ -491,6 +500,8 @@ pub fn save_profile_core(
         color: stored.meta.color,
         extensions: stored.meta.extensions,
         quick_code: stored.meta.quick_code,
+        network: stored.meta.network,
+        network_proxy: stored.meta.network_proxy,
     })
 }
 
@@ -741,12 +752,87 @@ pub fn merge_library_fingerprint(
 }
 
 /// Build + persist a profile from a library fingerprint id (UI template path).
-pub fn create_from_fingerprint_core(
+pub(crate) fn create_from_fingerprint_core(
     window: Option<&tauri::WebviewWindow>,
     template_id: &str,
 ) -> Result<profile::ProfileMeta, String> {
     let merged = merge_library_fingerprint(template_id)?;
     save_profile_core(window, Value::Object(merged), true)
+}
+
+/// Template payload -> a fresh profile config map (same shape the Fingerprints
+/// page saves). Noise seeds are reset to the auto sentinel so every new profile
+/// re-derives its own canvas/audio/WebGL noise from its fresh id.
+fn build_profile_from_template(
+    t: &fingerprint_templates::FingerprintTemplate,
+    name: Option<&str>,
+) -> serde_json::Map<String, Value> {
+    let mut obj = t.payload.as_object().cloned().unwrap_or_default();
+    obj.remove("_meta");
+    obj.insert(
+        "_meta".into(),
+        serde_json::json!({
+            "id": "",
+            "proxy_id": null,
+            "last_launched_at": null,
+            "engine_id": null,
+            "gpu_preset_id": null,
+        }),
+    );
+    if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+        obj.insert("name".into(), Value::String(name.to_string()));
+    }
+    // A template keeps the source profile's noise seeds; each new profile must
+    // get fresh ones instead of sharing one canvas/audio/WebGL fingerprint.
+    obj.remove("noise");
+    ensure_default_noise(&mut obj);
+    obj
+}
+
+/// Build + persist a fresh profile from a saved fingerprint template
+/// (fingerprint_templates/ -- not the built-in fingerprint library).
+pub(crate) fn create_from_fingerprint_template_core(
+    window: Option<&tauri::WebviewWindow>,
+    template_id: &str,
+) -> Result<profile::ProfileMeta, String> {
+    let t = fingerprint_templates::get(template_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("unknown fingerprint template id: {template_id}"))?;
+    save_profile_core(window, Value::Object(build_profile_from_template(&t, None)), true)
+}
+
+/// Batch-apply a fingerprint template: mint `count` fresh profiles, each with a
+/// new id (-> unique noise seeds) and an optional name prefix + running index.
+pub(crate) fn create_batch_from_fingerprint_template_core(
+    window: Option<&tauri::WebviewWindow>,
+    template_id: &str,
+    count: u32,
+    name_prefix: Option<&str>,
+) -> Result<Vec<profile::ProfileMeta>, String> {
+    let t = fingerprint_templates::get(template_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("unknown fingerprint template id: {template_id}"))?;
+    let count = count.clamp(1, 100) as usize;
+    let prefix = name_prefix
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| t.label.clone());
+    let mut out = Vec::with_capacity(count);
+    for i in 1..=count {
+        let name = if count == 1 {
+            prefix.clone()
+        } else {
+            format!("{prefix} {i}")
+        };
+        let meta = save_profile_core(
+            window,
+            Value::Object(build_profile_from_template(&t, Some(&name))),
+            true,
+        )?;
+        crate::notify_store_changed("profiles");
+        out.push(meta);
+    }
+    Ok(out)
 }
 
 /// Produce uniquified fingerprint config WITHOUT persisting (API get-new-fingerprint).
@@ -1185,7 +1271,7 @@ async fn fingerprint_coherence(profile_id: String) -> Result<Value, String> {
 static BUS: tokio::sync::OnceCell<std::sync::Arc<sync_bus::Bus>> =
     tokio::sync::OnceCell::const_new();
 
-async fn bus() -> Result<std::sync::Arc<sync_bus::Bus>, String> {
+pub(crate) async fn bus() -> Result<std::sync::Arc<sync_bus::Bus>, String> {
     BUS.get_or_try_init(|| async {
         // Fresh per run: tells a browser this launcher started it rather than
         // anything else on the machine.
@@ -1616,6 +1702,119 @@ async fn schedule_run_now(id: String) -> Result<Vec<Value>, String> {
         .collect())
 }
 
+// ---- AI Agent (in-app chat) ----
+
+/// One non-streaming turn of the built-in chat agent. `messages` is the chat
+/// history; the gateway tool loop runs server-side and only the final
+/// assistant text is returned.
+#[tauri::command]
+async fn agent_chat(
+    messages: Vec<Value>,
+    session_id: Option<String>,
+) -> Result<Value, String> {
+    crate::openai_api::agent_turn(messages, session_id).await
+}
+
+/// Streaming chat turn: content deltas are pushed over `on_event` as
+/// `StreamEvent::token` so the UI can render a typewriter effect, and the
+/// command resolves with the final assistant content.
+#[tauri::command]
+async fn agent_chat_stream(
+    messages: Vec<Value>,
+    session_id: Option<String>,
+    on_event: tauri::ipc::Channel<crate::openai_api::StreamEvent>,
+) -> Result<Value, String> {
+    crate::openai_api::agent_turn_stream(messages, session_id, |ev| {
+        let _ = on_event.send(ev);
+    })
+    .await
+}
+
+/// Whether the AI gateway upstream is configured/enabled, so the Agent page
+/// can show a "go configure" state instead of a dead chat box.
+#[tauri::command]
+fn agent_config() -> Result<Value, String> {
+    Ok(crate::openai_api::gateway_status())
+}
+
+/// Resolve a pending destructive-op confirmation raised by the Agent tool
+/// loop (the UI renders it with the global ConfirmHost modal). On `ok=true`
+/// the parked tool runs and its result is returned; on decline/failure a
+/// small envelope says so. `executed=false` means no matching pending request.
+#[tauri::command]
+async fn agent_confirm(token: String, ok: bool) -> Result<Value, String> {
+    crate::openai_api::resolve_confirm(&token, ok).await
+}
+
+/// Run the proactive health scan right now: refresh cookie status, flag
+/// failing proxies and fire webhook alerts for new/changed issues. Returns
+/// the scan summary so the Agent can paste it into the chat or the user can
+/// check it from the API.
+#[tauri::command]
+fn agent_health_check() -> Result<Value, String> {
+    Ok(crate::alerts::fire_health_alerts())
+}
+
+/// Generate the weekly 养号 report, push it through the webhook
+/// (`report.weekly`) and return the Markdown text for the chat.
+#[tauri::command]
+fn agent_weekly_report() -> Result<String, String> {
+    crate::alerts::weekly_report()
+}
+
+// ---- Multi-session (item 6) ---- \
+/// List all saved Agent chat sessions (newest first) with their metadata.
+#[tauri::command]
+fn agent_sessions() -> Result<serde_json::Value, String> {
+    let list = crate::sessions::list().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "sessions": list }))
+}
+
+/// Create a new Agent chat session. `name` and `scope` are optional; scope
+/// isolates context (e.g. a profile id or account group).
+#[tauri::command]
+fn agent_session_create(
+    name: Option<String>,
+    scope: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let s = crate::sessions::create(
+        name.as_deref().unwrap_or(""),
+        scope.as_deref().unwrap_or(""),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "session": s }))
+}
+
+/// Rename a saved Agent chat session.
+#[tauri::command]
+fn agent_session_rename(session_id: String, name: String) -> Result<serde_json::Value, String> {
+    let s = crate::sessions::rename(&session_id, &name).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "session": s }))
+}
+
+/// Permanently delete a saved Agent chat session.
+#[tauri::command]
+fn agent_session_delete(session_id: String) -> Result<serde_json::Value, String> {
+    let removed = crate::sessions::delete(&session_id).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "deleted": removed }))
+}
+
+/// Read a saved session's message history so the UI can restore it.
+#[tauri::command]
+fn agent_session_messages(session_id: String) -> Result<serde_json::Value, String> {
+    match crate::sessions::get(&session_id).map_err(|e| e.to_string())? {
+        Some(s) => Ok(serde_json::json!({
+            "session": {
+                "id": s.id,
+                "name": s.name,
+                "scope": s.scope,
+                "messages": s.messages,
+            }
+        })),
+        None => Err(format!("session not found: {session_id}")),
+    }
+}
+
 // ---- Settings ----
 
 #[tauri::command]
@@ -1646,6 +1845,15 @@ async fn system_proxy_geo() -> Result<proxy::GeoInfo, String> {
     let entry = proxy::from_system(&raw)
         .ok_or_else(|| format!("Could not parse OS proxy: {raw}"))?;
     proxy::geo_check(&entry, None).await.map_err(|e| e.to_string())
+}
+
+/// Current egress IP environment over the direct connection, probed via
+/// IPPure (my.ippure.com/v1/info) — no key needed, ASN + location included.
+#[tauri::command]
+async fn ip_env_probe() -> Result<proxy::GeoInfo, String> {
+    proxy::geo_check_via(None, Some("ippure".into()))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1798,6 +2006,238 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+
+// ---- Accounts (账号池) ----
+
+#[tauri::command]
+fn accounts_list() -> Result<Vec<accounts::AccountEntry>, String> {
+    accounts::list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn account_save(entry: accounts::AccountEntry) -> Result<accounts::AccountEntry, String> {
+    let out = accounts::save_entry(entry).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("accounts");
+    Ok(out)
+}
+
+#[tauri::command]
+fn account_delete(id: String) -> Result<(), String> {
+    accounts::delete(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("accounts");
+    Ok(())
+}
+
+/// Register an account straight from an existing profile (carries over its
+/// proxy and takes a first cookie snapshot).
+#[tauri::command]
+fn account_import_from_profile(
+    profile_id: String,
+    platform: Option<String>,
+) -> Result<accounts::AccountEntry, String> {
+    let out = accounts::import_from_profile(&profile_id, platform.as_deref())
+        .map_err(|e| e.to_string())?;
+    crate::notify_store_changed("accounts");
+    Ok(out)
+}
+
+/// Cheap login-state signal: count the bound profile's cookies and mark
+/// ok / empty / no_profile.
+#[tauri::command]
+fn account_check_cookies(id: String) -> Result<accounts::AccountEntry, String> {
+    accounts::check_cookies(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn accounts_batch_set_status(
+    current_status: Option<String>,
+    platform: Option<String>,
+    new_status: String,
+) -> Result<usize, String> {
+    let n = accounts::batch_set_status(
+        current_status.as_deref(),
+        platform.as_deref(),
+        &new_status,
+    )
+    .map_err(|e| e.to_string())?;
+    crate::notify_store_changed("accounts");
+    Ok(n)
+}
+
+#[tauri::command]
+fn accounts_stats() -> Result<serde_json::Value, String> {
+    accounts::stats().map_err(|e| e.to_string())
+}
+
+// ---- Automation scripts (自动化脚本引擎) ----
+
+#[tauri::command]
+fn scripts_list() -> Result<Vec<scripts::Script>, String> {
+    scripts::list().map_err(|e| e.to_string())
+}
+
+/// Create (id = None) or update (id = Some) a script.
+#[tauri::command]
+fn script_save(
+    input: scripts::ScriptInput,
+    id: Option<String>,
+) -> Result<scripts::Script, String> {
+    let mut input = input;
+    if let Some(id) = id {
+        if !id.is_empty() {
+            input.id = id;
+        }
+    }
+    let script = scripts::save_entry(input).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("scripts");
+    Ok(script)
+}
+
+#[tauri::command]
+fn script_delete(id: String) -> Result<bool, String> {
+    let removed = scripts::delete(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("scripts");
+    Ok(removed)
+}
+
+/// Start a script on one profile. Returns whether it started.
+#[tauri::command]
+fn script_run(profile_id: String, script_id: String, headless: Option<bool>) -> Result<bool, String> {
+    scripts::start(&profile_id, &script_id, headless.unwrap_or(false)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn script_stop(profile_id: String) -> Result<bool, String> {
+    Ok(scripts::stop(&profile_id))
+}
+
+#[tauri::command]
+fn script_status(profile_id: String) -> Result<Option<scripts::RunState>, String> {
+    Ok(scripts::status(&profile_id))
+}
+
+#[tauri::command]
+fn script_running() -> Result<Vec<String>, String> {
+    Ok(scripts::running_ids())
+}
+
+/// Start the visual recorder on a profile.
+#[tauri::command]
+async fn script_record_start(profile_id: String) -> Result<(), String> {
+    scripts::record_start(&profile_id).await.map_err(|e| e.to_string())
+}
+
+/// Stop the recorder and return the generated steps.
+#[tauri::command]
+async fn script_record_stop(profile_id: String) -> Result<Vec<scripts::Step>, String> {
+    scripts::record_stop(&profile_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn script_record_status(profile_id: String) -> Result<Option<scripts::RecordingInfo>, String> {
+    Ok(scripts::record_status(&profile_id))
+}
+
+/// Run one step against a running profile (editor "test" button).
+#[tauri::command]
+async fn script_test_step(profile_id: String, step: scripts::Step) -> Result<serde_json::Value, String> {
+    scripts::test_step(&profile_id, &step).await.map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+// ---- Fingerprint templates (指纹模板库) ----
+
+#[tauri::command]
+fn fingerprint_template_list() -> Result<Vec<serde_json::Value>, String> {
+    fingerprint_templates::summary_list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn fingerprint_template_save(
+    entry: fingerprint_templates::FingerprintTemplate,
+) -> Result<fingerprint_templates::FingerprintTemplate, String> {
+    fingerprint_templates::save_entry(entry).map_err(|e| e.to_string())
+}
+
+/// Save a profile's tuned fingerprint as a reusable template.
+#[tauri::command]
+fn fingerprint_template_save_from_profile(
+    profile_id: String,
+    label: String,
+    notes: Option<String>,
+) -> Result<fingerprint_templates::FingerprintTemplate, String> {
+    fingerprint_templates::save_from_profile(&profile_id, &label, notes.as_deref().unwrap_or(""))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn fingerprint_template_delete(id: String) -> Result<(), String> {
+    fingerprint_templates::delete(&id).map_err(|e| e.to_string())
+}
+
+/// Build a fresh profile from a saved fingerprint template.
+#[tauri::command]
+fn profile_create_from_fingerprint_template(
+    template_id: String,
+) -> Result<profile::ProfileMeta, String> {
+    create_from_fingerprint_template_core(None, &template_id)
+}
+
+/// Batch-apply a saved fingerprint template to N fresh profiles.
+#[tauri::command]
+fn profile_create_batch_from_fingerprint_template(
+    template_id: String,
+    count: u32,
+    name_prefix: Option<String>,
+) -> Result<Vec<profile::ProfileMeta>, String> {
+    create_batch_from_fingerprint_template_core(
+        None,
+        &template_id,
+        count,
+        name_prefix.as_deref(),
+    )
+}
+
+// ---- Proxy pools (代理池) ----
+
+#[tauri::command]
+fn proxy_pool_list() -> Result<Vec<proxy_pool::ProxyPoolEntry>, String> {
+    proxy_pool::list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn proxy_pool_save(
+    entry: proxy_pool::ProxyPoolEntry,
+) -> Result<proxy_pool::ProxyPoolEntry, String> {
+    let out = proxy_pool::save_entry(entry).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("proxy_pool");
+    Ok(out)
+}
+
+#[tauri::command]
+fn proxy_pool_delete(id: String) -> Result<(), String> {
+    proxy_pool::delete(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("proxy_pool");
+    Ok(())
+}
+
+/// Next proxy id per the pool's rotation strategy.
+#[tauri::command]
+fn proxy_pool_next(id: String) -> Result<Option<String>, String> {
+    proxy_pool::next(&id).map_err(|e| e.to_string())
+}
+
+/// Next pick resolved to a full proxy entry (for UI preview / auto bind).
+#[tauri::command]
+fn proxy_pool_resolve(id: String) -> Result<Option<proxy::ProxyEntry>, String> {
+    proxy_pool::resolve(&id).map_err(|e| e.to_string())
+}
+
+/// Record a failed pick so rotation skips that proxy for a while.
+#[tauri::command]
+fn proxy_pool_mark_failure(id: String, proxy_id: String) -> Result<(), String> {
+    proxy_pool::mark_failure(&id, &proxy_id).map_err(|e| e.to_string())
+}
+
 pub fn run() {
     tauri::Builder::default()
         // Must be the first plugin: a second launch focuses the running window.
@@ -1889,9 +2329,21 @@ pub fn run() {
             fingerprint_coherence,
             settings_get,
             settings_save,
+            agent_chat,
+            agent_chat_stream,
+            agent_config,
+            agent_confirm,
+            agent_health_check,
+            agent_weekly_report,
+            agent_sessions,
+            agent_session_create,
+            agent_session_rename,
+            agent_session_delete,
+            agent_session_messages,
             webhook_test,
             system_proxy_detect,
             system_proxy_geo,
+            ip_env_probe,
             network_chain,
             sync_groups,
             sync_set_tabs,
@@ -1914,6 +2366,17 @@ pub fn run() {
             robot_stop,
             robot_running,
             robot_running_all,
+            scripts_list,
+            script_save,
+            script_delete,
+            script_run,
+            script_stop,
+            script_status,
+            script_running,
+            script_record_start,
+            script_record_stop,
+            script_record_status,
+            script_test_step,
             mcp_download,
             mcp_install,
             runtime::runtime_engines,
@@ -1922,18 +2385,41 @@ pub fn run() {
             runtime::runtime_uninstall,
             runtime::runtime_install,
             runtime::launcher_update_check,
+            accounts_list,
+            account_save,
+            account_delete,
+            account_import_from_profile,
+            account_check_cookies,
+            accounts_batch_set_status,
+            accounts_stats,
+            fingerprint_template_list,
+            fingerprint_template_save,
+            fingerprint_template_save_from_profile,
+            fingerprint_template_delete,
+            profile_create_from_fingerprint_template,
+            profile_create_batch_from_fingerprint_template,
+            proxy_pool_list,
+            proxy_pool_save,
+            proxy_pool_delete,
+            proxy_pool_next,
+            proxy_pool_resolve,
+            proxy_pool_mark_failure,
         ])
         .setup(|app| {
             let _ = APP_HANDLE.set(app.handle().clone());
 
             // Carry over anything left in the pre-rebrand config dir before a
             // single command can read those folders. Idempotent, and skips
-            // anything the user already has here.
+            // anything the user already has here. Two cheap stat calls.
             store::adopt_legacy_dir();
 
-            // Upgrade legacy-plaintext sensitive files (settings/proxies/account
-            // cookies) to the DPAPI-sealed vault format. Idempotent.
-            let _sealed = vault::migrate_all();
+            // Point the heavy directories wherever the operator moved them,
+            // before anything reads a profile (a single small JSON read).
+            if let Ok(s) = settings::load() {
+                if let Some(root) = s.data_root.as_deref().filter(|r| !r.is_empty()) {
+                    store::set_data_root(Some(std::path::PathBuf::from(root)));
+                }
+            }
 
             {
                 use tauri::menu::{Menu, MenuItem};
@@ -1975,36 +2461,47 @@ pub fn run() {
                 }
             }
 
+            // Startup maintenance that never needs to block the first frame:
+            // vault migration, trash/temp sweep, and reaping engine processes
+            // orphaned by a previous crash or forced exit. All of it is
+            // idempotent (marker / short-circuit guarded) and runs on a
+            // background thread while the UI paints. The orphan sweep only
+            // touches chrome.exe whose parent process is already dead, so it
+            // can never collide with a profile the user launches meanwhile.
+            tauri::async_runtime::spawn_blocking(|| {
+                let _sealed = vault::migrate_all();
+                match trash::purge_expired() {
+                    Ok(n) if n > 0 => eprintln!("[launcher] trash: {n} expired profile(s) removed"),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[launcher] trash sweep failed: {e}"),
+                }
+                match profile::purge_temporary() {
+                    Ok(n) if n > 0 => eprintln!("[launcher] purged {n} stale temporary profile(s)"),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[launcher] temporary purge failed: {e}"),
+                }
+                let orphaned = process::sweep_orphaned_engines();
+                if orphaned > 0 {
+                    eprintln!("[launcher] reaped {orphaned} orphaned engine process tree(s)");
+                }
+            });
+
             // Migrate already-created profiles' UA + client_hints to the
             // current engine version (independent of the fingerprint seed).
             tauri::async_runtime::spawn(async {
                 runtime::ensure_profiles_migrated().await;
             });
 
-            // Point the heavy directories wherever the operator moved them,
-            // before anything reads a profile.
-            if let Ok(s) = settings::load() {
-                if let Some(root) = s.data_root.as_deref().filter(|r| !r.is_empty()) {
-                    store::set_data_root(Some(std::path::PathBuf::from(root)));
-                }
-            }
-
-            // Trash older than its week.
-            match trash::purge_expired() {
-                Ok(n) if n > 0 => eprintln!("[launcher] trash: {n} expired profile(s) removed"),
-                Ok(_) => {}
-                Err(e) => eprintln!("[launcher] trash sweep failed: {e}"),
-            }
-
-            // Clean up temporary profiles from crashed runs.
-            match profile::purge_temporary() {
-                Ok(n) if n > 0 => eprintln!("[launcher] purged {n} stale temporary profile(s)"),
-                Ok(_) => {}
-                Err(e) => eprintln!("[launcher] temporary purge failed: {e}"),
-            }
-
             // Scheduled tasks (定时任务养号) run regardless of the API toggle.
             scheduler::ensure_running();
+
+            // Proactive health scan: after the UI has painted, fire
+            // cookie/proxy alerts once so a broken session surfaces even
+            // without a schedule running.
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                eprintln!("[alerts] startup scan: {}", crate::alerts::fire_health_alerts());
+            });
 
             // API task on the shared tokio runtime.
             match settings::ensure_secret() {
@@ -2019,9 +2516,18 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            // Normal exit: close every engine this process still owns so
+            // profile windows never survive the launcher as orphans.
+            if let tauri::RunEvent::Exit = event {
+                process::kill_all_sync();
+            }
+        });
 }
+
+
 
 
 

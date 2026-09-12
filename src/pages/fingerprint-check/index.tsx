@@ -391,9 +391,15 @@ export function FingerprintCheckPage() {
             {result.webrtc && result.webrtc.supported && (
               <>
                 <KV k="WebRTC candidates" v={result.webrtc.candidates?.length ? result.webrtc.candidates.slice(0, 2).join("  ") + (result.webrtc.candidates.length > 2 ? ` …(+${result.webrtc.candidates.length - 2})` : "") : "—"} mono />
-                <p className="m-0 -mt-2 text-label-2xs text-text-soft-400">
-                  {t("All *.local — mDNS obfuscation is on, real LAN IP is not exposed to the site.")}
-                </p>
+                {result.webrtc.publicIps && result.webrtc.publicIps.length > 0 ? (
+                  <p className="m-0 -mt-2 text-label-2xs text-error-base">
+                    {t("Public IP exposed via WebRTC ICE: {ips}", { ips: result.webrtc.publicIps.join(", ") })}
+                  </p>
+                ) : (
+                  <p className="m-0 -mt-2 text-label-2xs text-success-base">
+                    {t("No public IP in WebRTC candidates — mDNS/relay obfuscation is hiding the host IP.")}
+                  </p>
+                )}
               </>
             )}
           </SettingsCard>

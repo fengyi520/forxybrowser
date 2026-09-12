@@ -8,7 +8,7 @@ import type { RtUpdate } from "../../shared/types";
 import { Topbar } from "../../shared/ui/Topbar";
 import { CopyField } from "../../shared/ui/CopyField";
 import { toast } from "../../shared/model/toast";
-import type { Settings, ApiInfo, WebhookTestResult, SystemProxyGeo } from "../../entities/settings";
+import type { Settings, ApiInfo, WebhookTestResult, SystemProxyGeo, AgentPrefs } from "../../entities/settings";
 import { HELPER_KINDS, WEBHOOK_EVENTS } from "../../entities/settings";
 import {
   settingsGet,
@@ -130,6 +130,21 @@ export function SettingsPage() {
         secret: s.webhook?.secret ?? "",
         events: s.webhook?.events ?? [],
         timeout_ms: s.webhook?.timeout_ms ?? 5000,
+        ...patch,
+      },
+    });
+
+  /** Patch the agent preferences, keeping the other fields intact. */
+  const setAgentPrefs = (patch: Partial<NonNullable<AgentPrefs>>) =>
+    setS({
+      ...s,
+      agent_prefs: {
+        language: s.agent_prefs?.language ?? "auto",
+        verbosity: s.agent_prefs?.verbosity ?? "normal",
+        confirm_before_action: s.agent_prefs?.confirm_before_action ?? true,
+        danger_double_confirm: s.agent_prefs?.danger_double_confirm ?? true,
+        memory_enabled: s.agent_prefs?.memory_enabled ?? true,
+        notifications_enabled: s.agent_prefs?.notifications_enabled ?? true,
         ...patch,
       },
     });
@@ -447,6 +462,56 @@ export function SettingsPage() {
               </p>
             </>
           )}
+        </div>
+      </SettingsCard>
+
+      <SettingsCard title={t("AI Assistant preferences")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("Baked into the Agent's system prompt and confirmation flow: reply language, how detailed answers are, whether state-changing tools ask before they run, memory, and proactive alerts. The Agent page uses these settings immediately.")}
+        </p>
+        <div className="flex flex-col gap-3">
+          <Select
+            label={t("Reply language")}
+            size="small"
+            value={s.agent_prefs?.language ?? "auto"}
+            onChange={(v) => setAgentPrefs({ language: v })}
+            options={[
+              { value: "auto", label: t("Auto (follow the conversation)") },
+              { value: "zh", label: "简体中文" },
+              { value: "en", label: "English" },
+            ]}
+          />
+          <Select
+            label={t("Response detail")}
+            size="small"
+            value={s.agent_prefs?.verbosity ?? "normal"}
+            onChange={(v) => setAgentPrefs({ verbosity: v })}
+            options={[
+              { value: "brief", label: t("Brief") },
+              { value: "normal", label: t("Normal") },
+              { value: "detailed", label: t("Detailed") },
+            ]}
+          />
+          <Switch
+            label={t("Confirm before state-changing actions")}
+            checked={s.agent_prefs?.confirm_before_action ?? true}
+            onChange={(checked) => setAgentPrefs({ confirm_before_action: checked })}
+          />
+          <Switch
+            label={t("Double-confirm destructive actions")}
+            checked={s.agent_prefs?.danger_double_confirm ?? true}
+            onChange={(checked) => setAgentPrefs({ danger_double_confirm: checked })}
+          />
+          <Switch
+            label={t("Cross-session memory")}
+            checked={s.agent_prefs?.memory_enabled ?? true}
+            onChange={(checked) => setAgentPrefs({ memory_enabled: checked })}
+          />
+          <Switch
+            label={t("Proactive alerts (cookie expiry / failing proxy)")}
+            checked={s.agent_prefs?.notifications_enabled ?? true}
+            onChange={(checked) => setAgentPrefs({ notifications_enabled: checked })}
+          />
         </div>
       </SettingsCard>
 

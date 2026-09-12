@@ -174,3 +174,119 @@ pub struct RunningProfile {
     /// "1h 23m" / "12m 30s" / "45s".
     pub uptime_ms: u64,
 }
+
+/// Kill engine process trees this launcher no longer owns.
+///
+/// Browser engines are spawned as children of the launcher and tracked only
+/// in memory (Tracker). If the launcher exits uncleanly (crash, End task,
+/// forced reboot) nothing kills those children; they survive as orphaned
+/// headless zombies that hold RAM/CPU and make the next launch crawl (the
+/// shell has to spin up WebView2 under heavy paging). This scans for
+/// chrome.exe whose command line references this app engine binary dir or
+/// user-data dir and whose parent is NOT the current launcher process (parent
+/// dead => orphaned), then hard-kills each process tree.
+///
+/// Safe against racing a fresh launch: an engine this process spawned has
+/// this PID as its parent and is skipped. Run at startup on a background
+/// thread. Returns how many root process trees were killed.
+#[cfg(windows)]
+pub fn sweep_orphaned_engines() -> usize {
+    let Some(script) = orphan_script() else {
+        return 0;
+    };
+    // CREATE_NO_WINDOW: like kill_tree/kill_all_sync, never let the console
+    // subsystem flash a window during the startup orphan sweep.
+    use std::os::windows::process::CommandExt;
+    let Ok(out) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(0x08000000)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        eprintln!("[launcher] orphan sweep: powershell unavailable");
+        return 0;
+    };
+    let mut pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    let mut killed = 0usize;
+    for pid in pids {
+        if kill_tree(pid) {
+            killed += 1;
+        }
+    }
+    if killed > 0 {
+        eprintln!("[launcher] orphan sweep: killed {killed} orphaned engine process tree(s)");
+    }
+    killed
+}
+
+/// Close every engine this process still tracks. Called on launcher exit so
+/// profile windows do not survive the launcher and pile up as orphans the
+/// next time the app starts. WM_CLOSE first so Chromium flushes session
+/// state; whatever ignores it is reaped by the startup sweep later.
+#[cfg(windows)]
+pub fn kill_all_sync() {
+    let pids: Vec<u32> = {
+        let g = Tracker::shared().inner.lock().unwrap();
+        g.values().map(|e| e.pid).collect()
+    };
+    for pid in pids {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string()])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(windows)]
+fn kill_tree(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    // /T = whole process tree, /F = force (an orphan has no window to close).
+    std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW: no console flash
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Build the PowerShell filter around the current engine/user-data paths.
+#[cfg(windows)]
+fn orphan_script() -> Option<String> {
+    let my_pid = std::process::id();
+    let mut markers: Vec<String> = Vec::new();
+    if let Ok(p) = crate::runtime::runtime_dir() {
+        markers.push(p.to_string_lossy().replace('\\', "/"));
+    }
+    if let Ok(p) = crate::store::user_data_root() {
+        markers.push(p.to_string_lossy().replace('\\', "/"));
+    }
+    // Command lines use backslashes; also keep a backslash variant so engine
+    // binaries kept under a non-standard path are still matched.
+    let mut quoted: Vec<String> = Vec::new();
+    for m in markers {
+        quoted.push(m.clone()); // forward-slash variant
+        quoted.push(m.replace('/', "\\")); // backslash variant: chrome keeps the original path case
+    }
+    if quoted.is_empty() {
+        return None;
+    }
+    let cond = quoted
+        .iter()
+        .map(|m| format!("$_.CommandLine -like \"*{m}*\""))
+        .collect::<Vec<_>>()
+        .join(" -or ");
+    Some(format!(
+        "$s={my_pid}; Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object {{ $_.ParentProcessId -ne $s -and ({cond}) }} | ForEach-Object {{ $_.ProcessId }}"
+    ))
+}

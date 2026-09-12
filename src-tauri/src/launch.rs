@@ -54,12 +54,33 @@ pub fn resolve_binary_for(engine_id: Option<&str>) -> Result<PathBuf> {
     resolve_binary()
 }
 
+/// Per-launch overrides for `launch_profile_*`. `None` = use the global
+/// setting (the dashboard preference), so ordinary callers stay untouched.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LaunchOptions {
+    /// Override the startup first-screen dashboard for this launch only.
+    /// `Some(false)` skips the dashboard (and session-restore suppression);
+    /// handy for API/robot callers that want the engine's own welcome page or
+    /// a restored session instead.
+    pub first_screen: Option<bool>,
+}
+
 pub async fn launch_profile(
     profile_id: &str,
     enable_cdp: bool,
     headless: bool,
 ) -> Result<LaunchOutcome> {
-    launch_profile_synced(profile_id, enable_cdp, headless, None, 0, "").await
+    launch_profile_opts(profile_id, enable_cdp, headless, LaunchOptions::default()).await
+}
+
+/// As `launch_profile`, but with per-launch overrides.
+pub async fn launch_profile_opts(
+    profile_id: &str,
+    enable_cdp: bool,
+    headless: bool,
+    opts: LaunchOptions,
+) -> Result<LaunchOutcome> {
+    launch_profile_synced_inner(profile_id, enable_cdp, headless, None, 0, "", opts).await
 }
 
 /// As `launch_profile`, but joins the browser to a synchronisation group:
@@ -79,6 +100,7 @@ pub async fn launch_profile_synced(
         sync_group,
         bus_port,
         bus_token,
+        LaunchOptions::default(),
     )
     .await;
     match &outcome {
@@ -111,6 +133,7 @@ async fn launch_profile_synced_inner(
     sync_group: Option<&str>,
     bus_port: u16,
     bus_token: &str,
+    opts: LaunchOptions,
 ) -> Result<LaunchOutcome> {
     // Read the profile first: it may pin a specific engine.
     let stored = profile::load_raw(profile_id)?;
@@ -118,9 +141,9 @@ async fn launch_profile_synced_inner(
     // Startup first screen is a window-level preference; when on, headed
     // launches open the local environment dashboard as the first tab (and skip
     // session restore so the dashboard is what the user actually sees).
-    let first_screen_on = settings::load()
-        .map(|st| st.first_screen_enabled)
-        .unwrap_or(true);
+    let first_screen_on = opts
+        .first_screen
+        .unwrap_or_else(|| settings::load().map(|st| st.first_screen_enabled).unwrap_or(true));
     let udd = profile::user_data_dir(profile_id)?;
 
     // Stored proxy by id, else ephemeral inline (quick profiles, not in store).
@@ -131,34 +154,104 @@ async fn launch_profile_synced_inner(
         .and_then(|pid| proxy::get(pid).ok().flatten())
         .or_else(|| stored.meta.inline_proxy.clone());
 
-    // Live UDP probe; QUIC/WebRTC gating uses current capability not stale cache.
-    let proxy_udp_ok = if let Some(p) = bound_proxy.as_ref() {
-        if matches!(p.kind, proxy::ProxyKind::Socks5) {
-            match proxy::probe_udp(p).await {
-                Ok(ms) => {
-                    eprintln!("[launcher] UDP relay OK ({ms} ms) for proxy {}", p.host);
-                    true
+    // Profile-level network environment overrides the global Settings -> Network
+    // for this window: "system" = the OS proxy, "custom" = network_proxy,
+    // "direct" = local. None = follow the global setting.
+    let profile_network = stored.meta.network.clone();
+
+    // ---- chain forwarder first (fast, loopback bind) ------------------------
+    // The exit IP of a chained launch is the far end of the whole chain, so the
+    // shared geo probe below must go through the loopback hop. `use_upstream`
+    // with a "local (direct)" network env means no prepend — the chain degrades
+    // to a single hop to the bound proxy.
+    let mut chain_applied = false;
+    let mut chain_port: Option<u16> = None;
+    if let Some(p) = bound_proxy.as_ref() {
+        // Chain when the entry asks for a prepend OR this profile pins its own
+        // network environment — the profile-level choice wins over the per-entry
+        // toggle, so an API/UI window configured with "system proxy" always goes
+        // through the OS proxy (chained before the bound proxy when one exists).
+        let upstream = if p.use_upstream || profile_network.is_some() {
+            match settings::load() {
+                Ok(st) => match profile_network.as_deref().unwrap_or(st.network_mode.as_str()) {
+                    "custom" => stored
+                        .meta
+                        .network_proxy
+                        .clone()
+                        .or_else(|| st.network_proxy.clone()),
+                    "system" => settings::system_proxy()
+                        .and_then(|raw| settings::UpstreamProxy::parse_proxy_string(&raw)),
+                    _ => None, // direct (local network): no prepend hop
+                },
+                Err(e) => {
+                    eprintln!("[launcher] settings unavailable for network mode: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(up) = upstream {
+            match crate::chain::start_or_reuse(&up, p).await {
+                Ok(port) => {
+                    eprintln!(
+                        "[launcher] chained: settings network {}:{} -> {} -> target (loopback :{port})",
+                        up.host, up.port, p.host
+                    );
+                    chain_applied = true;
+                    chain_port = Some(port);
                 }
                 Err(e) => {
-                    let cached = proxy::latest_test(&p.id).and_then(|s| s.udp_ms).is_some();
                     eprintln!(
-                        "[launcher] UDP probe failed for proxy {} ({e}); using cached={cached}",
+                        "[launcher] chain forwarder failed ({e}); falling back to single hop {}",
+                        p.host
+                    );
+                }
+            }
+        }
+    }
+
+    // Settings are read once and reused for chain/network decisions and the
+    // first screen, so repeated file loads never stack up on launch.
+    let s = settings::load()?;
+
+    // ---- parallel network probes --------------------------------------------
+    // Live UDP capability and the single exit-IP geo run side by side. The geo
+    // result is shared by the WebRTC spoof, the fingerprint "auto" fields and
+    // the startup dashboard — three stacked HTTP probes (previously up to ~24 s
+    // worst case) collapse into one that overlaps the UDP probe.
+    let udp_fut = async {
+        // UDP capability gates QUIC. TTL cache answers instantly on repeat
+        // launches; a live probe runs once per proxy per TTL window. A dead
+        // relay is remembered briefly so it can't stall every startup.
+        if let Some(p) = bound_proxy.as_ref() {
+            match proxy::probe_udp_cached(p).await {
+                Some(true) => {
+                    eprintln!("[launcher] UDP relay OK for proxy {} (cached or live)", p.host);
+                    true
+                }
+                Some(false) => {
+                    let cached = proxy::latest_test(&p.id).and_then(|x| x.udp_ms).is_some();
+                    eprintln!(
+                        "[launcher] UDP relay known-off for proxy {}; using cached={cached}",
                         p.host
                     );
                     cached
                 }
+                None => false,
             }
         } else {
             false
         }
-    } else {
-        false
     };
+    let geo_fut = resolve_exit_geo(bound_proxy.as_ref(), chain_port, &s);
+    let (proxy_udp_ok, exit_geo) = tokio::join!(udp_fut, geo_fut);
 
-    // Strip `_meta` wrapper and resolve "auto" sentinels before serialising.
+    // Strip `_meta` wrapper and resolve "auto" sentinels before serialising —
+    // the geo is already resolved above, so this is pure local munging.
     let mut raw = stored.config.clone();
     raw.remove("_meta");
-    resolve_auto_fields(&mut raw, bound_proxy.as_ref()).await;
+    resolve_auto_fields(&mut raw, exit_geo.as_ref(), bound_proxy.is_some());
     let json = serde_json::to_string(&raw).context("serialize profile")?;
 
     // Pass fingerprint by file path — inline JSON overflows Windows' 32767-char CreateProcess limit.
@@ -249,47 +342,14 @@ async fn launch_profile_synced_inner(
     //   Local (direct) network env means no prepend, so chain degrades to a single
     //   hop to the bound proxy.
     // - Otherwise: `--proxy-server` is the bound proxy alone.
-    let mut chain_applied = false;
-    let mut chain_port: Option<u16> = None;
     if let Some(p) = bound_proxy.as_ref() {
-        let upstream = if p.use_upstream {
-            match settings::load() {
-                Ok(s) => match s.network_mode.as_str() {
-                    "custom" => s.network_proxy.clone(),
-                    "system" => settings::system_proxy()
-                        .and_then(|raw| settings::UpstreamProxy::parse_proxy_string(&raw)),
-                    _ => None, // direct (local network): no prepend hop
-                },
-                Err(e) => {
-                    eprintln!("[launcher] settings unavailable for network mode: {e}");
-                    None
-                }
+        if chain_applied {
+            if let Some(port) = chain_port {
+                cmd.arg(format!("--proxy-server=socks5://127.0.0.1:{port}"));
+                // Chained launch has no UDP relay (CONNECT only): force QUIC off.
+                cmd.arg("--disable-quic");
             }
         } else {
-            None
-        };
-        if let Some(up) = upstream {
-            match crate::chain::start_or_reuse(&up, p).await {
-                Ok(port) => {
-                    cmd.arg(format!("--proxy-server=socks5://127.0.0.1:{port}"));
-                    // Chained launch has no UDP relay (CONNECT only): force QUIC off.
-                    cmd.arg("--disable-quic");
-                    eprintln!(
-                        "[launcher] chained: settings network {}:{} -> {} -> target (loopback :{port})",
-                        up.host, up.port, p.host
-                    );
-                    chain_applied = true;
-                    chain_port = Some(port);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[launcher] chain forwarder failed ({e}); falling back to single hop {}",
-                        p.host
-                    );
-                }
-            }
-        }
-        if !chain_applied {
             cmd.arg(format!("--proxy-server={}", p.to_proxy_server_arg()));
 
             // QUIC: enable only when proxy UDP relay verified; rely on Alt-Svc upgrade path.
@@ -310,35 +370,35 @@ async fn launch_profile_synced_inner(
     // direct (local network) | system (OS proxy) | custom (upstream proxy).
     let mut upstream_applied: Option<String> = None;
     if bound_proxy.is_none() {
-        // No proxy bound to the profile: apply the configured network
-        // environment (Settings -> Network). A bound proxy always wins.
-        match settings::load() {
-            Ok(s) => match s.network_mode.as_str() {
-                "custom" => {
-                    if let Some(up) = s.network_proxy.as_ref() {
-                        let arg = up.to_proxy_server_arg();
-                        cmd.arg(format!("--proxy-server={arg}"));
-                        cmd.arg("--disable-quic");
-                        eprintln!(
-                            "[launcher] upstream proxy (custom) {}:{} applied",
-                            up.host, up.port
-                        );
-                        upstream_applied = Some(arg);
-                    }
+        // No proxy bound to the profile: apply the network environment — the
+        // profile's own choice wins, otherwise Settings -> Network. A bound
+        // proxy always wins.
+        let mode = profile_network.as_deref().unwrap_or(s.network_mode.as_str());
+        match mode {
+            "custom" => {
+                let up = stored.meta.network_proxy.clone().or_else(|| s.network_proxy.clone());
+                if let Some(up) = up {
+                    let arg = up.to_proxy_server_arg();
+                    cmd.arg(format!("--proxy-server={arg}"));
+                    cmd.arg("--disable-quic");
+                    eprintln!(
+                        "[launcher] upstream proxy (custom) {}:{} applied",
+                        up.host, up.port
+                    );
+                    upstream_applied = Some(arg);
                 }
-                "system" => {
-                    if let Some(sp) = settings::system_proxy() {
-                        cmd.arg(format!("--proxy-server={sp}"));
-                        cmd.arg("--disable-quic");
-                        eprintln!("[launcher] upstream proxy (system) {sp} applied");
-                        upstream_applied = Some(sp);
-                    } else {
-                        eprintln!("[launcher] network mode=system but no OS proxy set — direct");
-                    }
+            }
+            "system" => {
+                if let Some(sp) = settings::system_proxy() {
+                    cmd.arg(format!("--proxy-server={sp}"));
+                    cmd.arg("--disable-quic");
+                    eprintln!("[launcher] upstream proxy (system) {sp} applied");
+                    upstream_applied = Some(sp);
+                } else {
+                    eprintln!("[launcher] network mode=system but no OS proxy set — direct");
                 }
-                _ => {} // direct (local network): no proxy flag at all
-            },
-            Err(e) => eprintln!("[launcher] settings unavailable for network mode: {e}"),
+            }
+            _ => {} // direct (local network): no proxy flag at all
         }
     }
     // WebRTC IP policy: block / tcp_only / auto (auto = relay if UDP, else tcp_only).
@@ -346,36 +406,21 @@ async fn launch_profile_synced_inner(
         .get("webrtc")
         .and_then(|v| v.as_str())
         .unwrap_or("auto");
-    let latest = bound_proxy
-        .as_ref()
-        .and_then(|p| proxy::latest_test(&p.id));
-    // Live geo for ICE-candidate spoofing, cached snapshot as fallback. In
-    // chain mode the exit IP is the far end of the whole chain, so probe the
-    // loopback forwarder instead of the bound proxy directly.
-    let proxy_public_ip: Option<String> = if chain_applied {
-        match chain_port.map(|port| proxy::ProxyEntry {
-            id: String::new(),
-            name: String::new(),
-            kind: proxy::ProxyKind::Socks5,
-            host: "127.0.0.1".into(),
-            port,
-            username: String::new(),
-            password: String::new(),
-            country: String::new(),
-            notes: String::new(),
-            use_upstream: false,
-        }) {
-            Some(local) => match proxy::geo_check(&local, None).await {
-                Ok(g) if !g.ip.is_empty() => Some(g.ip),
-                _ => latest.as_ref().map(|s| s.ip.clone()).filter(|ip| !ip.is_empty()),
-            },
-            None => None,
-        }
-    } else if let Some(p) = bound_proxy.as_ref() {
-        match proxy::geo_check(p, None).await {
-            Ok(g) if !g.ip.is_empty() => Some(g.ip),
-            _ => latest.as_ref().map(|s| s.ip.clone()).filter(|ip| !ip.is_empty()),
-        }
+    // Live geo for ICE-candidate spoofing — resolved in parallel above (through
+    // the loopback forwarder in chain mode; the cached snapshot on failure).
+    let proxy_public_ip: Option<String> = if chain_applied || bound_proxy.is_some() {
+        exit_geo
+            .as_ref()
+            .map(|g| g.ip.clone())
+            .filter(|ip| !ip.is_empty())
+            .or_else(|| {
+                bound_proxy
+                    .as_ref()
+                    .and_then(|p| proxy::latest_test(&p.id))
+                    .and_then(|snap| {
+                        if snap.ip.is_empty() { None } else { Some(snap.ip.clone()) }
+                    })
+            })
     } else {
         None
     };
@@ -399,39 +444,46 @@ async fn launch_profile_synced_inner(
                 // (real IP shows in ICE candidates, which is what the user wants
                 // when they explicitly didn't bind a proxy).
                 eprintln!("[launcher] WebRTC auto -> native (no proxy bound)");
-            } else if chain_applied || !proxy_udp_ok {
+            } else {
+                // Proxy bound: never let WebRTC touch the host network. A green
+                // SOCKS5 UDP probe is not enough to trust the relay — most
+                // residential proxies relay UDP unreliably, and when the relay
+                // stalls Chromium silently falls back to direct UDP, stamping
+                // the host's real public IP into ICE candidates (exactly the
+                // leak the user saw: exit 14.227.x while WebRTC leaked
+                // 42.113.240.143). Auto + proxy is therefore always hardened to
+                // TCP-only and the proxy exit IP is spoofed into srflx slots.
                 cmd.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
                 cmd.arg("--shardx-webrtc-policy=tcp_only");
                 if let Some(ip) = proxy_public_ip.as_deref() {
                     cmd.arg(format!("--shardx-webrtc-public-ip={ip}"));
                 }
-                eprintln!("[launcher] WebRTC auto -> TCP-only (no proxied UDP available)");
-            } else {
-                eprintln!("[launcher] WebRTC auto -> through proxy UDP relay");
+                eprintln!("[launcher] WebRTC auto -> TCP-only (proxy bound; real IP never in ICE)");
             }
         }
     }
 
     // Screen resolution mode: presence-only switch to use host monitor.
-    let s = settings::load()?;
     if s.screen_resolution_mode.as_deref() == Some("real") {
         cmd.arg("--shardx-real-screen");
     }
 
     // Startup first screen: bake the window's network/system environment, exit
     // IP and bound account cookies into a local HTML dashboard and open it as
-    // the first tab. Only domains + counts are embedded — never values.
+    // the first tab — also for headless/API launches, so the engine's own
+    // chrome://shardx/ welcome page never takes over. Only domains + counts
+    // are embedded, never values.
     let mut first_screen_url: Option<String> = None;
-    if s.first_screen_enabled && !headless {
+    if first_screen_on {
         match build_first_screen(
             profile_id,
             &udd,
             &stored,
             bound_proxy.as_ref(),
             chain_applied,
-            chain_port,
             upstream_applied.as_deref(),
             &s,
+            exit_geo,
         )
         .await
         {
@@ -443,7 +495,6 @@ async fn launch_profile_synced_inner(
         }
     }
 
-    // The bus is the process's link to the launcher, not the group's — the page
     // helper reports over it on launches that belong to no group at all.
     if bus_port != 0 {
         cmd.arg(format!("--shardx-bus=127.0.0.1:{bus_port}"));
@@ -531,9 +582,9 @@ async fn build_first_screen(
     stored: &profile::StoredProfile,
     bound_proxy: Option<&proxy::ProxyEntry>,
     chain_applied: bool,
-    chain_port: Option<u16>,
     upstream_applied: Option<&str>,
     s: &settings::Settings,
+    exit_geo: Option<proxy::GeoInfo>,
 ) -> Result<String> {
     // ---- network environment label ----
     let (net_label, net_detail): (String, String) = if let Some(p) = bound_proxy {
@@ -565,30 +616,12 @@ async fn build_first_screen(
     };
 
     // ---- exit IP & geo (chain exit -> bound proxy -> host network) ----
+    // `exit_geo` is the single egress probe shared with the fingerprint "auto"
+    // fields and the WebRTC spoof, resolved in parallel before the spawn:
+    // chain exit -> bound proxy -> settings network env -> direct, falling back
+    // to the cached snapshot when the live probe failed.
     let mut geo = serde_json::Map::new();
-    let chain_entry = chain_port.map(|port| proxy::ProxyEntry {
-        id: String::new(),
-        name: String::new(),
-        kind: proxy::ProxyKind::Socks5,
-        host: "127.0.0.1".into(),
-        port,
-        username: String::new(),
-        password: String::new(),
-        country: String::new(),
-        notes: String::new(),
-        use_upstream: false,
-    });
-    let geo_result: Option<anyhow::Result<proxy::GeoInfo>> = if chain_applied {
-        match chain_entry.as_ref() {
-            Some(entry) => Some(proxy::geo_check(entry, None).await),
-            None => None,
-        }
-    } else if let Some(p) = bound_proxy {
-        Some(proxy::geo_check(p, None).await)
-    } else {
-        Some(proxy::geo_check_via(None, None).await)
-    };
-    if let Some(Ok(g)) = geo_result {
+    if let Some(g) = exit_geo {
         geo.insert("ip".into(), serde_json::json!(g.ip));
         geo.insert("country".into(), serde_json::json!(g.country));
         geo.insert("region".into(), serde_json::json!(g.region));
@@ -601,9 +634,10 @@ async fn build_first_screen(
         geo.insert("is_vpn".into(), serde_json::json!(g.is_vpn));
         geo.insert("is_tor".into(), serde_json::json!(g.is_tor));
         geo.insert("is_hosting".into(), serde_json::json!(g.is_hosting));
+        geo.insert("fraud_score".into(), serde_json::json!(g.fraud_score));
+        geo.insert("risk".into(), serde_json::json!(g.risk));
     }
 
-    // ---- bound accounts: domains + cookie counts, never values ----
     let mut accounts: Vec<serde_json::Value> = Vec::new();
     let mut total_cookies = 0usize;
     if let Ok(cookie_list) = cookies::account_list(profile_id) {
@@ -717,6 +751,7 @@ const FIRST_SCREEN_HTML: &str = r#"<!doctype html>
   .b .d { color: #aab2c4; margin-top: 4px; font-size: 13px; word-break: break-all; }
   .chip { display: inline-block; background: #232838; border: 1px solid #333a4a;
           border-radius: 999px; padding: 2px 10px; font-size: 12px; margin: 2px 4px 2px 0; color: #c8d0e0; }
+  .hint { color: #6b7488; font-size: 12px; margin-top: 6px; font-style: italic; }
   .warn { color: #ffb454; }
   .ok { color: #6fdc8c; }
   .badge { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
@@ -796,10 +831,32 @@ window.__FIRST_SCREEN__ = __DATA_JSON__;
   $("geo-place").textContent = place.join(" · ") || "";
   $("geo-isp").textContent = g.isp ? ("ISP: " + g.isp) : "";
   var flags = $("geo-flags");
-  if (g.is_vpn) addChip(flags, "VPN", "warn");
-  if (g.is_tor) addChip(flags, "TOR", "warn");
-  if (g.is_hosting) addChip(flags, "HOSTING", "warn");
-  if (g.proxy_type && g.proxy_type !== "none") addChip(flags, "proxy: " + g.proxy_type, "warn");
+  var hasVerdict = false;
+  if (g.proxy === false) { addChip(flags, "住宅 IP", "ok"); hasVerdict = true; }
+  if (g.is_hosting) { addChip(flags, "机房 · Hosting", "warn"); hasVerdict = true; }
+  if (g.is_vpn) { addChip(flags, "VPN", "warn"); hasVerdict = true; }
+  if (g.is_tor) { addChip(flags, "TOR", "warn"); hasVerdict = true; }
+  if (g.proxy === true && !g.is_hosting && !g.is_vpn && !g.is_tor) {
+    addChip(flags, "代理 IP", "warn"); hasVerdict = true;
+  }
+  if (g.proxy_type && g.proxy_type !== "none") {
+    var t = g.proxy_type;
+    var name = t === "hosting" ? "IDC" : t === "vpn" ? "VPN" : t === "tor" ? "TOR" : t;
+    addChip(flags, "类型: " + name, "warn"); hasVerdict = true;
+  }
+  if (typeof g.fraud_score === "number" && g.fraud_score >= 0) {
+    addChip(flags, "欺诈分 " + g.fraud_score, g.fraud_score >= 40 ? "warn" : "ok");
+    hasVerdict = true;
+  }
+  if (g.risk && g.risk !== "unknown") {
+    addChip(flags, "风险 " + riskText(g.risk), g.risk === "low" ? "ok" : "warn");
+  }
+  if (!hasVerdict) {
+    var hint = document.createElement("div");
+    hint.className = "hint";
+    hint.textContent = "当前地理源未提供 IP 类型判定 · 切换 ipwho.is 或配置 IPQualityScore 可显示 住宅/机房/VPN";
+    flags.parentNode.insertBefore(hint, flags);
+  }
 
   var sys = D.system || {};
   $("sys-os").textContent = (sys.os || "unknown") + " · " + (sys.arch || "");
@@ -819,6 +876,12 @@ window.__FIRST_SCREEN__ = __DATA_JSON__;
     s.className = "chip" + (cls ? " " + cls : "");
     s.textContent = text;
     parent.appendChild(s);
+  }
+  function riskText(r) {
+    if (r === "low") return "低";
+    if (r === "medium") return "中";
+    if (r === "high") return "高";
+    return r || "";
   }
   function netText(label) {
     if (label === "proxy") return "配置文件代理";
@@ -862,10 +925,12 @@ async fn read_devtools_endpoint(udd: &Path) -> Option<process::CdpInfo> {
     None
 }
 
-/// Resolve "auto" sentinels in profile JSON; with proxy: live → cached → country tag → host warn.
-async fn resolve_auto_fields(
+/// Resolve "auto" sentinels in profile JSON from an already-resolved exit geo
+/// (live → cached → country tag, computed once by `resolve_exit_geo`).
+fn resolve_auto_fields(
     cfg: &mut serde_json::Map<String, serde_json::Value>,
-    proxy_opt: Option<&proxy::ProxyEntry>,
+    geo: Option<&proxy::GeoInfo>,
+    warn_on_host_fallback: bool,
 ) {
     let want_tz_auto = cfg.get("timezone").and_then(|v| v.as_str()) == Some("auto");
     let want_lang_auto = cfg
@@ -883,73 +948,15 @@ async fn resolve_auto_fields(
     }
 
     eprintln!(
-        "[launcher] resolving auto fields (tz={} lang={} geo={} proxy={})",
-        want_tz_auto,
-        want_lang_auto,
-        want_geo_auto,
-        proxy_opt.map(|p| format!("{}:{}", p.host, p.port)).unwrap_or_else(|| "(direct)".into()),
+        "[launcher] resolving auto fields (tz={} lang={} geo={})",
+        want_tz_auto, want_lang_auto, want_geo_auto,
     );
 
-    // ---- geo source ----
-    let mut source = "";
-    let geo: Option<proxy::GeoInfo> = match proxy_opt {
-        Some(p) => {
-            match proxy::geo_check_via(Some(p), None).await {
-                Ok(g) => { source = "proxy-live"; Some(g) }
-                Err(e) => {
-                    eprintln!("[launcher] proxy geo failed: {e} — falling back to cached snapshot");
-                    if let Some(snap) = proxy::latest_test(&p.id) {
-                        if !snap.country_code.is_empty() || !snap.timezone.is_empty() {
-                            source = "cached-snapshot";
-                            Some(proxy::GeoInfo {
-                                ip: snap.ip,
-                                country: snap.country,
-                                country_code: snap.country_code,
-                                region: snap.region,
-                                city: snap.city,
-                                isp: snap.isp,
-                                timezone: snap.timezone,
-                                latitude: snap.latitude,
-                                longitude: snap.longitude,
-                                provider: snap.provider,
-                                ..Default::default()
-                            })
-                        } else { None }
-                    } else { None }
-                    .or_else(|| {
-                        if !p.country.is_empty() {
-                            source = "country-tag";
-                            Some(proxy::GeoInfo {
-                                ip: String::new(),
-                                country: String::new(),
-                                country_code: p.country.clone(),
-                                region: String::new(),
-                                city: String::new(),
-                                isp: String::new(),
-                                timezone: String::new(),
-                                latitude: 0.0,
-                                longitude: 0.0,
-                                provider: String::new(),
-                                ..Default::default()
-                            })
-                        } else { None }
-                    })
-                }
-            }
-        }
-        None => {
-            match proxy::geo_check_via(None, None).await {
-                Ok(g) => { source = "direct-live"; Some(g) }
-                Err(e) => {
-                    eprintln!("[launcher] direct geo failed: {e} — falling back to host TZ/locale");
-                    None
-                }
-            }
-        }
-    };
-
+    // Geo was resolved in parallel before the launch (live → cached → country
+    // tag); here we only turn it into concrete tz/locale/lat/lng.
+    let source = if geo.is_some() { "shared-exit-geo" } else { "host" };
     let host_warn = || {
-        if proxy_opt.is_some() {
+        if warn_on_host_fallback {
             eprintln!(
                 "[launcher] WARNING: proxy is bound but every geo source failed; \
                  using the LAUNCHER HOST's TZ/locale.  This will leak your real \
@@ -960,7 +967,7 @@ async fn resolve_auto_fields(
 
     // ---- concrete tz/locale/lat/lng ----
     let (resolved_tz, resolved_locale, resolved_lat, resolved_lng) = match geo {
-        Some(ref g) => {
+        Some(g) => {
             let tz = if !g.timezone.is_empty() {
                 g.timezone.clone()
             } else {
@@ -1036,7 +1043,161 @@ async fn resolve_auto_fields(
     }
 }
 
-/// Copy cached Widevine CDM into `<udd>/WidevineCdm/<version>/` (versioned layout
+/// Resolve the exit IP/geo the window will egress through — ONE HTTP probe
+/// shared by the WebRTC spoof, the fingerprint "auto" fields and the startup
+/// dashboard (previously three stacked probes). Probe order: chain loopback hop
+/// → bound proxy → settings custom/system network env → direct. On a live-probe
+/// failure it falls back to the bound proxy's cached snapshot, then its country
+/// tag.
+async fn resolve_exit_geo(
+    bound_proxy: Option<&proxy::ProxyEntry>,
+    chain_port: Option<u16>,
+    s: &settings::Settings,
+) -> Option<proxy::GeoInfo> {
+    let chain_entry = chain_port.map(|port| proxy::ProxyEntry {
+        id: String::new(),
+        name: String::new(),
+        kind: proxy::ProxyKind::Socks5,
+        host: "127.0.0.1".into(),
+        port,
+        username: String::new(),
+        password: String::new(),
+        country: String::new(),
+        notes: String::new(),
+        use_upstream: false,
+    });
+    let custom_entry = if bound_proxy.is_none() && s.network_mode == "custom" {
+        s.network_proxy.as_ref().map(|u| proxy::ProxyEntry {
+            id: String::new(),
+            name: String::new(),
+            kind: match u.kind.as_str() {
+                "http" => proxy::ProxyKind::Http,
+                "https" => proxy::ProxyKind::Https,
+                _ => proxy::ProxyKind::Socks5,
+            },
+            host: u.host.clone(),
+            port: u.port,
+            username: u.username.clone(),
+            password: u.password.clone(),
+            country: String::new(),
+            notes: String::new(),
+            use_upstream: false,
+        })
+    } else {
+        None
+    };
+    let system_entry = if bound_proxy.is_none() && s.network_mode == "system" {
+        settings::system_proxy()
+            .filter(|raw| !raw.trim().is_empty())
+            .and_then(|raw| proxy::from_system(&raw))
+    } else {
+        None
+    };
+    let entry = chain_entry
+        .as_ref()
+        .or(bound_proxy)
+        .or(custom_entry.as_ref())
+        .or(system_entry.as_ref());
+    let label = entry
+        .map(|e| format!("{}:{}", e.host, e.port))
+        .unwrap_or_else(|| "direct".into());
+
+    // 1) A fresh in-memory TTL hit answers instantly -- no disk, no network.
+    if let Some(g) = proxy::geo_cache_hit(entry) {
+        eprintln!("[launcher] exit geo via {label} (cached): {}", g.ip);
+        return Some(g);
+    }
+
+    // Offline fallback sources: the bound proxy's last test snapshot, then its
+    // country tag. These need no network, so a slow/blocked proxy no longer
+    // stalls the whole window.
+    let snapshot = bound_proxy
+        .and_then(|p| if p.id.is_empty() { None } else { Some(p.id.clone()) })
+        .and_then(|id| proxy::latest_test(&id));
+    let country_tag = bound_proxy.map(|p| p.country.clone()).filter(|c| !c.is_empty());
+
+    if snapshot.as_ref().is_some() || country_tag.is_some() {
+        // 2) Give the live probe a short budget so healthy, fast proxies still
+        //    show the real IP while dead/slow ones launch without the wait.
+        //    On timeout the probe keeps running in the background and warms
+        //    the TTL cache for the next launch.
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(1000),
+            proxy::geo_check_via_cached(entry, None),
+        )
+        .await
+        {
+            Ok(Ok(g)) => {
+                eprintln!("[launcher] exit geo via {label}: {}", g.ip);
+                return Some(g);
+            }
+            Ok(Err(e)) => {
+                eprintln!("[launcher] exit geo via {label} failed ({e}); using offline fallback");
+            }
+            Err(_) => {
+                eprintln!("[launcher] exit geo via {label} slow (>1s); warming in background");
+                let entry_owned = entry.cloned();
+                let label_owned = label.clone();
+                tokio::spawn(async move {
+                    if let Ok(g) = proxy::geo_check_via_cached(entry_owned.as_ref(), None).await {
+                        eprintln!("[launcher] background exit geo via {label_owned}: {}", g.ip);
+                    }
+                });
+            }
+        }
+        if let Some(geo) = snapshot.as_ref().and_then(|s| geo_from_snapshot(s)) {
+            eprintln!("[launcher] exit geo via {label} (cached snapshot)");
+            return Some(geo);
+        }
+        if let Some(cc) = country_tag {
+            eprintln!("[launcher] exit geo via {label} (country tag {cc})");
+            return Some(proxy::GeoInfo {
+                country_code: cc,
+                ..Default::default()
+            });
+        }
+    }
+
+    // 3) No offline fallback (direct link or untagged proxy): await the live
+    //    probe -- these are fast in practice.
+    match proxy::geo_check_via_cached(entry, None).await {
+        Ok(g) => {
+            eprintln!("[launcher] exit geo via {label}: {}", g.ip);
+            Some(g)
+        }
+        Err(e) => {
+            eprintln!("[launcher] exit geo via {label} failed: {e} -- no fallback");
+            None
+        }
+    }
+}
+
+/// Build a `GeoInfo` from the bound proxy's last successful test snapshot
+/// (None when the snapshot carries no usable location data).
+fn geo_from_snapshot(snap: &proxy::TestSnapshot) -> Option<proxy::GeoInfo> {
+    if snap.country_code.is_empty() && snap.timezone.is_empty() {
+        return None;
+    }
+    Some(proxy::GeoInfo {
+        ip: snap.ip.clone(),
+        country: snap.country.clone(),
+        country_code: snap.country_code.clone(),
+        region: snap.region.clone(),
+        city: snap.city.clone(),
+        isp: snap.isp.clone(),
+        timezone: snap.timezone.clone(),
+        latitude: snap.latitude,
+        longitude: snap.longitude,
+        provider: snap.provider.clone(),
+        proxy_type: snap.proxy_type.clone(),
+        is_vpn: snap.is_vpn,
+        is_tor: snap.is_tor,
+        is_hosting: snap.is_hosting,
+        fraud_score: snap.fraud_score,
+        risk: snap.risk.clone(),
+        ..Default::default()
+    })
+}
 /// required by Chromium's DefaultComponentInstaller). No-op if cache absent.
 fn install_widevine(udd: &Path) -> Result<()> {
     let src = store::widevine_cache_dir()?;

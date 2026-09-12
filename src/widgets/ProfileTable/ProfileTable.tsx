@@ -13,6 +13,8 @@ import {
   NewProfileButton,
 } from "../../features/manage-profiles";
 import { ProfileRow } from "./ProfileRow";
+import { settingsGet, systemProxyDetect } from "../../entities/settings";
+import type { NetworkEnvSnapshot } from "./networkChain";
 
 const PAGE_SIZE = 20;
 
@@ -28,6 +30,28 @@ export function ProfileTable() {
   const visible = useVisibleProfiles();
   const proxyMap = useProxyMap();
   const ctx = useContextMenu();
+
+  // One shared view of the global network environment for every row: the
+  // Settings -> Network environment plus the live OS proxy, so the chain
+  // icon renders without N per-row probes (system_proxy_detect is a registry
+  // read, but settings load churns disk for the whole page otherwise).
+  const [netEnv, setNetEnv] = useState<NetworkEnvSnapshot | null>(null);
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const [s, sys] = await Promise.all([
+        settingsGet().catch(() => null),
+        systemProxyDetect().catch(() => null),
+      ]);
+      if (!alive) return;
+      setNetEnv({
+        mode: s?.network_mode ?? "direct",
+        networkProxy: s?.network_proxy ?? null,
+        sysProxy: sys ?? null,
+      });
+    })();
+    return () => { alive = false; };
+  }, []);
 
   // Pagination of the (filtered) profile list.
   const [page, setPage] = useState(1);
@@ -89,6 +113,7 @@ export function ProfileTable() {
             key={p.id}
             profile={p}
             proxy={p.proxy_id ? proxyMap[p.proxy_id] ?? null : null}
+            netEnv={netEnv}
             onMenu={ctx.open}
           />
         ))}

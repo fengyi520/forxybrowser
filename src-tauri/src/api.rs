@@ -179,6 +179,12 @@ impl IntoResponse for ApiError {
     }
 }
 
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.1)
+    }
+}
+
 fn err(code: StatusCode, msg: impl Into<String>) -> ApiError {
     ApiError(code, msg.into())
 }
@@ -271,10 +277,8 @@ async fn new_fingerprint_for(Path(platform): Path<String>) -> ApiResult {
 }
 
 async fn new_fingerprint_impl(platform: Option<String>) -> ApiResult {
-    let fid = random_fingerprint_for(platform.as_deref())?;
-    let mut cfg = crate::build_fingerprint_config(crate::main_window().as_ref(), &fid)
+    let cfg = build_fresh_fingerprint(platform.as_deref())
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    cfg.remove("_meta");
     Ok(Json(json!({ "fingerprint": cfg })))
 }
 
@@ -292,6 +296,12 @@ struct CreateReq {
     color: Option<String>,
     /// Extension-library ids to load at launch (`GET /extensions`).
     extensions: Option<Vec<String>>,
+    /// Profile-level network environment: "direct" | "system" | "custom".
+    /// Omitted/empty = follow the global Settings -> Network environment.
+    network: Option<String>,
+    /// Custom upstream proxy string (host:port or scheme://user:pass@host:port),
+    /// used when `network == "custom"`.
+    network_proxy: Option<String>,
     fingerprint: Value,
 }
 
@@ -331,6 +341,17 @@ async fn persist_created(folder_override: Option<String>, body: CreateReq) -> Ap
         meta["proxy_id"] = json!(stored.id);
         crate::notify_store_changed("proxies");
     }
+    // Profile-level network environment ("system" = OS proxy used as the
+    // prepend/exit for this window regardless of API or UI launch).
+    if let Some(n) = body.network.as_ref().filter(|s| !s.is_empty()) {
+        meta["network"] = json!(n);
+    }
+    if let Some(nstr) = body.network_proxy.as_ref().filter(|s| !s.trim().is_empty()) {
+        let up = crate::settings::UpstreamProxy::parse_proxy_string(nstr).ok_or_else(|| {
+            err(StatusCode::BAD_REQUEST, format!("unparseable network_proxy: {nstr}"))
+        })?;
+        meta["network_proxy"] = serde_json::to_value(up).unwrap_or(Value::Null);
+    }
     crate::ensure_default_noise(&mut cfg);
     cfg.insert("_meta".into(), meta);
 
@@ -362,6 +383,8 @@ pub(crate) async fn create_with_fingerprint(
         folder: None,
         color: None,
         extensions: None,
+        network: None,
+        network_proxy: None,
         fingerprint: fp_resp.get("fingerprint").cloned().unwrap_or(Value::Null),
     };
     let Json(created) = persist_created(None, body).await.map_err(|e| (e.0, e.1))?;
@@ -382,6 +405,10 @@ struct TempReq {
     proxy: Option<String>,
     name: Option<String>,
     folder: Option<String>,
+    /// Profile-level network environment: "direct" | "system" | "custom".
+    network: Option<String>,
+    /// Custom upstream proxy string, used when `network == "custom"`.
+    network_proxy: Option<String>,
     /// Per vector: `{"canvas": true}` or a full block. Omitted vectors stay off.
     noise: Option<Value>,
 }
@@ -408,6 +435,15 @@ async fn create_temporary(Json(body): Json<TempReq>) -> ApiResult {
         let entry = crate::proxy::parse_single(pstr)
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("unparseable proxy: {pstr}")))?;
         meta["inline_proxy"] = serde_json::to_value(entry).unwrap_or(Value::Null);
+    }
+    if let Some(n) = body.network.as_ref().filter(|s| !s.is_empty()) {
+        meta["network"] = json!(n);
+    }
+    if let Some(nstr) = body.network_proxy.as_ref().filter(|s| !s.trim().is_empty()) {
+        let up = crate::settings::UpstreamProxy::parse_proxy_string(nstr).ok_or_else(|| {
+            err(StatusCode::BAD_REQUEST, format!("unparseable network_proxy: {nstr}"))
+        })?;
+        meta["network_proxy"] = serde_json::to_value(up).unwrap_or(Value::Null);
     }
     cfg.insert("_meta".into(), meta);
 
@@ -501,6 +537,10 @@ struct EditReq {
     color: Option<String>,
     /// Replaces the whole list; `[]` loads none.
     extensions: Option<Vec<String>>,
+    /// Profile-level network environment; "" clears back to "follow global".
+    network: Option<String>,
+    /// Custom upstream proxy string, used when `network == "custom"`.
+    network_proxy: Option<String>,
     /// Replace stored fingerprint verbatim.
     fingerprint: Option<Value>,
 }
@@ -567,6 +607,19 @@ async fn edit_profile(Path(id): Path<String>, Json(body): Json<EditReq>) -> ApiR
         validate_extension_ids(ids)?;
         stored.meta.extensions = ids.clone();
     }
+    // Profile-level network environment: "" clears back to "follow global".
+    if let Some(n) = body.network.as_ref() {
+        stored.meta.network = (!n.is_empty()).then(|| n.clone());
+        if stored.meta.network.is_none() {
+            stored.meta.network_proxy = None;
+        }
+    }
+    if let Some(nstr) = body.network_proxy.as_ref().filter(|s| !s.trim().is_empty()) {
+        let up = crate::settings::UpstreamProxy::parse_proxy_string(nstr).ok_or_else(|| {
+            err(StatusCode::BAD_REQUEST, format!("unparseable network_proxy: {nstr}"))
+        })?;
+        stored.meta.network_proxy = Some(up);
+    }
 
     crate::profile::save_raw(&mut stored)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -616,14 +669,27 @@ async fn delete_folder_ep(Path(folder): Path<String>, Query(q): Query<DeleteFold
 struct StartReq {
     #[serde(default)]
     headless: bool,
+    /// Skip the startup environment dashboard for this launch only, so the
+    /// window opens its restored session (or the engine's own welcome page)
+    /// instead. Mirrors the global Settings -> first screen option.
+    #[serde(default)]
+    first_screen: Option<bool>,
 }
 
 /// Launch with CDP; body `{ "headless": true }` opt-in.
 async fn start_profile(Path(id): Path<String>, body: Option<Json<StartReq>>) -> ApiResult {
-    let headless = body.map(|Json(b)| b.headless).unwrap_or(false);
-    let outcome = crate::launch::launch_profile(&id, true, headless)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (headless, first_screen) = match body {
+        Some(Json(b)) => (b.headless, b.first_screen),
+        None => (false, None),
+    };
+    let outcome = crate::launch::launch_profile_opts(
+        &id,
+        true,
+        headless,
+        crate::launch::LaunchOptions { first_screen },
+    )
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({
         "profile_id": id,
         "pid": outcome.pid,
@@ -881,6 +947,8 @@ async fn robot_status(Path(id): Path<String>) -> ApiResult {
 
 #[derive(Deserialize)]
 struct ScheduleBody {
+    #[serde(default)]
+    action: crate::scheduler::TaskAction,
     name: String,
     #[serde(default)]
     enabled: bool,
@@ -895,6 +963,7 @@ struct ScheduleBody {
 impl ScheduleBody {
     fn into_input(self) -> crate::scheduler::TaskInput {
         crate::scheduler::TaskInput {
+            action: self.action,
             name: self.name,
             enabled: self.enabled,
             profile_ids: self.profile_ids,
@@ -1305,6 +1374,77 @@ fn random_fingerprint_for(platform: Option<&str>) -> Result<String, ApiError> {
     Ok(pool[idx].id.clone())
 }
 
+/// Fingerprint id matching a platform (normalised) and, when given, a
+/// Chrome major (from the template's client-hints brand version). Falls back
+/// to platform-only, then to the whole library, so a request never hard-fails
+/// just because no exact template exists. Used by the AI agent for custom
+/// profile creation.
+pub(crate) fn pick_fingerprint(
+    platform: Option<&str>,
+    chrome_major: Option<&str>,
+) -> Result<String, ApiError> {
+    let want = platform
+        .map(normalize_platform)
+        .unwrap_or_else(crate::host_platform);
+    let all = crate::fingerprints::list_all()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if all.is_empty() {
+        return Err(err(StatusCode::NOT_FOUND, "fingerprint library is empty"));
+    }
+    let same_platform = |e: &crate::fingerprints::LibraryEntry| {
+        let plat = e.platform.trim();
+        !plat.is_empty() && (plat.contains(&want) || want.contains(plat))
+    };
+    let wants_chrome = chrome_major.and_then(|c| c.trim().parse::<u32>().ok());
+    let matching_chrome = |e: &crate::fingerprints::LibraryEntry| {
+        match wants_chrome {
+            Some(v) => {
+                e.chrome.trim().parse::<u32>().map(|c| c == v).unwrap_or(false)
+            }
+            None => true,
+        }
+    };
+    let mut pool: Vec<&crate::fingerprints::LibraryEntry> = all
+        .iter()
+        .filter(|e| same_platform(e) && matching_chrome(e))
+        .collect();
+    if pool.is_empty() {
+        // No exact platform+version template: relax to platform only. If that
+        // is still empty (mostly bare imports), fall back to everything.
+        pool = all.iter().filter(|e| same_platform(e)).collect();
+    }
+    if pool.is_empty() {
+        pool = all.iter().collect();
+    }
+    let idx = (uuid::Uuid::new_v4().as_bytes()[0] as usize) % pool.len();
+    Ok(pool[idx].id.clone())
+}
+
+/// Fresh fingerprint config for a platform (host default when None) — used by
+/// the AI agent for custom creation and one-click repair. Fills default noise
+/// and strips the `_meta` envelope like `new_fingerprint_impl`.
+pub(crate) fn build_fresh_fingerprint(
+    platform: Option<&str>,
+) -> Result<serde_json::Map<String, Value>, String> {
+    build_fresh_fingerprint_ver(platform, None)
+}
+
+/// Same as `build_fresh_fingerprint`, but also lets the AI agent request a
+/// specific Chrome major (e.g. "138"). Falls back gracefully (platform-only,
+/// then whole library) when no exact template exists.
+pub(crate) fn build_fresh_fingerprint_ver(
+    platform: Option<&str>,
+    chrome_major: Option<&str>,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let fid = pick_fingerprint(platform, chrome_major).map_err(|e| e.to_string())?;
+    let mut cfg = crate::build_fingerprint_config(crate::main_window().as_ref(), &fid)
+        .map_err(|e| e.to_string())?;
+    cfg.remove("_meta");
+    crate::ensure_default_noise(&mut cfg);
+    Ok(cfg)
+}
+
+
 // ---- request-log endpoints ----
 
 #[derive(Deserialize)]
@@ -1348,6 +1488,132 @@ async fn logs_enable(Json(body): Json<LogsEnableReq>) -> ApiResult {
         let _ = crate::settings::save(&s);
     }
     Ok(Json(json!({ "enabled": log_enabled(), "dir": log_dir().map(|d| d.display().to_string()).unwrap_or_default() })))
+}
+
+// ---- automation scripts (自动化脚本引擎) ----
+
+#[derive(Deserialize)]
+struct ScriptBody {
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    steps: Vec<crate::scripts::Step>,
+}
+
+#[derive(Deserialize)]
+struct ScriptRunBody {
+    profile_id: String,
+    #[serde(default)]
+    headless: bool,
+}
+
+#[derive(Deserialize)]
+struct ProfileActionBody {
+    profile_id: String,
+}
+
+#[derive(Deserialize)]
+struct ScriptTestBody {
+    profile_id: String,
+    step: crate::scripts::Step,
+}
+
+async fn list_scripts() -> ApiResult {
+    let scripts = crate::scripts::list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(scripts)))
+}
+
+async fn create_script(Json(body): Json<ScriptBody>) -> ApiResult {
+    let input = crate::scripts::ScriptInput {
+        id: body.id.unwrap_or_default(),
+        name: body.name,
+        description: body.description,
+        steps: body.steps,
+    };
+    let script = crate::scripts::save_entry(input)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::notify_store_changed("scripts");
+    Ok(Json(json!(script)))
+}
+
+async fn update_script(Path(id): Path<String>, Json(body): Json<ScriptBody>) -> ApiResult {
+    let input = crate::scripts::ScriptInput {
+        id,
+        name: body.name,
+        description: body.description,
+        steps: body.steps,
+    };
+    let script = crate::scripts::save_entry(input)
+        .map_err(|e| {
+            if e.to_string().starts_with("no script") {
+                err(StatusCode::NOT_FOUND, e.to_string())
+            } else {
+                err(StatusCode::BAD_REQUEST, e.to_string())
+            }
+        })?;
+    crate::notify_store_changed("scripts");
+    Ok(Json(json!(script)))
+}
+
+async fn delete_script(Path(id): Path<String>) -> ApiResult {
+    let removed = crate::scripts::delete(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::notify_store_changed("scripts");
+    Ok(Json(json!({ "deleted": removed })))
+}
+
+/// POST /scripts/:id/run — replay a saved script on one profile.
+async fn run_script_ep(Path(id): Path<String>, Json(body): Json<ScriptRunBody>) -> ApiResult {
+    let started = crate::scripts::start(&body.profile_id, &id, body.headless)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({
+        "script_id": id,
+        "profile_id": body.profile_id,
+        "started": started,
+    })))
+}
+
+async fn stop_script_ep(Path(id): Path<String>) -> ApiResult {
+    let stopped = crate::scripts::stop(&id);
+    Ok(Json(json!({ "profile_id": id, "stopped": stopped })))
+}
+
+async fn script_status_ep(Path(id): Path<String>) -> ApiResult {
+    let st = crate::scripts::status(&id);
+    Ok(Json(json!(st)))
+}
+
+/// POST /scripts/record/start — instrument a live profile and capture steps.
+async fn script_record_start(Json(body): Json<ProfileActionBody>) -> ApiResult {
+    crate::scripts::record_start(&body.profile_id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "profile_id": body.profile_id, "recording": true })))
+}
+
+/// POST /scripts/record/stop — flush captured steps and return them.
+async fn script_record_stop(Json(body): Json<ProfileActionBody>) -> ApiResult {
+    let steps = crate::scripts::record_stop(&body.profile_id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "profile_id": body.profile_id, "steps": steps })))
+}
+
+async fn script_record_status(Path(id): Path<String>) -> ApiResult {
+    let info = crate::scripts::record_status(&id);
+    Ok(Json(json!(info)))
+}
+
+/// POST /profiles/:id/script/test — run a single step and report the outcome.
+async fn script_test_ep(Json(body): Json<ScriptTestBody>) -> ApiResult {
+    let step_desc = body.step.describe();
+    crate::scripts::test_step(&body.profile_id, &body.step)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "profile_id": body.profile_id, "step": step_desc })))
 }
 
 // ---- server ----
@@ -1395,6 +1661,15 @@ pub async fn serve(secret: String, port: u16) {
         .route("/logs/enable", post(logs_enable))
         .route("/profiles/:id/fingerprint/coherence", get(fingerprint_coherence_ep))
         .route("/webhooks/test", post(webhook_test_ep))
+        .route("/scripts", get(list_scripts).post(create_script))
+        .route("/scripts/:id", patch(update_script).delete(delete_script))
+        .route("/scripts/:id/run", post(run_script_ep))
+        .route("/scripts/record/start", post(script_record_start))
+        .route("/scripts/record/stop", post(script_record_stop))
+        .route("/profiles/:id/script/stop", post(stop_script_ep))
+        .route("/profiles/:id/script/status", get(script_status_ep))
+        .route("/profiles/:id/script/record", get(script_record_status))
+        .route("/profiles/:id/script/test", post(script_test_ep))
         .nest("/v1", crate::openai_api::router())
         .route_layer(middleware::from_fn(auth));
 

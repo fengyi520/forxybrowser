@@ -34,8 +34,8 @@ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PATCHRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm instal
       "command": "node",
       "args": ["/ABSOLUTE/PATH/mcp/index.js"],
       "env": {
-        "SHARDX_API": "http://127.0.0.1:40325",
-        "SHARDX_TOKEN": "<Bearer token from Settings → Automation API>"
+        "FORXY_API": "http://127.0.0.1:40326",
+        "FORXY_TOKEN": "<Bearer token from Settings → Automation API>"
       }
     }
   }
@@ -48,15 +48,15 @@ If you'd rather host it yourself and connect by URL, run it with
 `MCP_HTTP_PORT` set — it then serves at `http://127.0.0.1:<port>/mcp`:
 
 ```bash
-MCP_HTTP_PORT=40326 SHARDX_API=http://127.0.0.1:40325 SHARDX_TOKEN=… node index.js
+MCP_HTTP_PORT=40326 FORXY_API=http://127.0.0.1:40326 FORXY_TOKEN=… node index.js
 ```
 
 ## Environment
 
 | Var             | Default                  | Notes                                               |
 | --------------- | ------------------------ | --------------------------------------------------- |
-| `SHARDX_API`    | `http://127.0.0.1:40325` | Launcher API base URL.                              |
-| `SHARDX_TOKEN`  | —                        | Bearer token (Settings). Required.                  |
+| `FORXY_API` / `SHARDX_API`   | `http://127.0.0.1:40326` | Launcher API base URL (FORXY_* preferred; SHARDX_* still accepted). |
+| `FORXY_TOKEN` / `SHARDX_TOKEN` | —                       | Bearer token (Settings). Required.                  |
 | `MCP_HTTP_PORT` | — (stdio)                | When set, serve HTTP at `127.0.0.1:<port>/mcp`.     |
 
 ## Tools

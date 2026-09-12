@@ -5,8 +5,14 @@ export type ScheduleTrigger =
   | { type: "daily"; time: string }
   | { type: "weekly"; weekday: number; time: string };
 
+/** What a schedule fires when due: the cookies robot, or an automation script. */
+export type TaskAction =
+  | { kind: "robot" }
+  | { kind: "script"; script_id: string };
+
 /** User-editable payload for create / update (`schedule_save`). */
 export type TaskInput = {
+  action: TaskAction;
   name: string;
   enabled: boolean;
   profile_ids: string[];
@@ -52,18 +58,22 @@ export type RobotConfig = {
 /** Weekday numbering used by the backend: 1 = Monday … 7 = Sunday. */
 export const WEEKDAY_LABELS = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
+/** Optional translator injected by the UI so model helpers can localize. */
+export type Translate = (key: string, vars?: Record<string, string | number>) => string;
+
 /** Human description of a trigger, e.g. "Every 2h" / "Daily 02:30" / "Fri 09:00". */
-export function describeTrigger(t: ScheduleTrigger): string {
-  if (t.type === "interval") {
-    const ms = t.interval_ms;
-    const mins = Math.round(ms / 60_000);
-    if (mins < 60) return `Every ${mins} min`;
+export function describeTrigger(trig: ScheduleTrigger, tr?: Translate): string {
+  if (trig.type === "interval") {
+    const mins = Math.round(trig.interval_ms / 60_000);
+    if (mins < 60) return tr ? tr("Every {n} min", { n: mins }) : `Every ${mins} min`;
     const h = Math.floor(mins / 60);
     const m = mins % 60;
-    return m === 0 ? `Every ${h}h` : `Every ${h}h ${m}m`;
+    if (m === 0) return tr ? tr("Every {n}h", { n: h }) : `Every ${h}h`;
+    return tr ? tr("Every {n}h {m}m", { n: h, m }) : `Every ${h}h ${m}m`;
   }
-  if (t.type === "daily") return `Daily ${t.time}`;
-  return `${WEEKDAY_LABELS[t.weekday] ?? "?"} ${t.time}`;
+  if (trig.type === "daily") return tr ? tr("Daily {time}", { time: trig.time }) : `Daily ${trig.time}`;
+  const wd = tr ? tr(WEEKDAY_LABELS[trig.weekday] ?? "?") : (WEEKDAY_LABELS[trig.weekday] ?? "?");
+  return `${wd} ${trig.time}`;
 }
 
 /** Approximately when this task fires next (local time), or null when inactive. */
@@ -142,14 +152,14 @@ export function fmtTime(d: Date): string {
 }
 
 /** Relative "3m ago"-style label for a UTC timestamp. */
-export function fmtAgo(utc: string, now = Date.now()): string {
-  const t = new Date(utc).getTime();
-  if (Number.isNaN(t)) return "";
-  const s = Math.max(0, Math.floor((now - t) / 1000));
-  if (s < 60) return `${s}s ago`;
+export function fmtAgo(utc: string, tr?: Translate, now = Date.now()): string {
+  const ts = new Date(utc).getTime();
+  if (Number.isNaN(ts)) return "";
+  const s = Math.max(0, Math.floor((now - ts) / 1000));
+  if (s < 60) return tr ? tr("{n}s ago", { n: s }) : `${s}s ago`;
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ago`;
+  if (m < 60) return tr ? tr("{n}m ago", { n: m }) : `${m}m ago`;
   const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  return `${Math.floor(h / 24)}d ago`;
+  if (h < 24) return tr ? tr("{n}h ago", { n: h }) : `${h}h ago`;
+  return tr ? tr("{n}d ago", { n: Math.floor(h / 24) }) : `${Math.floor(h / 24)}d ago`;
 }

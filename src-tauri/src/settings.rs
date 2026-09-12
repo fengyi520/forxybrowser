@@ -95,6 +95,18 @@ pub struct Settings {
     /// shape in `webhook.rs`.
     #[serde(default)]
     pub webhook: Option<webhook::WebhookSettings>,
+
+    /// Cross-session memory for the AI Agent: free-form key → value notes
+    /// (profile aliases, preferences, research notes). Persisted so the Agent
+    /// remembers facts across app restarts.
+    #[serde(default)]
+    pub agent_memory: Option<serde_json::Map<String, serde_json::Value>>,
+
+    /// Preferences for the built-in AI Agent (reply language, verbosity,
+    /// confirmations, memory, proactive notifications). Injected into the
+    /// system prompt and the confirmation flow by openai_api.rs.
+    #[serde(default)]
+    pub agent_prefs: Option<AgentPrefs>,
 }
 
 /// Upstream LLM for the OpenAI-compatible gateway.
@@ -111,6 +123,58 @@ pub struct AiGateway {
     pub api_key: String,
     /// Model id passed through to the upstream.
     pub model: String,
+}
+
+/// Preferences for the built-in AI Agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentPrefs {
+    /// Reply language: "auto" (follow the user), "zh", or "en".
+    #[serde(default = "default_agent_pref_lang")]
+    pub language: String,
+    /// Detail level of replies: "brief" | "normal" | "detailed".
+    #[serde(default = "default_agent_pref_verbosity")]
+    pub verbosity: String,
+    /// Ask the user before running state-changing tools (start/stop/save).
+    #[serde(default = "default_true")]
+    pub confirm_before_action: bool,
+    /// Require a second explicit approval for destructive tools.
+    #[serde(default = "default_true")]
+    pub danger_double_confirm: bool,
+    /// Cross-session memory (memory_set / memory_get / memory_profile).
+    #[serde(default = "default_true")]
+    pub memory_enabled: bool,
+    /// Allow proactive alerts (cookie expiry / failing proxy webhooks).
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+}
+
+impl Default for AgentPrefs {
+    fn default() -> Self {
+        Self {
+            language: default_agent_pref_lang(),
+            verbosity: default_agent_pref_verbosity(),
+            confirm_before_action: default_true(),
+            danger_double_confirm: default_true(),
+            memory_enabled: default_true(),
+            notifications_enabled: default_true(),
+        }
+    }
+}
+
+impl AgentPrefs {
+    /// Load the persisted preferences, falling back to safe defaults.
+    pub fn current() -> AgentPrefs {
+        load().ok().and_then(|s| s.agent_prefs).unwrap_or_default()
+    }
+}
+
+fn default_agent_pref_lang() -> String {
+    "auto".into()
+}
+
+fn default_agent_pref_verbosity() -> String {
+    "normal".into()
 }
 
 /// The prepend (upstream) proxy configured in Settings → Network.
@@ -237,7 +301,10 @@ pub fn system_proxy() -> Option<String> {
 
 #[cfg(target_os = "windows")]
 fn read_windows_proxy() -> Option<String> {
+    use std::os::windows::process::CommandExt;
     // `reg query` over an extra crate: one read per launch needs no dependency.
+    // CREATE_NO_WINDOW (0x08000000) stops the console-subsystem reg.exe from
+    // flashing a window each time BrowsersPage / Network settings re-read the OS proxy.
     let out = std::process::Command::new("reg")
         .args([
             "query",
@@ -245,6 +312,7 @@ fn read_windows_proxy() -> Option<String> {
             "/v",
             "ProxyEnable",
         ])
+        .creation_flags(0x08000000)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -262,6 +330,7 @@ fn read_windows_proxy() -> Option<String> {
             "/v",
             "ProxyServer",
         ])
+        .creation_flags(0x08000000)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -327,6 +396,8 @@ pub fn load() -> Result<Settings> {
             engine_id: None,
             ai_gateway: None,
             webhook: None,
+            agent_memory: None,
+            agent_prefs: None,
         });
     }
     let body = vault::read_text(&path).or_else(|_| fs::read_to_string(&path)).unwrap_or_default();

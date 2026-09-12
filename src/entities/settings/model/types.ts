@@ -39,6 +39,8 @@ export type Settings = {
     api_key: string;
     model: string;
   } | null;
+  /** Preferences for the built-in AI Agent (language, verbosity, confirmations). */
+  agent_prefs?: AgentPrefs | null;
   /** Webhook event notification for automation dashboards. */
   webhook?: WebhookSettings | null;
 };
@@ -53,6 +55,22 @@ export type WebhookSettings = {
   events: string[];
   /** Request timeout in milliseconds. */
   timeout_ms: number;
+};
+
+/** Preferences for the built-in AI Agent; snake_case matches the Rust side. */
+export type AgentPrefs = {
+  /** "auto" (follow the user) | "zh" | "en". */
+  language: string;
+  /** "brief" | "normal" | "detailed". */
+  verbosity: string;
+  /** Ask the user before running state-changing tools (start/stop/save). */
+  confirm_before_action: boolean;
+  /** Require a second explicit approval for destructive tools. */
+  danger_double_confirm: boolean;
+  /** Cross-session memory (memory_set / memory_get / memory_profile). */
+  memory_enabled: boolean;
+  /** Allow proactive alerts (cookie expiry / failing proxy webhooks). */
+  notifications_enabled: boolean;
 };
 
 /** Webhook test result from `webhook_test` (HTTP status + trimmed body). */
@@ -73,6 +91,9 @@ export const WEBHOOK_EVENTS: { value: string; label: string }[] = [
   { value: "schedule.triggered", label: "Scheduled task fired" },
   { value: "engine.install_done", label: "Engine install done" },
   { value: "engine.install_failed", label: "Engine install failed" },
+  { value: "account.cookie_expired", label: "Account cookie expired" },
+  { value: "proxy.failing", label: "Proxy failing (retries)" },
+  { value: "report.weekly", label: "Weekly report" },
 ];
 
 /** Where profiles, user-data, extensions and the trash live. */

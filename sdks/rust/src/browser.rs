@@ -12,6 +12,7 @@ use anyhow::Result;
 use crate::auto_resolve::{has_auto_fields, resolve_auto_fields};
 use crate::geo::{geo_check_via, GeoInfo};
 use crate::profile::{user_data_dir, Profile};
+use crate::profile_icon::ensure_icon;
 use crate::proxy::{parse_proxy, probe_udp, proxy_to_arg, ParsedProxy, ProxyScheme};
 use crate::runtime::Runtime;
 use crate::screen::{apply_screen_strategy, default_screen_mode_for, ScreenStrategy};
@@ -86,6 +87,11 @@ pub struct LaunchOptions {
     pub probe_timeout_ms: Option<u64>,
     /// Custom user-data-dir root. Defaults to `<profiles_root>/<id>/`.
     pub user_data_dir: Option<PathBuf>,
+    /// Per-profile accent (hex like `#e5484d`); derived from the name when
+    /// omitted. Drives the generated window icon + the omnibox name pill.
+    pub color: Option<String>,
+    /// Explicit icon PNG; overrides the generated badge.
+    pub icon: Option<PathBuf>,
     /// When picking a random profile, filter by `navigator.platform` substring.
     pub platform: Option<String>,
     /// Re-pick hardware_concurrency / device_memory / platform_version.
@@ -171,10 +177,10 @@ impl Browser {
         }
         let udp_ok = proxy_udp_ms.is_some();
         let quic_enabled = opts.quic.unwrap_or(parsed.is_some() && udp_ok);
-        let mut webrtc_mode = opts.webrtc.unwrap_or(WebRtcMode::Auto);
-        if webrtc_mode == WebRtcMode::Auto && parsed.is_some() && !udp_ok {
-            webrtc_mode = WebRtcMode::TcpOnly;
-        }
+        // Auto is resolved at argv build time (see the WebRtcMode::Auto match
+        // arm below): with a proxy bound it hardens to TCP-only, otherwise it
+        // keeps the native host network.
+        let webrtc_mode = opts.webrtc.unwrap_or(WebRtcMode::Auto);
 
         // ---- profile + udd ----
         let udd = user_data_dir(&self.runtime, &profile.id, opts.user_data_dir.as_deref())?;
@@ -198,6 +204,39 @@ impl Browser {
             format!("--user-data-dir={}", udd.display()),
             "--no-first-run".into(),
         ];
+        // Per-profile window icon -- same badging as the desktop launcher
+        // (`--shardx-profile-icon` / `--shardx-profile-pill-color`), so SDK
+        // windows carry the profile's colour instead of a blank tab icon.
+        // Cosmetic only: a failure here must never block the launch.
+        let name = profile
+            .config
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| profile.id.clone());
+        let raw_color = opts
+            .color
+            .clone()
+            .or_else(|| {
+                profile
+                    .config
+                    .get("color")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        match &opts.icon {
+            Some(icon_path) => argv.push(format!("--shardx-profile-icon={}", icon_path.display())),
+            None => match ensure_icon(&self.runtime.root, &name, raw_color.as_deref()) {
+                Ok(icon_path) => argv.push(format!("--shardx-profile-icon={}", icon_path.display())),
+                Err(e) => eprintln!("[shardx] profile icon unavailable: {e:#}"),
+            },
+        }
+        if let Some(pill) = raw_color.as_deref() {
+            argv.push(format!("--shardx-profile-pill-color={pill}"));
+        }
         if !profile.has_webgpu() {
             argv.push("--disable-features=WebGPU".into());
         }
@@ -221,6 +260,31 @@ impl Browser {
                 argv.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
                 argv.push("--shardx-webrtc-policy=tcp_only".into());
                 // Engine spoofs the public side of ICE candidates with this IP.
+                let mut ip = opts
+                    .webrtc_public_ip
+                    .clone()
+                    .or_else(|| geo.as_ref().map(|g| g.ip.clone()).filter(|s| !s.is_empty()));
+                if ip.is_none() {
+                    if let Some(p) = &parsed {
+                        if let Ok(g) = geo_check_via(Some(p), "ip-api.com").await {
+                            if !g.ip.is_empty() {
+                                ip = Some(g.ip);
+                            }
+                        }
+                    }
+                }
+                if let Some(ip) = ip {
+                    argv.push(format!("--shardx-webrtc-public-ip={ip}"));
+                }
+            }
+            // Auto + proxy resolves to TCP-only (same flags as TcpOnly):
+            // trusting the SOCKS5 UDP relay is a leak vector — when the relay
+            // stalls, Chromium falls back to direct UDP and stamps the host's
+            // real public IP into ICE candidates (exit proxy vs leaked host IP
+            // mismatch observed live). Auto without a proxy keeps native.
+            WebRtcMode::Auto if parsed.is_some() => {
+                argv.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+                argv.push("--shardx-webrtc-policy=tcp_only".into());
                 let mut ip = opts
                     .webrtc_public_ip
                     .clone()

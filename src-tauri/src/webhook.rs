@@ -33,6 +33,9 @@ pub const EVENT_NAMES: &[&str] = &[
     "schedule.triggered",
     "engine.install_done",
     "engine.install_failed",
+    "account.cookie_expired",
+    "proxy.failing",
+    "report.weekly",
 ];
 
 /// Per-events subscription; empty = all events.

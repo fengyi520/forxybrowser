@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +40,16 @@ pub struct ProxyEntry {
     /// setting the network environment to "Local (direct)" disables the hop.
     #[serde(default)]
     pub use_upstream: bool,
+}
+
+impl std::fmt::Display for ProxyKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ProxyKind::Socks5 => "socks5",
+            ProxyKind::Http => "http",
+            ProxyKind::Https => "https",
+        })
+    }
 }
 
 impl ProxyEntry {
@@ -534,6 +546,140 @@ async fn resolve_stun_ipv4() -> Result<(std::net::Ipv4Addr, u16)> {
     anyhow::bail!("no STUN server resolved to IPv4")
 }
 
+// ---- Launch-time TTL caches -----------------------------------------------
+// Probe results are shared by every launch that goes through the same exit
+// link, so a short TTL lets repeated startups skip the network round-trips
+// entirely ("warm start"). The key includes the proxy username because
+// rotating-residential services (resi.eco, ...) bake the session id into the
+// user field -- changing session changes the key and the probe re-runs
+// naturally instead of serving a stale IP.
+
+const PROBE_TTL: Duration = Duration::from_secs(60);
+const PROBE_FAIL_TTL: Duration = Duration::from_secs(10);
+
+struct GeoCacheEntry {
+    result: Result<GeoInfo, String>,
+    at: Instant,
+}
+
+struct UdpCacheEntry {
+    ok: bool,
+    at: Instant,
+}
+
+fn geo_cache() -> &'static Mutex<HashMap<String, GeoCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, GeoCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn udp_cache() -> &'static Mutex<HashMap<String, UdpCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, UdpCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn proxy_kind_str(e: &ProxyEntry) -> &'static str {
+    match e.kind {
+        ProxyKind::Socks5 => "socks5",
+        ProxyKind::Http => "http",
+        ProxyKind::Https => "https",
+    }
+}
+
+/// Stable cache key for a probe result. No password in the key; the username
+/// field carries session info on rotating-residential services.
+pub fn probe_key(entry: Option<&ProxyEntry>) -> String {
+    match entry {
+        None => "direct".into(),
+        Some(e) => format!("{}://{}@{}:{}", proxy_kind_str(e), e.username, e.host, e.port),
+    }
+}
+
+/// Cached exit-geo lookup: a fresh (<60s) hit returns instantly, a miss probes
+/// the network and stores the result. Errors propagate so the caller keeps its
+/// existing fallback chain (cached snapshot / country tag / None).
+pub async fn geo_check_via_cached(
+    entry: Option<&ProxyEntry>,
+    provider_override: Option<String>,
+) -> Result<GeoInfo> {
+    let key = probe_key(entry);
+    {
+        let guard = geo_cache().lock().unwrap();
+        if let Some(c) = guard.get(&key) {
+            if c.at.elapsed() < if c.result.is_ok() { PROBE_TTL } else { PROBE_FAIL_TTL } {
+                return match &c.result {
+                    Ok(geo) => Ok(geo.clone()),
+                    Err(msg) => Err(anyhow::anyhow!("{msg}")),
+                };
+            }
+        }
+    }
+    match geo_check_via(entry, provider_override).await {
+        Ok(geo) => {
+            if let Ok(mut guard) = geo_cache().lock() {
+                guard.insert(key, GeoCacheEntry { result: Ok(geo.clone()), at: Instant::now() });
+            }
+            Ok(geo)
+        }
+        Err(e) => {
+            // Negative cache: remember the failure briefly so repeated
+            // launches skip the doomed round-trip and fall back to the
+            // cached snapshot / country tag path instantly.
+            let msg = format!("{e:#}");
+            if let Ok(mut guard) = geo_cache().lock() {
+                guard.insert(key, GeoCacheEntry { result: Err(msg.clone()), at: Instant::now() });
+            }
+            Err(anyhow::anyhow!("{msg}"))
+        }
+    }
+}
+
+/// Non-blocking read of a fresh successful exit-geo result for this link so a
+/// launch can skip the network probe entirely when a recent result is known.
+pub fn geo_cache_hit(entry: Option<&ProxyEntry>) -> Option<GeoInfo> {
+    let key = probe_key(entry);
+    let guard = geo_cache().lock().ok()?;
+    let c = guard.get(&key)?;
+    if c.at.elapsed() < PROBE_TTL {
+        c.result.clone().ok()
+    } else {
+        None
+    }
+}
+
+/// Cached UDP relay probe. Returns Some(true) when the relay answered (fresh),
+/// Some(false) when a recent probe proved it absent, and None only when the
+/// entry is not a SOCKS5 proxy. Failures are remembered briefly (negative
+/// cache) so a dead relay can't stall every launch with the full timeout.
+pub async fn probe_udp_cached(entry: &ProxyEntry) -> Option<bool> {
+    if !matches!(entry.kind, ProxyKind::Socks5) {
+        return None;
+    }
+    let key = probe_key(Some(entry));
+    {
+        let guard = udp_cache().lock().unwrap();
+        if let Some(c) = guard.get(&key) {
+            let ttl = if c.ok { PROBE_TTL } else { PROBE_FAIL_TTL };
+            if c.at.elapsed() < ttl {
+                return Some(c.ok);
+            }
+        }
+    }
+    match probe_udp(entry).await {
+        Ok(_ms) => {
+            if let Ok(mut guard) = udp_cache().lock() {
+                guard.insert(key, UdpCacheEntry { ok: true, at: Instant::now() });
+            }
+            Some(true)
+        }
+        Err(_e) => {
+            if let Ok(mut guard) = udp_cache().lock() {
+                guard.insert(key, UdpCacheEntry { ok: false, at: Instant::now() });
+            }
+            Some(false)
+        }
+    }
+}
+
 pub async fn probe_udp(entry: &ProxyEntry) -> Result<u128> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpStream, UdpSocket};
@@ -544,7 +690,7 @@ pub async fn probe_udp(entry: &ProxyEntry) -> Result<u128> {
     }
     let started = Instant::now();
     let mut tcp = timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(5),
         TcpStream::connect(format!("{}:{}", entry.host, entry.port)),
     )
     .await
@@ -624,7 +770,7 @@ pub async fn probe_udp(entry: &ProxyEntry) -> Result<u128> {
     udp.send(&pkt).await?;
 
     let mut buf = vec![0u8; 1500];
-    let n = timeout(Duration::from_secs(6), udp.recv(&mut buf))
+    let n = timeout(Duration::from_secs(4), udp.recv(&mut buf))
         .await
         .context("UDP reply timeout — proxy doesn't relay UDP")??;
     if n < 20 {
@@ -690,7 +836,7 @@ pub async fn geo_check_via(entry: Option<&ProxyEntry>, provider_override: Option
     };
 
     let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8));
+        .timeout(std::time::Duration::from_secs(5));
     if let Some(entry) = entry {
         let scheme = match entry.kind {
             ProxyKind::Socks5 => "socks5h", // DNS via proxy

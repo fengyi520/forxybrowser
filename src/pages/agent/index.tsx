@@ -1,0 +1,409 @@
+import { useEffect, useRef, useState } from "react";
+import { Breadcrumb, Button, Modal, Textarea } from "@proxyshard/shardx-ui-kit";
+import { cn } from "@proxyshard/shardx-ui-kit";
+import { Markdown } from "../../shared/ui/Markdown";
+import { useT } from "../../shared/i18n";
+import { useNav } from "../../shared/model/navigation";
+import {
+  AddIcon,
+  CloseIcon,
+  DeleteIcon,
+  EditIcon,
+  NavAgentIcon,
+  SparkleIcon,
+} from "../../shared/icons";
+import {
+  useAgent,
+  agentConfig,
+  type AgentConfig,
+  type AgentConfirmReq,
+  type AgentProgress,
+  type AgentSessionMeta,
+} from "../../entities/agent";
+
+/// Clickable starter questions shown when the chat is empty.
+const SUGGESTIONS = [
+  "Create a new browser window",
+  "How many browsers are running right now?",
+  "Stop all running browsers",
+  "What proxies do I have and what IP do they exit from?",
+  "Read the cookies of the first profile",
+  "Tell me about my fingerprint configuration",
+  "Install a Chrome extension",
+  "Create a sync group with two profiles",
+  "Export my fingerprint audit report",
+  "Create a daily schedule to run the cookies robot on my profiles",
+];
+
+export function AgentPage() {
+  const t = useT();
+  const {
+    messages,
+    busy,
+    error,
+    send,
+    reset,
+    pendingConfirm,
+    progress,
+    sessions,
+    activeSessionId,
+    loadSessions,
+    createSession,
+    selectSession,
+    renameSession,
+    deleteSession,
+  } = useAgent();
+  const setSection = useNav((s) => s.setSection);
+  const [input, setInput] = useState("");
+  const [cfg, setCfg] = useState<AgentConfig | null>(null);
+  const [renameTarget, setRenameTarget] = useState<AgentSessionMeta | null>(null);
+  const [renameName, setRenameName] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<AgentSessionMeta | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    agentConfig().then(setCfg).catch(() => setCfg(null));
+    void loadSessions();
+  }, [loadSessions]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages, busy, error]);
+
+  const submit = () => {
+    const text = input.trim();
+    if (!text || busy) return;
+    setInput("");
+    void send(text);
+  };
+
+  const needsSetup = cfg !== null && (!cfg.configured || !cfg.enabled);
+
+  const handleNew = () => {
+    void createSession(t("New chat"));
+  };
+
+  const openRename = (s: AgentSessionMeta) => {
+    setRenameName(s.name);
+    setRenameTarget(s);
+  };
+
+  const submitRename = () => {
+    if (!renameTarget) return;
+    const name = renameName.trim() || t("New chat");
+    void renameSession(renameTarget.id, name);
+    setRenameTarget(null);
+  };
+
+  return (
+    <div className="flex min-h-0 gap-3" style={{ height: "calc(100vh - var(--titlebar-h) - 3rem)" }}>
+      {/* ---- session sidebar (item 6: 多会话) ---- */}
+      <aside className="flex w-60 shrink-0 flex-col rounded-xl border border-stroke-soft-200 bg-bg-white-0">
+        <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-3">
+          <span className="text-label-xs text-text-soft-400">{t("Sessions")}</span>
+          <Button
+            variant="neutral"
+            mode="ghost"
+            size="2xsmall"
+            leftIcon={<AddIcon className="size-3.5" />}
+            onClick={handleNew}
+          >
+            {t("New")}
+          </Button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+          <button
+            className={cn(
+              "mb-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-label-sm transition-colors",
+              activeSessionId === null
+                ? "bg-primary-alpha-10 text-primary-base"
+                : "text-text-sub-600 hover:bg-bg-weak-50",
+            )}
+            onClick={() => void selectSession(null)}
+          >
+            <SparkleIcon className="size-3.5 shrink-0" />
+            <span className="truncate">{t("New chat")}</span>
+          </button>
+          {sessions.map((s) => (
+            <div
+              key={s.id}
+              className={cn(
+                "group mb-1 flex w-full items-center gap-1 rounded-lg px-1 text-left transition-colors",
+                activeSessionId === s.id ? "bg-primary-alpha-10" : "hover:bg-bg-weak-50",
+              )}
+            >
+              <button
+                className="flex min-w-0 flex-1 items-center gap-2 px-1.5 py-2"
+                onClick={() => void selectSession(s.id)}
+              >
+                <span
+                  className={cn(
+                    "truncate text-label-sm",
+                    activeSessionId === s.id ? "text-primary-base" : "text-text-sub-600",
+                  )}
+                >
+                  {s.name}
+                </span>
+              </button>
+              {s.scope && (
+                <span className="max-w-16 truncate rounded bg-bg-weak-50 px-1 py-0.5 text-label-2xs text-text-soft-400">
+                  {s.scope}
+                </span>
+              )}
+              <span className="text-label-2xs text-text-soft-300">{s.message_count}</span>
+              <div className="hidden items-center gap-0.5 group-hover:flex">
+                <button
+                  className="rounded p-1 text-text-soft-400 hover:bg-bg-weak-50 hover:text-text-strong-950"
+                  title={t("Rename")}
+                  onClick={() => openRename(s)}
+                >
+                  <EditIcon className="size-3" />
+                </button>
+                <button
+                  className="rounded p-1 text-text-soft-400 hover:bg-error-alpha-10 hover:text-error-600"
+                  title={t("Delete")}
+                  onClick={() => setDeleteTarget(s)}
+                >
+                  <DeleteIcon className="size-3" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </aside>
+
+      {/* ---- main chat ---- */}
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <Breadcrumb items={[{ label: t("Workspace") }, { label: t("Agent") }]} />
+          <div className="flex items-center gap-2">
+            {cfg?.model ? (
+              <span className="text-label-xs text-text-soft-400">{cfg.model}</span>
+            ) : null}
+            {messages.length > 0 && (
+              <Button variant="neutral" mode="ghost" size="2xsmall" leftIcon={<DeleteIcon className="size-3.5" />} onClick={reset}>
+                {t("Clear chat")}
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {needsSetup && (
+          <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-stroke-soft-200 bg-bg-white-0 px-4 py-3">
+            <div className="flex flex-col gap-0.5">
+              <span className="text-label-xs text-text-strong-950">
+                {cfg?.enabled
+                  ? t("AI assistant is not configured yet.")
+                  : t("AI assistant is disabled.")}
+              </span>
+              <span className="text-paragraph-xs text-text-soft-400">
+                {t("Set an upstream model in Settings → AI Gateway to start chatting.")}
+              </span>
+            </div>
+            <Button variant="primary" size="small" onClick={() => setSection("settings")}>
+              {t("Go to Settings")}
+            </Button>
+          </div>
+        )}
+
+        {error && (
+          <div className="mb-3 flex items-start justify-between gap-2 whitespace-pre-wrap rounded-xl border border-stroke-soft-200 bg-bg-white-0 px-4 py-3 text-paragraph-xs text-error-600">
+            <span>{error}</span>
+            <button
+              className="mt-0.5 shrink-0 rounded text-text-soft-400 hover:text-text-strong-950"
+              onClick={() => useAgent.setState({ error: null })}
+            >
+              <CloseIcon className="size-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto pr-1">
+          {messages.length === 0 && !busy ? (
+            <div className="flex h-full flex-col items-center justify-center gap-4">
+              <div className="grid size-12 place-items-center rounded-2xl bg-primary-alpha-10 text-primary-base">
+                <NavAgentIcon className="size-6" />
+              </div>
+              <p className="m-0 text-paragraph-sm text-text-soft-400">
+                {t("Ask me anything about your fingerprint browser — running windows, profiles, proxies or cookies.")}
+              </p>
+              <div className="flex max-w-2xl flex-wrap justify-center gap-2">
+                {SUGGESTIONS.map((s) => (
+                  <button
+                    key={s}
+                    className="cursor-pointer rounded-full border border-stroke-soft-200 px-3 py-1.5 text-label-xs text-text-sub-600 transition-colors hover:bg-bg-weak-50 hover:text-text-strong-950"
+                    onClick={() => setInput(t(s))}
+                  >
+                    {t(s)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3 py-2">
+              {messages.map((m, i) => (
+                <div key={i} className={cn("flex", m.role === "user" ? "justify-end" : "justify-start")}>
+                    {m.role === "user" ? (
+                      <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-primary-base px-4 py-2.5 text-paragraph-sm leading-relaxed text-white">
+                        {m.content}
+                      </div>
+                    ) : (
+                      <div className="max-w-[80%] rounded-2xl rounded-bl-sm border border-stroke-soft-200 bg-bg-white-0 px-4 py-2.5 text-paragraph-sm leading-relaxed text-text-strong-950">
+                        {m.content ? <Markdown>{m.content}</Markdown> : null}
+                      </div>
+                    )}
+                </div>
+              ))}
+              {busy && messages[messages.length - 1]?.role === "assistant" && messages[messages.length - 1]?.content === "" && (
+                <div className="flex justify-start">
+                  <div className="flex items-center gap-1.5 rounded-2xl rounded-bl-sm border border-stroke-soft-200 bg-bg-white-0 px-4 py-3">
+                    <span className="size-1.5 animate-pulse rounded-full bg-text-soft-400" />
+                    <span className="size-1.5 animate-pulse rounded-full bg-text-soft-400 [animation-delay:150ms]" />
+                    <span className="size-1.5 animate-pulse rounded-full bg-text-soft-400 [animation-delay:300ms]" />
+                    <span className="ml-1 text-label-xs text-text-soft-400">
+                      {progress ? progressLabel(t, progress) : t("Thinking…")}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-end gap-2 border-t border-stroke-soft-200 pt-3">
+          <Textarea
+            rows={2}
+            wrapperClassName="flex-1"
+            placeholder={t("Ask about running windows, profiles, proxies or cookies…")}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+          />
+          <Button
+            variant="primary"
+            size="medium"
+            leftIcon={<SparkleIcon className="size-4" />}
+            isLoading={busy}
+            disabled={!input.trim() || busy}
+            onClick={submit}
+          >
+            {busy ? t("Thinking…") : t("Send")}
+          </Button>
+        </div>
+      </div>
+
+      {pendingConfirm && <AgentConfirmDialog req={pendingConfirm} />}
+
+      {renameTarget && (
+        <Modal
+          open
+          title={t("Rename session")}
+          maxWidthClassName="max-w-sm"
+          onClose={() => setRenameTarget(null)}
+          footer={
+            <div className="flex justify-end gap-2">
+              <Button variant="neutral" mode="stroke" size="small" onClick={() => setRenameTarget(null)}>
+                {t("Cancel")}
+              </Button>
+              <Button variant="primary" size="small" onClick={submitRename}>
+                {t("Save")}
+              </Button>
+            </div>
+          }
+        >
+          <label className="mb-1 block text-label-xs text-text-soft-400">{t("Session name")}</label>
+          <input
+            className="w-full rounded-lg border border-stroke-soft-200 bg-bg-white-0 px-3 py-2 text-paragraph-sm text-text-strong-950 outline-none focus:border-primary-base"
+            value={renameName}
+            autoFocus
+            onChange={(e) => setRenameName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") submitRename();
+              if (e.key === "Escape") setRenameTarget(null);
+            }}
+          />
+        </Modal>
+      )}
+
+      {deleteTarget && (
+        <Modal
+          open
+          title={t("Delete session")}
+          maxWidthClassName="max-w-sm"
+          onClose={() => setDeleteTarget(null)}
+          footer={
+            <div className="flex justify-end gap-2">
+              <Button variant="neutral" mode="stroke" size="small" onClick={() => setDeleteTarget(null)}>
+                {t("Cancel")}
+              </Button>
+              <Button
+                variant="error"
+                size="small"
+                onClick={() => {
+                  void deleteSession(deleteTarget.id);
+                  setDeleteTarget(null);
+                }}
+              >
+                {t("Delete")}
+              </Button>
+            </div>
+          }
+        >
+          <p className="m-0 text-paragraph-sm text-text-sub-600">
+            {t("Delete session {name} and its history? This cannot be undone.", { name: deleteTarget.name })}
+          </p>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+/** Turn a streamed tool-loop progress event into a short localized label:
+ *  "正在执行 list_extensions…" while running, "已完成 …" on done, the round
+ *  counter ("第 1/12 轮") between rounds. Falls back to the raw text. */
+function progressLabel(
+  t: (key: string, vars?: Record<string, string | number>) => string,
+  p: AgentProgress,
+): string {
+  const tool = p.tool ?? "";
+  if (p.status === "running") return t("Running {tool}…", { tool });
+  if (p.status === "done") return t("Done {tool}", { tool });
+  if (p.status === "error") return t("Failed on {tool}", { tool });
+  const m = p.text.match(/round (\d+)\/(\d+)/);
+  return m ? t("Round {x} of {y}", { x: m[1], y: m[2] }) : p.text;
+}
+
+function AgentConfirmDialog({ req }: { req: AgentConfirmReq }) {
+  const t = useT();
+  return (
+    <Modal
+      open
+      title={t("Confirm action")}
+      maxWidthClassName="max-w-md"
+      onClose={() => req.resolve(false)}
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button variant="neutral" mode="stroke" size="small" onClick={() => req.resolve(false)}>
+            {t("Cancel")}
+          </Button>
+          <Button
+            variant={req.danger ? "error" : "primary"}
+            mode="filled"
+            size="small"
+            onClick={() => req.resolve(true)}
+          >
+            {t("Confirm")}
+          </Button>
+        </div>
+      }
+    >
+      <p className="m-0 text-paragraph-sm text-text-sub-600">{req.message}</p>
+    </Modal>
+  );
+}

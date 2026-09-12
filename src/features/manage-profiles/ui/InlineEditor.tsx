@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Button, SegmentControl, Textarea } from "@proxyshard/shardx-ui-kit";
+import { Button, Input, SegmentControl, Textarea } from "@proxyshard/shardx-ui-kit";
 import { useT } from "../../../shared/i18n";
 import { toast } from "../../../shared/lib/toast";
 import { Field } from "../../../shared/ui/Field";
@@ -18,9 +18,10 @@ import {
   AUTO_TZ, TIMEZONES, LOCALES,
   MEMORY_OPTIONS, CPU_OPTIONS, MEDIA_COUNT_OPTIONS, OS_OPTIONS,
 } from "../../../shared/constants";
-import type { ProfileForm, GeoMode, WebRtcMode } from "../../../entities/profile";
+import type { ProfileForm, GeoMode, WebRtcMode, ProfileNetworkMode, ProfileUpstreamProxy } from "../../../entities/profile";
 import type { FingerprintEntry } from "../../../entities/fingerprint";
 import { fingerprintNew } from "../../../entities/fingerprint";
+import { parseUpstreamString } from "../../../entities/proxy";
 import type { ProxyEntry } from "../../../entities/proxy";
 import { enrichPicksForPreset, fromStored } from "../../../entities/profile";
 
@@ -31,6 +32,12 @@ function SectionHeading({ children }: { children: React.ReactNode }) {
     </div>
   );
 }
+
+/// Render a structured upstream endpoint as a paste-able proxy line.
+const proxyToLine = (up: ProfileUpstreamProxy) =>
+  up.username
+    ? `${up.kind}://${up.username}:${up.password}@${up.host}:${up.port}`
+    : `${up.kind}://${up.host}:${up.port}`;
 
 export function InlineEditor({
   draft, setDraft, proxies, fingerprints, onSave, onCancel, embedded,
@@ -66,6 +73,8 @@ export function InlineEditor({
         engine_id: f.engine_id,
         color: f.color,
         extensions: f.extensions,
+        network: f.network,
+        network_proxy: f.network_proxy,
       });
       toast.ok(t("Randomized a fresh fingerprint"));
     } catch (e) {
@@ -76,6 +85,36 @@ export function InlineEditor({
   };
 
   const u = <K extends keyof ProfileForm>(k: K, v: ProfileForm[K]) => setDraft({ ...f, [k]: v });
+
+  // Profile-level custom network proxy: one paste-able line <-> structured
+  // UpstreamProxy. Parsed on each keystroke with the same parser Settings uses.
+  const [customLine, setCustomLine] = useState<string>(() =>
+    f.network === "custom" && f.network_proxy ? proxyToLine(f.network_proxy) : "",
+  );
+  const [customErr, setCustomErr] = useState<string | null>(null);
+  useEffect(() => {
+    // Sync only when the mode *enters* custom — typing updates f.network_proxy
+    // and must not reset the input text.
+    if (f.network === "custom") {
+      setCustomLine(f.network_proxy ? proxyToLine(f.network_proxy) : "");
+      setCustomErr(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [f.network]);
+
+  const onCustomLine = (line: string) => {
+    setCustomLine(line);
+    const up = parseUpstreamString(line);
+    setCustomErr(
+      up ? null : line.trim() ? t("Not a proxy line — host:port or scheme://user:pass@host:port") : null,
+    );
+    u("network_proxy", up);
+  };
+  const setNetworkMode = (m: ProfileNetworkMode) => {
+    u("network", m);
+    // Keep the hint honest when leaving custom.
+    if (m !== "custom") setCustomErr(null);
+  };
 
   // OS filter init from bound fingerprint's platform; new profile uses host OS.
   const currentFp = fingerprints.find((x) => x.id === f.gpu_preset_id);
@@ -219,6 +258,48 @@ export function InlineEditor({
               onChange={(id) => u("proxy_id", id)}
             />
           </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-label-base font-medium text-text-strong-900">{t("Network environment")}</span>
+            <CSSelect
+              value={f.network}
+              onChange={(v) => setNetworkMode(v as ProfileNetworkMode)}
+              options={[
+                { value: "global", label: t("Follow global (Settings)") },
+                { value: "direct", label: t("Local network (direct)") },
+                { value: "system", label: t("System proxy") },
+                { value: "custom", label: t("Custom proxy") },
+              ]}
+            />
+          </label>
+          {f.network === "system" && (
+            <p className="m-0 -mt-1 text-paragraph-xs text-text-soft-400">
+              {t("The OS proxy is detected at launch and becomes this window's network environment.")}
+            </p>
+          )}
+          {f.network === "custom" && (
+            <div className="-mt-1 flex flex-col gap-1">
+              <Input
+                inputSize="small"
+                className="mono"
+                value={customLine}
+                onChange={(e) => onCustomLine(e.target.value)}
+                placeholder="socks5://user:pass@host:port"
+              />
+              {customErr ? (
+                <span className="text-paragraph-xs text-error-base">{customErr}</span>
+              ) : f.network_proxy ? (
+                <span className="mono text-paragraph-xs text-text-sub-600">
+                  {f.network_proxy.kind.toUpperCase()} {f.network_proxy.host}:{f.network_proxy.port}
+                  {f.network_proxy.username ? ` · ${f.network_proxy.username}` : ""}
+                </span>
+              ) : (
+                <span className="text-paragraph-xs text-text-soft-400">
+                  {t("No custom proxy set — falls back to the global custom proxy at launch.")}
+                </span>
+              )}
+            </div>
+          )}
 
           <label className="flex flex-col gap-1">
             <span className="text-label-base font-medium text-text-strong-900">Engine</span>

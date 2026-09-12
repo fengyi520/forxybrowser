@@ -35,6 +35,7 @@ mod control;
 mod geo;
 mod host;
 mod profile;
+pub mod profile_icon;
 mod proxy;
 mod randomize;
 mod runtime;

@@ -105,6 +105,15 @@ export type FingerprintCheck = {
   webrtc?: {
     supported?: boolean;
     candidates?: string[];
+    parsed?: Array<{
+      raw?: string;
+      type?: string;
+      protocol?: string;
+      address?: string;
+      port?: number;
+    }>;
+    /** Public srflx/prflx IPs exposed in ICE candidates (host-IP leak surface). */
+    publicIps?: string[];
     timeout?: boolean;
     error?: string;
   } | null;  [k: string]: unknown;

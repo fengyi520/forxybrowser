@@ -231,6 +231,18 @@ async fn browser_call(profile_id: &str, method: &str, params: Value) -> Result<V
     raw_call(&mut st, None, method, params).await
 }
 
+/// Open a URL in a new tab (browser-level `Target.createTarget`) and return
+/// the new target id. Used by the AI agent's sync-windows matrix tool.
+pub async fn open_tab(profile_id: &str, url: &str) -> Result<Value> {
+    let res = browser_call(
+        profile_id,
+        "Target.createTarget",
+        json!({ "url": url, "newWindow": false }),
+    )
+    .await?;
+    Ok(res.pointer("/result/targetId").cloned().unwrap_or(Value::Null))
+}
+
 /// Run a command on the first page target (attaches per call).
 /// Exposed for the cookies robot (Network.setBlockedURLs, Input.dispatch*).
 pub async fn page_command(profile_id: &str, method: &str, params: Value) -> Result<Value> {
@@ -341,4 +353,252 @@ pub async fn network_delete_cookies(
 pub async fn network_clear_cookies(profile_id: &str) -> Result<()> {
     browser_call(profile_id, "Network.clearBrowserCookies", json!({})).await?;
     Ok(())
+}
+
+// ---- page automation primitives (agent) ----
+
+/// List every page tab of a running profile (target id, url, title).
+pub async fn list_tabs(profile_id: &str) -> Result<Value> {
+    let res = browser_call(profile_id, "Target.getTargets", json!({})).await?;
+    let infos = res.pointer("/result/targetInfos").cloned().unwrap_or(json!([]));
+    let tabs: Vec<Value> = infos
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|t| t.get("type").and_then(|x| x.as_str()) == Some("page"))
+                .map(|t| {
+                    json!({
+                        "target_id": t.get("targetId").and_then(|v| v.as_str()).unwrap_or(""),
+                        "url": t.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                        "title": t.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({ "tabs": tabs, "count": tabs.len() }))
+}
+
+/// Attach to a specific page target instead of the first one.
+async fn attach_target(profile_id: &str, target_id: &str) -> Result<Attached> {
+    let cdp = Tracker::shared()
+        .cdp(profile_id)
+        .ok_or_else(|| anyhow!("profile {profile_id} is not running with CDP — start it first"))?;
+    let (ws, _) = tokio_tungstenite::connect_async(&cdp.web_socket_debugger_url)
+        .await
+        .context("connect to browser CDP")?;
+    let mut st = Attached { ws, session: String::new(), next_id: 1 };
+    let attached = raw_call(
+        &mut st,
+        None,
+        "Target.attachToTarget",
+        json!({ "targetId": target_id, "flatten": true }),
+    )
+    .await?;
+    st.session = attached
+        .pointer("/result/sessionId")
+        .and_then(|s| s.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if st.session.is_empty() {
+        return Err(anyhow!("attach returned no sessionId"));
+    }
+    Ok(st)
+}
+
+/// Activate (focus) a tab by target id — the target that page tools attach to.
+pub async fn switch_tab(profile_id: &str, target_id: &str) -> Result<Value> {
+    let res = browser_call(
+        profile_id,
+        "Target.activateTarget",
+        json!({ "targetId": target_id }),
+    )
+    .await?;
+    if let Some(err) = res.get("error") {
+        return Err(anyhow!("switch_tab: {err}"));
+    }
+    // Re-attach so subsequent page tools talk to this tab.
+    let _ = attach_target(profile_id, target_id).await?;
+    Ok(json!({ "switched": true, "target_id": target_id }))
+}
+
+/// Close a tab by target id; returns the remaining tab count.
+pub async fn close_tab(profile_id: &str, target_id: &str) -> Result<Value> {
+    let res = browser_call(
+        profile_id,
+        "Target.closeTarget",
+        json!({ "targetId": target_id }),
+    )
+    .await?;
+    if res.pointer("/result/success").and_then(|v| v.as_bool()) == Some(false) {
+        return Err(anyhow!("close_tab failed for target {target_id}"));
+    }
+    list_tabs(profile_id).await
+}
+
+/// Poll until a selector matches (or disappears), with a per-attempt check.
+/// `state` ∈ visible | hidden | present | absent.
+pub async fn wait_for_element(
+    profile_id: &str,
+    selector: &str,
+    state: &str,
+    timeout_ms: u64,
+) -> Result<Value> {
+    if timeout_ms == 0 {
+        return Err(anyhow!("timeout_ms must be > 0"));
+    }
+    let expr = format!(
+        r#"(() => {{
+            const el = document.querySelector({sel});
+            const visible = !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+            return {{ present: !!el, visible }};
+        }})()"#,
+        sel = json!(selector)
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut last: Value = json!(null);
+    loop {
+        last = evaluate(profile_id, &expr).await?;
+        let present = last.get("present").and_then(|v| v.as_bool()).unwrap_or(false);
+        let visible = last.get("visible").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ok = match state {
+            "visible" => present && visible,
+            "hidden" => present && !visible,
+            "present" => present,
+            "absent" => !present,
+            _ => return Err(anyhow!("state must be visible|hidden|present|absent")),
+        };
+        if ok {
+            return Ok(json!({ "ok": true, "state": state, "selector": selector, "detail": last }));
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    Ok(json!({ "ok": false, "state": state, "selector": selector, "detail": last }))
+}
+
+/// Scroll the page. `amount` in px (negative = up); `to` ∈ top|bottom overrides.
+pub async fn scroll(profile_id: &str, amount: i64, to: &str) -> Result<Value> {
+    let expr = match to {
+        "top" => "window.scrollTo({ top: 0, behavior: 'auto' }); true".to_string(),
+        "bottom" => "window.scrollTo({ top: document.body.scrollHeight, behavior: 'auto' }); true".to_string(),
+        _ => format!("window.scrollBy({{ top: {amount}, behavior: 'auto' }}); true"),
+    };
+    let v = evaluate(profile_id, &expr).await?;
+    Ok(json!({
+        "scrolled": v.as_bool().unwrap_or(false),
+        "amount": amount,
+        "to": if to.is_empty() { "delta" } else { to },
+    }))
+}
+
+/// Extract a table (or first matching table) into rows. format=json returns an
+/// array of objects keyed by header; csv returns a CSV string with a header row.
+pub async fn extract_table(profile_id: &str, selector: &str, format: &str) -> Result<Value> {
+    let expr = format!(
+        r#"(() => {{
+            const table = document.querySelector({sel}) || document.querySelector('table');
+            if (!table) return {{ ok: false, error: 'no table found' }};
+            const rows = Array.from(table.querySelectorAll('tr'));
+            const headers = Array.from(rows[0]?.querySelectorAll('th,td') || [])
+                .map(c => (c.innerText||'').trim());
+            const data = rows.slice(1).map(r =>
+                Array.from(r.querySelectorAll('td,th')).map(c => (c.innerText||'').trim())
+            ).filter(r => r.length);
+            return {{ ok: true, headers, rows: data }};
+        }})()"#,
+        sel = json!(selector)
+    );
+    let v = evaluate(profile_id, &expr).await?;
+    if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+        let msg = v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("table extraction failed")
+            .to_string();
+        return Err(anyhow!(msg));
+    }
+    let headers: Vec<String> = v
+        .get("headers")
+        .and_then(|h| h.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let rows = v.get("rows").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    let out = if format == "csv" {
+        let mut csv = String::new();
+        csv.push_str(&headers.join(","));
+        csv.push('\n');
+        for r in &rows {
+            let cells: Vec<String> = r
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|c| {
+                            let s = c.as_str().unwrap_or("").to_string();
+                            if s.contains(',') || s.contains('"') || s.contains('\n') {
+                                format!("\"{}\"", s.replace('"', "\"\""))
+                            } else {
+                                s
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            csv.push_str(&cells.join(","));
+            csv.push('\n');
+        }
+        json!({ "format": "csv", "rows": rows.len(), "csv": csv })
+    } else {
+        let objects: Vec<Value> = rows
+            .iter()
+            .filter_map(|r| r.as_array())
+            .map(|r| {
+                let mut obj = serde_json::Map::new();
+                for (i, h) in headers.iter().enumerate() {
+                    let cell = r.get(i).cloned().unwrap_or(json!(""));
+                    let key = if h.is_empty() { format!("col_{}", i + 1) } else { h.clone() };
+                    obj.insert(key, cell);
+                }
+                json!(obj)
+            })
+            .collect();
+        json!({ "format": "json", "rows": objects.len(), "data": objects })
+    };
+    Ok(out)
+}
+
+/// Handle a currently-open JavaScript dialog (alert/confirm/prompt/beforeunload).
+/// Enables Page events, waits briefly for a dialog, then accepts/dismisses it.
+pub async fn handle_dialog(profile_id: &str, accept: bool, prompt_text: &str) -> Result<Value> {
+    let mut st = attach(profile_id).await?;
+    let _ = page_call(&mut st, "Page.enable", json!({})).await;
+    // Wait up to 2s for Page.javascriptDialogOpening.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut dialog = Value::Null;
+    loop {
+        let msg = tokio::time::timeout_at(deadline, st.ws.next())
+            .await
+            .map_err(|_| anyhow!("no dialog appeared within 2s"))?;
+        let msg = msg.ok_or_else(|| anyhow!("CDP socket closed"))??;
+        let Message::Text(text) = msg else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+        if v.get("method").and_then(|m| m.as_str()) == Some("Page.javascriptDialogOpening") {
+            dialog = v.get("params").cloned().unwrap_or(Value::Null);
+            break;
+        }
+    }
+    let message = dialog
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_string();
+    let kind = dialog.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let mut params = json!({ "accept": accept });
+    if accept && !prompt_text.is_empty() {
+        params["promptText"] = json!(prompt_text);
+    }
+    page_call(&mut st, "Page.handleJavaScriptDialog", params).await?;
+    Ok(json!({ "handled": true, "type": kind, "message": message, "accept": accept }))
 }

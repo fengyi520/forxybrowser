@@ -5,10 +5,15 @@ import { FirstRunGate } from "../widgets/FirstRunGate/FirstRunGate";
 import { ToastHost } from "../widgets/ToastHost/ToastHost";
 import { ConfirmHost } from "../widgets/ConfirmHost/ConfirmHost";
 import { HelperWatcher } from "../widgets/HelperWatcher";
+import { AgentPage } from "../pages/agent";
 import { BrowsersPage } from "../pages/browsers";
+import { AccountsPage } from "../pages/accounts";
+import { ScriptsPage } from "../pages/scripts";
 import { ProxiesPage } from "../pages/proxies";
+import { ProxyPoolPage } from "../pages/proxy-pool";
 import { SyncPage } from "../pages/sync";
 import { FingerprintsPage } from "../pages/fingerprints";
+import { FingerprintTemplatesPage } from "../pages/fingerprint-templates";
 import { FingerprintCheckPage } from "../pages/fingerprint-check";
 import { ExtensionsPage } from "../pages/extensions";
 import { EnginesPage } from "../pages/engines";
@@ -38,10 +43,15 @@ export function App() {
         >
           <Sidebar />
           <main className="overflow-y-auto px-7 py-6">
+            {section === "agent" && <AgentPage />}
             {section === "browsers" && <BrowsersPage />}
+            {section === "accounts" && <AccountsPage />}
+            {section === "scripts" && <ScriptsPage />}
             {section === "proxies" && <ProxiesPage />}
+            {section === "proxy-pool" && <ProxyPoolPage />}
             {section === "sync" && <SyncPage />}
             {section === "fingerprints" && <FingerprintsPage />}
+            {section === "fingerprint-templates" && <FingerprintTemplatesPage />}
             {section === "fingerprint-check" && <FingerprintCheckPage />}
             {section === "engines" && <EnginesPage />}
             {section === "extensions" && <ExtensionsPage />}

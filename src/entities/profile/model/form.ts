@@ -12,6 +12,9 @@ export const defaultForm = (): ProfileForm => ({
   engine_id: null,
   color: "",
   extensions: [],
+  /// Follow the global Settings → Network environment by default.
+  network: "global",
+  network_proxy: null,
 
   // Empty until snapped to gpusForOs[0] by useEffect.
   gpu_preset_id: "",
@@ -56,6 +59,10 @@ export function fromStored(stored: any): ProfileForm {
   f.notes = stored?.notes ?? "";
   f.color = stored?._meta?.color ?? "";
   f.extensions = Array.isArray(stored?._meta?.extensions) ? stored._meta.extensions : [];
+  const net = stored?._meta?.network;
+  f.network = net === "direct" || net === "system" || net === "custom" ? net : "global";
+  const np = stored?._meta?.network_proxy;
+  f.network_proxy = np && typeof np?.host === "string" ? np : null;
   // Empty for legacy profiles; snapped by useEffect.
   f.gpu_preset_id = stored?._meta?.gpu_preset_id ?? "";
   f.user_agent = stored?.navigator?.user_agent ?? f.user_agent;
@@ -106,6 +113,9 @@ export function toStored(f: ProfileForm, lib: FingerprintEntry | null): any {
     // Absent, not empty: that is what "derive it" means on disk.
     ...(f.color ? { color: f.color } : {}),
     extensions: f.extensions,
+    // Absent = follow the global Settings → Network environment.
+    ...(f.network !== "global" ? { network: f.network } : {}),
+    ...(f.network_proxy ? { network_proxy: f.network_proxy } : {}),
   };
   base.name = f.name || "untitled";
   base.notes = f.notes;

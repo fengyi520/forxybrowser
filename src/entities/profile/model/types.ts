@@ -2,6 +2,18 @@ export type NoiseMode = "real" | "auto";
 export type WebRtcMode = "auto" | "tcp_only" | "block";
 export type GeoMode = "auto" | "manual";
 
+/** Profile-level network environment pick. "global" = follow Settings. */
+export type ProfileNetworkMode = "global" | "direct" | "system" | "custom";
+
+/// Custom upstream endpoint shape (mirrors the Rust UpstreamProxy JSON).
+export type ProfileUpstreamProxy = {
+  kind: string;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+};
+
 export type ProfileMeta = {
   id: string;
   name: string;
@@ -21,6 +33,11 @@ export type ProfileMeta = {
   extensions: string[];
   /// Short quick-start code; lets automation start a profile without its id.
   quick_code: string | null;
+  /// Profile-level network environment: "direct" | "system" | "custom";
+  /// null/absent = follow the global Settings -> Network environment.
+  network: "direct" | "system" | "custom" | null;
+  /// Custom upstream endpoint, used when `network === "custom"`.
+  network_proxy: ProfileUpstreamProxy | null;
 };
 
 export type ProfileForm = {
@@ -34,6 +51,10 @@ export type ProfileForm = {
   color: string;
   /// Extension ids from the library.
   extensions: string[];
+  /// Profile-level network environment. "global" = follow Settings (default).
+  network: ProfileNetworkMode;
+  /// Custom upstream endpoint, used when `network === "custom"`.
+  network_proxy: ProfileUpstreamProxy | null;
 
   gpu_preset_id: string;
   user_agent: string;

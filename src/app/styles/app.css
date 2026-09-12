@@ -152,3 +152,142 @@
     display: none;
   }
 }
+
+
+/* ===== AI assistant Markdown body ===== */
+.md-body {
+  font-size: 0.8125rem;
+  line-height: 1.65;
+  word-break: break-word;
+}
+.md-body > :first-child { margin-top: 0; }
+.md-body > :last-child { margin-bottom: 0; }
+.md-body p { margin: 0.5em 0; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4, .md-body h5, .md-body h6 {
+  margin: 0.9em 0 0.4em;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--color-text-strong-950);
+}
+.md-body h1 { font-size: 1.15rem; }
+.md-body h2 { font-size: 1.05rem; }
+.md-body h3 { font-size: 0.95rem; }
+.md-body ul, .md-body ol { margin: 0.5em 0; padding-left: 1.35em; }
+.md-body li { margin: 0.22em 0; }
+.md-body li::marker { color: var(--color-text-soft-400); }
+.md-body a { color: var(--color-primary-base); text-decoration: underline; text-underline-offset: 2px; }
+.md-body blockquote {
+  margin: 0.6em 0;
+  padding: 0.15em 0.85em;
+  border-left: 3px solid var(--color-stroke-soft-200);
+  color: var(--color-text-soft-400);
+}
+.md-body hr { margin: 0.9em 0; border: 0; border-top: 1px solid var(--color-stroke-soft-200); }
+.md-body table { border-collapse: collapse; margin: 0.7em 0; width: 100%; font-size: 0.75rem; }
+.md-body th, .md-body td { border: 1px solid var(--color-stroke-soft-200); padding: 0.35em 0.6em; text-align: left; }
+.md-body th { background: var(--color-bg-weak-50); font-weight: 600; }
+.md-body tr:nth-child(even) td { background: color-mix(in srgb, var(--color-bg-weak-50) 55%, transparent); }
+.md-body img { max-width: 100%; border-radius: 8px; }
+.md-body input[type=checkbox] { margin-right: 0.35em; accent-color: var(--color-primary-base); }
+.md-code-inline {
+  padding: 0.12em 0.4em;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-text-strong-950) 8%, transparent);
+  font-family: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, monospace;
+  font-size: 0.8em;
+}
+.md-codeblock {
+  margin: 0.6em 0;
+  overflow: hidden;
+  border: 1px solid var(--color-stroke-soft-200);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-bg-weak-50) 60%, var(--color-bg-white-0));
+}
+.md-codeblock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 4px 12px;
+  border-bottom: 1px solid var(--color-stroke-soft-200);
+  background: var(--color-bg-weak-50);
+}
+.md-codeblock-lang {
+  font-family: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, monospace;
+  font-size: 0.6875rem;
+  color: var(--color-text-soft-400);
+  text-transform: lowercase;
+}
+.md-codeblock-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  border-radius: 6px;
+  padding: 3px 8px;
+  background: transparent;
+  color: var(--color-text-soft-400);
+  font-size: 0.6875rem;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.md-codeblock-copy:hover { background: var(--color-bg-white-0); color: var(--color-text-strong-950); }
+.md-codeblock > pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.55;
+}
+.md-codeblock > pre code { font-family: inherit; }
+
+/* Account pool table columns: check · platform · account · profile · proxy · status · cookie · registered · actions */
+.a-cols {
+  display: grid;
+  gap: 10px;
+  padding: 10px 16px;
+  align-items: center;
+  grid-template-columns:
+    28px minmax(100px, 0.7fr) minmax(150px, 1.4fr) minmax(120px, 1fr)
+    minmax(110px, 0.9fr) 100px 112px 104px minmax(150px, auto);
+}
+@media (max-width: 1366px) {
+  .a-cols {
+    grid-template-columns:
+      28px minmax(86px, 0.7fr) minmax(130px, 1.4fr) minmax(100px, 1fr)
+      minmax(96px, 0.9fr) 92px 104px 96px minmax(140px, auto);
+  }
+}
+
+/* Proxy pool table columns: pool · strategy · members · failure rotation · actions */
+.pool-cols {
+  display: grid;
+  gap: 10px;
+  padding: 10px 16px;
+  align-items: center;
+  grid-template-columns:
+    minmax(200px, 1.5fr) minmax(120px, 0.9fr) minmax(180px, 1.2fr) minmax(110px, 0.8fr) minmax(160px, auto);
+}
+@media (max-width: 1366px) {
+  .pool-cols {
+    grid-template-columns:
+      minmax(160px, 1.4fr) minmax(104px, 0.9fr) minmax(150px, 1.2fr) minmax(96px, 0.8fr) minmax(140px, auto);
+  }
+}
+
+/* Script engine table columns: name · steps · runs · last run · actions */
+.sc-cols {
+  display: grid;
+  gap: 10px;
+  padding: 10px 16px;
+  align-items: center;
+  grid-template-columns:
+    minmax(220px, 1.6fr) 76px 90px minmax(150px, 1fr) minmax(190px, auto);
+}
+@media (max-width: 1366px) {
+  .sc-cols {
+    grid-template-columns:
+      minmax(170px, 1.5fr) 64px 80px minmax(130px, 1fr) minmax(150px, auto);
+  }
+}

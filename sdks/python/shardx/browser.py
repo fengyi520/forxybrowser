@@ -25,6 +25,7 @@ from typing import Optional
 from .auto_resolve import has_auto_fields, resolve_auto_fields
 from .geo import GeoInfo, geo_check_via
 from .profile import Profile, user_data_dir as _user_data_dir
+from .profile_icon import ensure_icon
 from .proxy import ParsedProxy, parse_proxy, probe_udp
 from .runtime import Runtime, apply_engine_version
 from .screen import apply_screen_strategy, default_mode_for
@@ -117,6 +118,8 @@ class Browser:
         screen_mode: Optional[str] = None,     # "profile" | "cap_to_host" | "use_host"
         probe_timeout: float = 6.0,
         user_data_dir: Optional[str | Path] = None,
+        color: Optional[str] = None,               # per-profile accent (hex like "#e5484d"); derived from the name when None
+        icon: Optional[str | Path] = None,         # explicit icon PNG; overrides generated badge
     ) -> BrowserSession:
         # Auto-install on first use (high-level ShardX.launch already does
         # this; the call is here too so low-level Browser.launch users
@@ -139,7 +142,10 @@ class Browser:
         udp_ok = proxy_udp_ms is not None
         quic_enabled = quic if quic is not None else (parsed is not None and udp_ok)
         webrtc_mode = webrtc
-        if webrtc_mode == "auto" and parsed is not None and not udp_ok:
+        if webrtc_mode == "auto" and parsed is not None:
+            # auto + proxy: never trust the SOCKS5 UDP relay for WebRTC — when
+            # the relay stalls Chromium falls back to direct UDP and leaks the
+            # host's real public IP into ICE candidates. Pin to TCP-only.
             webrtc_mode = "tcp_only"
 
         # ---- profile + udd ---------------------------------------------
@@ -165,6 +171,31 @@ class Browser:
             f"--user-data-dir={udd}",
             "--no-first-run",
         ]
+        # Per-profile window icon -- same badging as the desktop launcher
+        # (`--shardx-profile-icon` / `--shardx-profile-pill-color`), so SDK
+        # windows carry the profile's colour instead of a blank tab icon.
+        try:
+            if icon:
+                icon_path = Path(icon)
+            else:
+                pname = str(
+                    (profile.config.get("name") or "").strip()
+                    or profile.id
+                    or "anonymous"
+                )
+                # Explicit `color` wins; a top-level `color` in the config is a
+                # convenient fallback for hand-authored profiles. Empty means
+                # no pill accent (matches the launcher).
+                pcolor = (
+                    (color or profile.config.get("color") or "").strip() or None
+                )
+                icon_path = ensure_icon(self.runtime.root, pname, pcolor)
+            argv.append(f"--shardx-profile-icon={icon_path}")
+            pill = (color or profile.config.get("color") or "").strip()
+            if pill:
+                argv.append(f"--shardx-profile-pill-color={pill}")
+        except Exception as e:  # cosmetic, never fatal
+            print(f"[shardx] profile icon unavailable: {e}", file=sys.stderr)
         if not profile.has_webgpu:
             argv.append("--disable-features=WebGPU")
         if not headless and not cdp:
