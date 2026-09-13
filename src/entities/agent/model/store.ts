@@ -17,6 +17,10 @@ export type AgentConfirmReq = {
   action: string;
   message: string;
   danger?: boolean;
+  /** The chat session that raised this confirmation; the decline note is
+   *  appended to that session's history so it never lands in another
+   *  conversation. */
+  sessionId?: string | null;
   resolve: (ok: boolean) => void;
 };
 
@@ -30,13 +34,17 @@ export type AgentProgress = {
 };
 
 type AgentState = {
+  /** Derived view of the ACTIVE session: committed history plus the
+   *  in-flight assistant draft ("" while a turn is starting). Kept in sync
+   *  with `messagesBySession` / `draftsBySession` by `applyAgentView`. */
   messages: AgentMessage[];
+  /** True while ANY turn streams (global gate — one turn at a time). */
   busy: boolean;
   error: string | null;
   /** A destructive action (batch_stop / stop_all) parked server-side and
    *  waiting for the user to approve it in the UI. */
   pendingConfirm: AgentConfirmReq | null;
-  /** Latest tool-loop progress while a turn is streaming. */
+  /** Tool-loop progress of the ACTIVE session (derived view). */
   progress: AgentProgress | null;
   // ---- multi-session (item 6) ----
   /** Persisted chat sessions, newest first. */
@@ -45,7 +53,24 @@ type AgentState = {
   activeSessionId: string | null;
   /** True while the session list / history is being loaded. */
   sessionsLoading: boolean;
-  send: (text: string) => Promise<void>;
+  // ---- per-session state (source of truth) ----
+  /** Committed message history per session id ("" = the fresh unsaved chat).
+   *  Switching sessions never mutates another session's array. */
+  messagesBySession: Record<string, AgentMessage[]>;
+  /** In-flight assistant text per session; a key exists while a turn streams
+   *  on that session, so switching away mid-reply keeps the draft alive. */
+  draftsBySession: Record<string, string>;
+  /** Latest tool-loop progress per session (present while that turn runs). */
+  progressBySession: Record<string, AgentProgress | null>;
+  /** The session owning the current in-flight turn (null = idle). */
+  turnSessionId: string | null;
+
+  send: (text: string, opts?: { history?: AgentMessage[] }) => Promise<void>;
+  /** Last user message whose turn failed (network / upstream error), for
+   *  the UI's one-click retry. Cleared on the next successful send. */
+  retryable: { sessionId: string | null; text: string } | null;
+
+  retryLast: () => Promise<void>;
   reset: () => void;
   loadSessions: () => Promise<void>;
   createSession: (name?: string, scope?: string) => Promise<string | null>;
@@ -53,6 +78,10 @@ type AgentState = {
   renameSession: (id: string, name: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
 };
+
+/** Guard against out-of-order async responses in `selectSession`: a newer
+ *  click supersedes any earlier in-flight fetch. */
+let selectSeq = 0;
 
 /** Strip a `{"status":"awaiting_confirmation",...}` envelope out of a final
  *  reply so the raw JSON never shows in the bubble, returning the envelope
@@ -105,6 +134,24 @@ function extractConfirmEnvelope(input: string): {
   }
 }
 
+/** Re-compose the derived view fields (`messages`, `busy`, `progress`) from
+ *  the per-session maps, so the Agent page keeps reading the same top-level
+ *  fields while sessions / drafts change underneath. */
+function applyAgentView() {
+  const st = useAgent.getState();
+  const key = st.activeSessionId ?? "";
+  const base = st.messagesBySession[key] ?? [];
+  const draft = st.draftsBySession[key];
+  useAgent.setState({
+    messages:
+      draft === undefined
+        ? base
+        : [...base, { role: "assistant" as const, content: draft }],
+    busy: st.turnSessionId !== null,
+    progress: st.progressBySession[key] ?? null,
+  });
+}
+
 /// Chat state for the built-in Agent page. Every `send` replays the full
 /// history to the gateway, which appends tool results server-side, so the
 /// model keeps context between turns. Replies stream in token-by-token so
@@ -118,21 +165,45 @@ export const useAgent = create<AgentState>((set, get) => ({
   sessions: [],
   activeSessionId: null,
   sessionsLoading: false,
-  reset: () =>
-    set({
-      messages: [],
-      error: null,
-      pendingConfirm: null,
-      progress: null,
-      activeSessionId: null,
-    }),
-  send: async (text) => {
+  messagesBySession: {},
+  draftsBySession: {},
+  progressBySession: {},
+  turnSessionId: null,
+  retryable: null,
+
+  reset: () => {
+    // Drop back to a fresh, unsaved chat. Saved conversations are untouched;
+    // an in-flight turn on a saved session keeps streaming into its own draft
+    // (persisted on completion). A fresh-chat turn is abandoned.
+    const st = get();
+    const freshTurn = st.turnSessionId === null || st.turnSessionId === "";
+    set((s) => {
+      const messages = { ...s.messagesBySession };
+      delete messages[""];
+      const drafts = { ...s.draftsBySession };
+      if (freshTurn) delete drafts[""];
+      const progress = { ...s.progressBySession };
+      if (st.turnSessionId === "") progress[""] = null;
+      return {
+        messagesBySession: messages,
+        draftsBySession: drafts,
+        progressBySession: progress,
+        activeSessionId: null,
+        pendingConfirm: null,
+        error: null,
+        ...(st.turnSessionId === "" ? { turnSessionId: null } : {}),
+      };
+    });
+    applyAgentView();
+  },
+
+  send: async (text, opts?: { history?: AgentMessage[] }) => {
     const trimmed = text.trim();
-    if (!trimmed || get().busy) return;
+    if (!trimmed || get().turnSessionId) return;
     const userMsg: AgentMessage = { role: "user", content: trimmed };
-    const history = [...get().messages, userMsg];
-    const placeholder: AgentMessage = { role: "assistant", content: "" };
-    set({ messages: [...history, placeholder], busy: true, error: null, progress: null });
+    // One-click retry passes the committed history (already contains the failed
+    // user message) so the user text is not appended twice.
+    const history = opts?.history ?? [...get().messages, userMsg];
 
     // First message in an unsaved "New chat": promote it to a real persisted
     // session so the conversation survives switching to another session,
@@ -151,29 +222,51 @@ export const useAgent = create<AgentState>((set, get) => ({
         sessionId = null;
       }
     }
+    const key = sessionId ?? "";
+
+    // Stage the turn per-session, never into the shared view: tokens land in
+    // `draftsBySession[key]`, so switching sessions mid-reply cannot mix two
+    // conversations, and the draft survives until the turn completes.
+    set((s) => ({
+      messagesBySession: {
+        ...s.messagesBySession,
+        [key]: opts?.history ? history : [...(s.messagesBySession[key] ?? []), userMsg],
+      },
+      draftsBySession: { ...s.draftsBySession, [key]: "" },
+      progressBySession: { ...s.progressBySession, [key]: null },
+      turnSessionId: sessionId,
+      error: null,
+    }));
+    applyAgentView();
 
     try {
       const reply = await agentChatStream(history, sessionId, (ev) => {
+        // This callback belongs to the turn captured at send time. If the UI
+        // has since switched sessions, only this session's draft is touched —
+        // the other conversation's view stays untouched.
+        if (get().turnSessionId !== sessionId) return;
         if (ev.type === "progress") {
-          // Tool-loop activity: update the indicator, never append to the
-          // assistant bubble. The next token / final reply keeps the bubble
-          // clean.
-          set({ progress: { tool: ev.tool, status: ev.status, text: ev.text } });
+          set((s) => ({
+            progressBySession: {
+              ...s.progressBySession,
+              [key]: { tool: ev.tool, status: ev.status, text: ev.text },
+            },
+          }));
+          applyAgentView();
           return;
         }
         if (ev.type === "token" && ev.text) {
-          set((st) => {
-            const msgs = [...st.messages];
-            const last = msgs[msgs.length - 1];
-            if (last && last.role === "assistant") {
-              msgs[msgs.length - 1] = { ...last, content: last.content + ev.text };
-              return { messages: msgs };
-            }
-            return {};
-          });
+          set((s) => ({
+            draftsBySession: {
+              ...s.draftsBySession,
+              [key]: (s.draftsBySession[key] ?? "") + ev.text,
+            },
+          }));
+          applyAgentView();
         }
       });
-      const partial = get().messages[get().messages.length - 1];
+
+      const partial = get().messagesBySession[key]?.at(-1);
       const content =
         typeof reply === "string" && reply.trim()
           ? reply
@@ -181,42 +274,75 @@ export const useAgent = create<AgentState>((set, get) => ({
             ? partial.content
             : "No reply.";
       const { clean, env } = extractConfirmEnvelope(content);
-      // The backend emits `agent-confirm` while the turn streams, so the
-      // dialog normally appears from the listener. The envelope extraction
-      // above is a fallback for when the event listener is unavailable.
-      if (env && !get().pendingConfirm) {
-        set({
-          messages: [...get().messages.slice(0, -1), { role: "assistant", content: clean }],
-          busy: false,
-          progress: null,
-          pendingConfirm: {
-            token: env.confirm_token,
-            action: "agent_tool",
-            message: env.message ?? "This action needs your confirmation.",
-            resolve: (ok) => void agentConfirm(env.confirm_token, ok),
+
+      set((s) => {
+        const list = s.messagesBySession[key] ?? [];
+        const drafts = { ...s.draftsBySession };
+        delete drafts[key];
+        const progress = { ...s.progressBySession, [key]: null };
+        return {
+          messagesBySession: {
+            ...s.messagesBySession,
+            [key]: [...list, { role: "assistant", content: clean }],
           },
-        });
-        return;
-      }
-      set((st) => {
-        const msgs = [...st.messages];
-        msgs[msgs.length - 1] = { role: "assistant", content: clean };
-        return { messages: msgs, busy: false, progress: null };
+          draftsBySession: drafts,
+          progressBySession: progress,
+          turnSessionId: null,
+          retryable: null,
+          // The backend normally emits `agent-confirm` while the turn streams
+          // (listener below); this envelope extraction is a fallback for when
+          // that event is unavailable.
+          ...(env && !s.pendingConfirm
+            ? {
+                pendingConfirm: {
+                  token: env.confirm_token,
+                  action: "agent_tool",
+                  message: env.message ?? "This action needs your confirmation.",
+                  sessionId,
+                  resolve: (ok) => void agentConfirm(env.confirm_token, ok),
+                } satisfies AgentConfirmReq,
+              }
+            : {}),
+        };
       });
+      applyAgentView();
       // The turn updated the session; refresh the sidebar metadata.
       if (sessionId) void get().loadSessions();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      set((st) => ({
-        busy: false,
-        error: msg,
-        progress: null,
-        messages: st.messages.filter(
-          (m) => !(m.role === "assistant" && m.content === ""),
-        ),
-      }));
+      set((s) => {
+        const drafts = { ...s.draftsBySession };
+        delete drafts[key];
+        const progress = { ...s.progressBySession, [key]: null };
+        return {
+          error: msg,
+          draftsBySession: drafts,
+          progressBySession: progress,
+          turnSessionId: null,
+          retryable: { sessionId, text: trimmed },
+        };
+      });
+      applyAgentView();
     }
   },
+
+  /** One-click retry from the error banner: re-send the last failed user
+   *  message using the committed history for that session (the failed user
+   *  turn is already in `messagesBySession`, so no duplicate is appended). */
+  retryLast: async () => {
+    const st = get();
+    if (!st.retryable || st.turnSessionId) return;
+    const { sessionId, text } = st.retryable;
+    const key = sessionId ?? "";
+    const history = st.messagesBySession[key] ?? [];
+    if (sessionId && st.activeSessionId !== sessionId) {
+      await st.selectSession(sessionId);
+    }
+    const next = get();
+    if (next.turnSessionId) return;
+    await next.send(text, { history });
+  },
+
   loadSessions: async () => {
     try {
       const { sessions } = await agentSessions();
@@ -228,38 +354,62 @@ export const useAgent = create<AgentState>((set, get) => ({
       });
     }
   },
+
   createSession: async (name = "New chat", scope = "") => {
     try {
       const { session } = await agentSessionCreate(name, scope);
-      set({ activeSessionId: session.id, messages: [], error: null });
+      set((s) => ({
+        activeSessionId: session.id,
+        error: null,
+        messagesBySession: { ...s.messagesBySession, [session.id]: [] },
+      }));
       await get().loadSessions();
+      applyAgentView();
       return session.id;
     } catch (e) {
       set({ error: e instanceof Error ? e.message : String(e) });
       return null;
     }
   },
+
   selectSession: async (id) => {
+    const seq = ++selectSeq;
     if (id === null) {
       // Fresh chat that is not persisted anywhere.
-      set({ activeSessionId: null, messages: [], error: null });
+      if (seq !== selectSeq) return;
+      set({ activeSessionId: null, error: null, sessionsLoading: false });
+      applyAgentView();
+      return;
+    }
+    // A turn is streaming on this exact session: its user message + draft live
+    // in the local cache and the backend only persists completed rounds, so
+    // fetching now would return a stale/empty file and hide the in-flight
+    // reply. Trust the cache; the backend catches up when the turn completes.
+    if (get().turnSessionId === id && get().draftsBySession[id] !== undefined) {
+      if (seq !== selectSeq) return;
+      set({ activeSessionId: id, error: null, sessionsLoading: false });
+      applyAgentView();
       return;
     }
     set({ sessionsLoading: true, error: null });
     try {
       const { session } = await agentSessionMessages(id);
-      set({
+      if (seq !== selectSeq) return; // a newer click superseded this one
+      set((s) => ({
         activeSessionId: id,
-        messages: session.messages ?? [],
         sessionsLoading: false,
-      });
+        messagesBySession: { ...s.messagesBySession, [id]: session.messages ?? [] },
+      }));
     } catch (e) {
+      if (seq !== selectSeq) return;
       set({
         sessionsLoading: false,
         error: e instanceof Error ? e.message : String(e),
       });
     }
+    applyAgentView();
   },
+
   renameSession: async (id, name) => {
     try {
       await agentSessionRename(id, name);
@@ -268,19 +418,61 @@ export const useAgent = create<AgentState>((set, get) => ({
       set({ error: e instanceof Error ? e.message : String(e) });
     }
   },
+
   deleteSession: async (id) => {
     try {
       await agentSessionDelete(id);
       const wasActive = get().activeSessionId === id;
-      set((st) => ({
-        sessions: st.sessions.filter((s) => s.id !== id),
-        ...(wasActive ? { activeSessionId: null, messages: [] } : {}),
-      }));
+      set((s) => {
+        const messages = { ...s.messagesBySession };
+        delete messages[id];
+        const drafts = { ...s.draftsBySession };
+        delete drafts[id];
+        const progress = { ...s.progressBySession };
+        delete progress[id];
+        return {
+          sessions: s.sessions.filter((x) => x.id !== id),
+          messagesBySession: messages,
+          draftsBySession: drafts,
+          progressBySession: progress,
+          ...(wasActive ? { activeSessionId: null } : {}),
+        };
+      });
+      // If the deleted session owned the in-flight turn, stop updating its
+      // draft (the backend no-ops persisting into a deleted session).
+      if (get().turnSessionId === id) set({ turnSessionId: null });
+      applyAgentView();
     } catch (e) {
       set({ error: e instanceof Error ? e.message : String(e) });
     }
   },
 }));
+
+/** The confirmation dialog can be approved while the original turn is still
+ *  streaming (the server parks the action during the tool loop and the model
+ *  keeps generating its reply). `send` ignores input while a turn is busy, so
+ *  calling it directly here would silently drop the follow-up and the chat
+ *  would still show "please confirm in the app" even though the action ran.
+ *  Wait for the turn to finish, then post the follow-up on the owning session
+ *  (switching back to it if the user has moved to another chat). */
+function sendAfterTurn(text: string, sessionId: string | null | undefined) {
+  const deadline = Date.now() + 5 * 60_000;
+  const arm = () => {
+    if (!useAgent.getState().turnSessionId) {
+      void (async () => {
+        const st = useAgent.getState();
+        if (sessionId && st.activeSessionId !== sessionId) {
+          await st.selectSession(sessionId);
+        }
+        void useAgent.getState().send(text);
+      })();
+      return;
+    }
+    if (Date.now() > deadline) return;
+    setTimeout(arm, 150);
+  };
+  arm();
+}
 
 // ---- destructive-action confirmation (server-emitted) ----
 // The gateway parks batch_stop / stop_all and emits `agent-confirm` on the
@@ -294,12 +486,14 @@ void listen<{
   danger?: boolean;
 }>("agent-confirm", (ev) => {
   const { token, action, message, danger } = ev.payload;
+  const sessionId = useAgent.getState().turnSessionId;
   useAgent.setState({
     pendingConfirm: {
       token,
       action,
       message,
       danger,
+      sessionId,
       resolve: (ok) => {
         useAgent.setState({ pendingConfirm: null });
         void agentConfirm(token, ok)
@@ -307,19 +501,29 @@ void listen<{
             const executed = res?.executed === true;
             if (ok && executed) {
               // Tell the model the user approved so it re-checks state and
-              // reports the outcome as a normal assistant reply.
-              void useAgent.getState().send(
+              // reports the outcome as a normal assistant reply. Deferred so
+              // approving mid-reply (while the turn still streams) does not
+              // get dropped by `send`'s busy guard.
+              sendAfterTurn(
                 `[system] The user confirmed the ${action} action in the app and it has been executed. Re-check the current state (e.g. list_running / list_schedules) and summarize the result for the user.`,
+                sessionId,
               );
             } else {
               const note =
                 ok && !executed
                   ? `ℹ️ Skipped: ${action} (no pending request on the server)`
                   : `⛔ Declined: ${action}`;
-              useAgent.setState((st) => ({
-                busy: false,
-                messages: [...st.messages, { role: "assistant", content: note }],
+              const sid = sessionId ?? useAgent.getState().activeSessionId ?? "";
+              useAgent.setState((s) => ({
+                messagesBySession: {
+                  ...s.messagesBySession,
+                  [sid]: [
+                    ...(s.messagesBySession[sid] ?? []),
+                    { role: "assistant" as const, content: note },
+                  ],
+                },
               }));
+              applyAgentView();
             }
           })
           .catch((e) =>

@@ -303,6 +303,7 @@ export const zh: Record<string, string> = {
   "Stagger between slots": "错峰间隔",
   "Retries per failure": "失败重试次数",
   "retry": "重试",
+  "Retry": "重试",
   "Launching…": "启动中…",
   "Profiles open right now — pid, cdp, uptime, robot state and proxy.":
     "当前打开的环境 — pid、cdp、运行时长、机器人状态与代理。",

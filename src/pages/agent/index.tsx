@@ -41,6 +41,7 @@ export function AgentPage() {
     messages,
     busy,
     error,
+    retryable,
     send,
     reset,
     pendingConfirm,
@@ -210,12 +211,22 @@ export function AgentPage() {
         {error && (
           <div className="mb-3 flex items-start justify-between gap-2 whitespace-pre-wrap rounded-xl border border-stroke-soft-200 bg-bg-white-0 px-4 py-3 text-paragraph-xs text-error-600">
             <span>{error}</span>
+    <div className="flex shrink-0 items-center gap-1.5">
+      {retryable && !busy && (
+        <button
+          className="rounded border border-stroke-soft-200 px-2 py-1 text-paragraph-xs text-text-strong-950 hover:bg-bg-soft-100"
+          onClick={() => void useAgent.getState().retryLast()}
+        >
+          {t("Retry")}
+        </button>
+      )}
             <button
               className="mt-0.5 shrink-0 rounded text-text-soft-400 hover:text-text-strong-950"
               onClick={() => useAgent.setState({ error: null })}
             >
               <CloseIcon className="size-3.5" />
             </button>
+    </div>
           </div>
         )}
 

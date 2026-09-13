@@ -2381,46 +2381,66 @@ async fn call_upstream(
     serde_json::from_str(&text).map_err(|e| format!("upstream returned invalid JSON: {e}"))
 }
 
-/// Streaming variant of `call_upstream`: requests `stream: true` and feeds
-/// each `delta.content` chunk to `on_token` as it arrives, while rebuilding
-/// the complete assistant message (content + tool_calls) for the tool loop.
-async fn call_upstream_stream<F>(
+/// 上游单次流式请求尝试。返回 `Ok(最终 assistant 消息)`，或 `Err(AttemptError)`；
+/// `AttemptError.retryable` 标记这次失败是否值得自动重试——网络层错误、429、5xx
+/// 可重试；但流一旦开始吐出 token 后再断开，重试会重复已输出的内容，故不可重试。
+struct AttemptError {
+    retryable: bool,
+    msg: String,
+}
+
+async fn upstream_stream_once<F>(
     up: &Upstream,
-    messages: &Value,
+    url: &str,
+    body: &Value,
     client: &reqwest::Client,
     mut on_token: F,
-) -> Result<Value, String>
+) -> Result<Value, AttemptError>
 where
     F: FnMut(&str),
 {
     use futures_util::StreamExt;
-    let url = format!("{}/chat/completions", up.base_url.trim_end_matches('/'));
-    let body = json!({
-        "model": up.model,
-        "messages": messages,
-        "tools": tools(),
-        "tool_choice": "auto",
-        "stream": true,
-    });
-    let resp = client
-        .post(&url)
-        .bearer_auth(&up.api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("upstream request failed: {e:?}"))?;
+    let resp = match client.post(url).bearer_auth(&up.api_key).json(body).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            // 连接失败 / 超时等网络层错误：属于可恢复失败，自动重试。
+            return Err(AttemptError {
+                retryable: true,
+                msg: format!("upstream request failed: {e:?}"),
+            });
+        }
+    };
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.map_err(|e| e.to_string())?;
-        return Err(format!("upstream {status}: {}", cap(text)));
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| AttemptError { retryable: false, msg: e.to_string() })?;
+        // 429 限流与 5xx 服务端错误可重试；401/400/404 等配置类错误重试也没用。
+        let retryable =
+            status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        return Err(AttemptError {
+            retryable,
+            msg: format!("upstream {status}: {}", cap(text)),
+        });
     }
 
     let mut content = String::new();
     let mut tool_calls: std::collections::BTreeMap<usize, ToolCallAcc> = Default::default();
     let mut buf: Vec<u8> = Vec::new();
+    let mut emitted = false;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("stream read failed: {e:?}"))?;
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                // 流读取失败：只有在还没输出过 token 时才允许重试，避免重复内容。
+                return Err(AttemptError {
+                    retryable: !emitted,
+                    msg: format!("stream read failed: {e:?}"),
+                });
+            }
+        };
         buf.extend_from_slice(&chunk);
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -2445,6 +2465,7 @@ where
             if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
                 if !c.is_empty() {
                     content.push_str(c);
+                    emitted = true;
                     on_token(c);
                 }
             }
@@ -2485,6 +2506,44 @@ where
         message["tool_calls"] = json!(calls);
     }
     Ok(json!({ "choices": [{ "message": message }] }))
+}
+
+/// 上游流式请求自动重试：最多共尝试 `MAX_UPSTREAM_ATTEMPTS` 次，只重试
+/// `AttemptError.retryable` 标记的可恢复失败，指数退避（500ms → 1s）后重发。
+const MAX_UPSTREAM_ATTEMPTS: usize = 3;
+
+async fn call_upstream_stream<F>(
+    up: &Upstream,
+    messages: &Value,
+    client: &reqwest::Client,
+    mut on_token: F,
+) -> Result<Value, String>
+where
+    F: FnMut(&str),
+{
+    let url = format!("{}/chat/completions", up.base_url.trim_end_matches('/'));
+    let body = json!({
+        "model": up.model,
+        "messages": messages,
+        "tools": tools(),
+        "tool_choice": "auto",
+        "stream": true,
+    });
+    let mut attempt = 0usize;
+    loop {
+        match upstream_stream_once(up, &url, &body, client, &mut on_token).await {
+            Ok(resp) => return Ok(resp),
+            Err(e) => {
+                attempt += 1;
+                if attempt >= MAX_UPSTREAM_ATTEMPTS || !e.retryable {
+                    return Err(e.msg);
+                }
+                // 指数退避：第 1 次重试等 500ms，第 2 次等 1s。
+                let backoff_ms = 500u64 * (1u64 << (attempt - 1));
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+        }
+    }
 }
 
 /// Accumulator for one streaming tool_call: id/name arrive on the first
@@ -2598,7 +2657,11 @@ where
         let tool_calls = msg.get("tool_calls").and_then(|t| t.as_array()).cloned();
 
         let Some(calls) = tool_calls else {
-            // Final answer — no more tools needed.
+            // Final answer — no more tools needed. Append it so the persisted
+            // history includes the assistant reply.
+            if let Some(arr) = messages.as_array_mut() {
+                arr.push(msg.clone());
+            }
             on_round(messages);
             return Ok(AgentTurn { resp, message: msg.clone() });
         };
@@ -2737,6 +2800,12 @@ where
     }
     compress_history(&mut msgs, &up, &client).await;
 
+    // Persist the user's request before the first upstream call: while a
+    // long reply streams the session file would otherwise stay empty until
+    // the turn finishes, so switching sessions mid-turn would show a blank
+    // history. Each completed tool round and the final reply re-persist.
+    persist_session(session_id.as_deref(), &msgs);
+
     for round in 0..MAX_TOOL_ROUNDS {
         on_event(StreamEvent {
             kind: "progress",
@@ -2756,6 +2825,10 @@ where
         let msg = first_choice(&resp)?.clone();
         let tool_calls = msg.get("tool_calls").and_then(|t| t.as_array()).cloned();
         let Some(calls) = tool_calls else {
+            // Final answer — append it so persistence includes the reply.
+            if let Some(arr) = msgs.as_array_mut() {
+                arr.push(msg.clone());
+            }
             persist_session(session_id.as_deref(), &msgs);
             return Ok(msg.get("content").cloned().unwrap_or(Value::Null));
         };
