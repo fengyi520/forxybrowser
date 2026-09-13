@@ -233,6 +233,8 @@ async fn browser_call(profile_id: &str, method: &str, params: Value) -> Result<V
 
 /// Open a URL in a new tab (browser-level `Target.createTarget`) and return
 /// the new target id. Used by the AI agent's sync-windows matrix tool.
+/// Engine-level init scripts registered for this profile are replayed onto
+/// the fresh target (best-effort) so agent-opened tabs carry the same hooks.
 pub async fn open_tab(profile_id: &str, url: &str) -> Result<Value> {
     let res = browser_call(
         profile_id,
@@ -240,7 +242,54 @@ pub async fn open_tab(profile_id: &str, url: &str) -> Result<Value> {
         json!({ "url": url, "newWindow": false }),
     )
     .await?;
-    Ok(res.pointer("/result/targetId").cloned().unwrap_or(Value::Null))
+    let target_id = res.pointer("/result/targetId").cloned().unwrap_or(Value::Null);
+    let scripts: Vec<String> = INIT_SCRIPTS
+        .lock()
+        .map_err(|_| anyhow!("init-script registry poisoned"))?
+        .get(profile_id)
+        .cloned()
+        .unwrap_or_default();
+    if !scripts.is_empty() {
+        if let Some(tid) = target_id.as_str() {
+            for attempt in 0..3 {
+                let mut st = match attach_target(profile_id, tid).await {
+                    Ok(st) => st,
+                    Err(e) => {
+                        if attempt < 2 {
+                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                            continue;
+                        }
+                        eprintln!("[cdp_min] open_tab attach {tid} failed: {e}");
+                        return Ok(target_id);
+                    }
+                };
+                let mut ok = true;
+                if let Err(e) = page_call(&mut st, "Page.enable", json!({})).await {
+                    eprintln!("[cdp_min] open_tab Page.enable failed: {e}");
+                    ok = false;
+                }
+                for source in &scripts {
+                    if let Err(e) = page_call(
+                        &mut st,
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({ "source": source }),
+                    )
+                    .await
+                    {
+                        eprintln!("[cdp_min] open_tab init-script replay failed: {e}");
+                        ok = false;
+                    }
+                }
+                if ok {
+                    break;
+                }
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+            }
+        }
+    }
+    Ok(target_id)
 }
 
 /// Run a command on the first page target (attaches per call).
@@ -601,4 +650,166 @@ pub async fn handle_dialog(profile_id: &str, accept: bool, prompt_text: &str) ->
     }
     page_call(&mut st, "Page.handleJavaScriptDialog", params).await?;
     Ok(json!({ "handled": true, "type": kind, "message": message, "accept": accept }))
+}
+
+// ---- engine-level init-script injection (agent) ----
+//
+// Lets the agent install a script that runs on the *current* document
+// immediately (Runtime.evaluate) and on every *future* document via
+// `Page.addScriptToEvaluateOnNewDocument`, so hooks survive navigations within
+// the browser target. Registered scripts live in backend memory and are
+// replayed on the next launch of the same profile (see launch.rs), which makes
+// them survive profile stop/start as long as this backend process is alive.
+//
+// Removal stops future/next-launch injection; code already executed on an open
+// document cannot be un-run.
+
+static INIT_SCRIPTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Install a future-document hook on the profile's page target. The Page
+/// domain MUST be enabled on the attached session first: when talking through a
+/// flattened `Target.attachToTarget` session (which is how `attach()` works),
+/// Chromium records `Page.addScriptToEvaluateOnNewDocument` but does not run
+/// it on later documents until `Page.enable` has been issued on that session.
+async fn register_on_new_document(profile_id: &str, source: &str) -> Result<()> {
+    let mut st = attach(profile_id).await?;
+    page_call(&mut st, "Page.enable", json!({})).await?;
+    page_call(
+        &mut st,
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": source }),
+    )
+    .await?;
+    Ok(())
+}
+
+fn init_script_preview(source: &str) -> String {
+    let s: String = source.chars().take(200).collect();
+    let ellipsis = if source.chars().count() > 200 { "…" } else { "" };
+    format!("{s}{ellipsis}")
+}
+
+/// Register + inject `source` at engine level:
+/// 1. evaluate it on the current document (validates it runs without a page
+///    exception — on failure the script is NOT registered);
+/// 2. install it for every future document via addScriptToEvaluateOnNewDocument.
+/// Idempotent: registering the exact same source twice is a no-op.
+pub async fn inject_init_script(profile_id: &str, source: &str) -> Result<Value> {
+    let source = source.trim();
+    if source.is_empty() {
+        return Err(anyhow!("inject_init_script: source must not be empty"));
+    }
+    // Quick idempotency check — lock is dropped before any await.
+    {
+        let g = INIT_SCRIPTS
+            .lock()
+            .map_err(|_| anyhow!("init-script registry poisoned"))?;
+        if let Some(list) = g.get(profile_id) {
+            if list.iter().any(|s| s == source) {
+                return Ok(json!({
+                    "ok": true,
+                    "already_registered": true,
+                    "count": list.len(),
+                }));
+            }
+        }
+    }
+    // Validate by evaluating on the current document first. A page exception
+    // (syntax/runtime error) makes the whole call fail so the agent can fix
+    // the script; a broken script is never registered for future documents.
+    let cur = evaluate(profile_id, source).await?;
+    // Every future document while the target lives. Page.enable must precede
+    // the registration (see register_on_new_document).
+    register_on_new_document(profile_id, source)
+        .await
+        .map_err(|e| anyhow!("register for future documents failed: {e}"))?;
+    // Re-check + record under the lock (no await while held).
+    let mut g = INIT_SCRIPTS
+        .lock()
+        .map_err(|_| anyhow!("init-script registry poisoned"))?;
+    let list = g.entry(profile_id.to_string()).or_default();
+    if !list.iter().any(|s| s == source) {
+        list.push(source.to_string());
+    }
+    Ok(json!({
+        "ok": true,
+        "already_registered": false,
+        "count": list.len(),
+        "current_document_value": cur,
+    }))
+}
+
+/// All init scripts registered for a profile in this backend run. `preview`
+/// is the first 200 chars, enough to tell scripts apart without flooding the
+/// model context with full sources.
+pub fn list_init_scripts(profile_id: &str) -> Result<Value> {
+    let g = INIT_SCRIPTS
+        .lock()
+        .map_err(|_| anyhow!("init-script registry poisoned"))?;
+    let scripts: Vec<Value> = g
+        .get(profile_id)
+        .map(|list| {
+            list.iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    json!({
+                        "index": i,
+                        "chars": s.chars().count(),
+                        "preview": init_script_preview(s),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({ "profile_id": profile_id, "count": scripts.len(), "scripts": scripts }))
+}
+
+/// Stop injecting the script at `index` on future documents / next launches.
+/// Already-executed code on open documents cannot be un-run.
+pub fn remove_init_script(profile_id: &str, index: usize) -> Result<Value> {
+    let mut g = INIT_SCRIPTS
+        .lock()
+        .map_err(|_| anyhow!("init-script registry poisoned"))?;
+    let (removed, remaining) = {
+        let list = g
+            .get_mut(profile_id)
+            .ok_or_else(|| anyhow!("no init scripts registered for profile {profile_id}"))?;
+        if index >= list.len() {
+            return Err(anyhow!(
+                "index {index} out of range ({} registered)",
+                list.len()
+            ));
+        }
+        let removed = list.remove(index);
+        (removed, list.len())
+    };
+    if remaining == 0 {
+        g.remove(profile_id);
+    }
+    Ok(json!({
+        "ok": true,
+        "removed_index": index,
+        "removed_chars": removed.chars().count(),
+        "remaining": remaining,
+    }))
+}
+
+/// Reinstall every registered init script onto a freshly launched browser
+/// (future-document hook only — the opener page is the built-in dashboard).
+/// Returns how many scripts were installed. Used after launch so engine-level
+/// hooks survive profile stop/start while this backend process is alive.
+pub async fn replay_init_scripts(profile_id: &str) -> Result<usize> {
+    let list: Vec<String> = INIT_SCRIPTS
+        .lock()
+        .map_err(|_| anyhow!("init-script registry poisoned"))?
+        .get(profile_id)
+        .cloned()
+        .unwrap_or_default();
+    for s in &list {
+        // Same Page.enable requirement as fresh injection.
+        register_on_new_document(profile_id, s).await?;
+    }
+    Ok(list.len())
 }

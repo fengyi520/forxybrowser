@@ -79,6 +79,20 @@ MCP_HTTP_PORT=40326 FORXY_API=http://127.0.0.1:40326 FORXY_TOKEN=… node index.
 - `list_fingerprints`, `list_folders`, `rename_folder`, `delete_folder`
 - `export_cookies`, `import_cookies`
 
+- `set_network_rule(profile_id, rule)` — engine-level protocol interception
+  (CDP Fetch): block a request, rewrite request/response, or serve a mock.
+  `rule` = `{id, url (globs with *), method?, block?, request?{url,method,headers,post_data},
+  response?{status,headers,content_type,body,mock,mock_status}}`. Stored in
+  backend memory and re-applied on the next launch, so the profile may be
+  stopped.
+- `list_network_rules(profile_id)` / `remove_network_rule(profile_id, rule_id)` /
+  `clear_network_rules(profile_id)`
+- `inject_init_script(profile_id, source)` — engine-level JavaScript injection
+  (`Page.addScriptToEvaluateOnNewDocument`): runs on the current document and
+  every future one until removed. Replayed on relaunch. **Requires the profile
+  to be running with CDP.**
+- `list_init_scripts(profile_id)` / `remove_init_script(profile_id, index)`
+
 **Browser (CDP via patchright)** — auto-starts the profile (CDP, optional
 headless) if it isn't running; actions target the profile's *active* tab:
 

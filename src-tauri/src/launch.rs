@@ -554,6 +554,26 @@ async fn launch_profile_synced_inner(
             Some(c) => {
                 eprintln!("[launcher] CDP ready for {profile_id}: {}", c.web_socket_debugger_url);
                 Tracker::shared().set_cdp(profile_id, c.clone());
+                // Replay engine-level init scripts the agent installed for this
+                // profile: they live in backend memory, so every fresh launch must
+                // re-install them (best-effort; the page target may need a moment).
+                let replay_profile = profile_id.to_string();
+                tokio::spawn(async move {
+                    // Protocol-level Fetch interception worker (方案B): rules live
+                    // in backend memory, so re-spawn on every fresh launch.
+                    crate::fetch_intercept::maybe_spawn_worker(&replay_profile);
+                    for _ in 0..10 {
+                        match crate::cdp_min::replay_init_scripts(&replay_profile).await {
+                            Ok(n) => {
+                                if n > 0 {
+                                    eprintln!("[launcher] replayed {n} engine-init script(s) for {replay_profile}");
+                                }
+                                return;
+                            }
+                            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(300)).await,
+                        }
+                    }
+                });
                 Some(c)
             }
             None => {

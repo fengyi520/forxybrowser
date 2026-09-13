@@ -649,6 +649,63 @@ fn tools() -> Value {
             "parameters": { "type": "object", "properties": {
                 "session_id": { "type": "string" }
             }, "required": ["session_id"] }
+        }},
+        { "type": "function", "function": {
+            "name": "inject_init_script",
+            "description": "Install a JavaScript init script at engine level for a profile: it runs on the current document immediately and on EVERY future document (all navigations, new tabs and reloads) via Page.addScriptToEvaluateOnNewDocument, so hooks survive page changes. Use this for hooks that must always be present (fetch/XHR interception, page-event taps, fingerprint overrides) instead of evaluate, which only runs once. The script executes in a fresh document context; make it self-contained (define its own helpers, no reliance on earlier evaluate calls). Registered scripts are replayed automatically when the profile is launched again. Registering the exact same source twice is a no-op; an empty source or a script that throws on the current page is rejected.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "profile_id": { "type": "string" },
+                    "source": { "type": "string", "description": "JavaScript source to install; runs in the global scope of each new document." }
+                },
+                "required": ["profile_id", "source"]
+            }
+        }},
+        { "type": "function", "function": {
+            "name": "list_init_scripts",
+            "description": "List the init scripts currently installed for a profile: each entry has index, char count and a 200-char preview. Use before remove_init_script to learn the index, or to avoid re-installing a hook that is already active.",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" }
+            }, "required": ["profile_id"] }
+        }},
+        { "type": "function", "function": {
+            "name": "remove_init_script",
+            "description": "Stop injecting the init script at a given index (see list_init_scripts) for future documents and next launches. Code already executed on an already-open document cannot be un-run; removal only affects future navigations — navigate/reload to get a clean document.",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" },
+                "index": { "type": "number", "description": "Index of the script to remove (from list_init_scripts)." }
+            }, "required": ["profile_id", "index"] }
+        }},
+        { "type": "function", "function": {
+            "name": "set_network_rule",
+            "description": "Protocol-level request/response interception for a profile (CDP Fetch domain, engine level). Unlike the JS init-script hook this also covers navigations, images, scripts and XHR/fetch internals. Rule fields: id (stable upsert key), url (glob, * = wildcard; no * = substring), method (optional filter), block (abort: 'BlockedByClient', 'Failed', 'Aborted', ...), request { url, method, headers {name:value}, post_data }, response { status, headers, content_type, body (replace real response body), mock (fulfill without network), mock_status (default 200) }. block wins, then response.mock, then request edits + response rewrite. Rules are in-memory and re-applied on next launch; set_network_rule restarts the interception worker so changes apply immediately.",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" },
+                "rule": { "type": "object", "description": "NetRule JSON. Example: { \"id\":\"r1\", \"url\":\"https://api.example.com/*\", \"method\":\"POST\", \"request\":{\"headers\":{\"X-Fx\":\"1\"}}, \"response\":{\"body\":\"{\\\"ok\\\":true}\"} }" }
+            }, "required": ["profile_id", "rule"] }
+        }},
+        { "type": "function", "function": {
+            "name": "list_network_rules",
+            "description": "List the network interception rules currently active for a profile (id, url, method, block/request/response summary).",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" }
+            }, "required": ["profile_id"] }
+        }},
+        { "type": "function", "function": {
+            "name": "remove_network_rule",
+            "description": "Remove one network interception rule by id for a profile.",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" },
+                "id": { "type": "string", "description": "Rule id to remove (from list_network_rules)." }
+            }, "required": ["profile_id", "id"] }
+        }},
+        { "type": "function", "function": {
+            "name": "clear_network_rules",
+            "description": "Remove every network interception rule for a profile and stop its interception worker.",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" }
+            }, "required": ["profile_id"] }
         }}
     ])
 }
@@ -2015,6 +2072,65 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
             }
             let removed = crate::sessions::delete(id).map_err(|e| e.to_string())?;
             Ok(json!({ "ok": true, "deleted": removed }))
+        }
+        "inject_init_script" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            let source = args.get("source").and_then(|v| v.as_str()).unwrap_or_default();
+            if source.is_empty() {
+                return Err("source is required".into());
+            }
+            crate::agent_tools::inject_init_script(id, source).await.map_err(|e| e.to_string())
+        }
+        "list_init_scripts" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            crate::agent_tools::list_init_scripts(id).map_err(|e| e.to_string())
+        }
+        "remove_init_script" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            let index = args.get("index").and_then(|v| v.as_u64()).unwrap_or(u64::MAX) as usize;
+            crate::agent_tools::remove_init_script(id, index).map_err(|e| e.to_string())
+        }
+        "set_network_rule" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            let rule = args.get("rule").cloned().ok_or("rule is required")?;
+            crate::agent_tools::set_network_rule(id, &rule).map_err(|e| e.to_string())
+        }
+        "list_network_rules" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            crate::agent_tools::list_network_rules(id).map_err(|e| e.to_string())
+        }
+        "remove_network_rule" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            let rid = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+            if rid.is_empty() {
+                return Err("id is required".into());
+            }
+            crate::agent_tools::remove_network_rule(id, rid).map_err(|e| e.to_string())
+        }
+        "clear_network_rules" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            crate::agent_tools::clear_network_rules(id).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool: {other}")),
     }

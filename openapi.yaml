@@ -491,6 +491,210 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /profiles/{id}/net-rules:
+    put:
+      tags: [Profiles]
+      summary: Upsert a network interception rule
+      description: |
+        Engine-level protocol interception (CDP Fetch domain). Upserts one
+        rule for the profile; rules live in backend memory and are re-applied
+        on the next launch, so the profile does NOT need to be running.
+        Matching uses a `*` glob on the URL. A rule must do something
+        (block, request edits, response rewrite, or mock); a no-op rule is
+        rejected with 400.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NetRule" }
+      responses:
+        "200":
+          description: Rule stored (worker refreshed if the profile is running).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  id: { type: string }
+                  count: { type: integer, description: Active rules for the profile. }
+        "400":
+          description: Invalid rule shape, or no side effect.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    get:
+      tags: [Profiles]
+      summary: List network interception rules
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      responses:
+        "200":
+          description: Active rules for the profile.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  profile_id: { type: string }
+                  count: { type: integer }
+                  rules:
+                    type: array
+                    items: { $ref: "#/components/schemas/NetRule" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      tags: [Profiles]
+      summary: Clear all network interception rules
+      description: Removes every rule and stops the interception worker if the profile is running.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      responses:
+        "200":
+          description: Cleared.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  count: { type: integer, example: 0 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /profiles/{id}/net-rules/{rule_id}:
+    delete:
+      tags: [Profiles]
+      summary: Remove one network interception rule
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+        - name: rule_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  count: { type: integer, description: Active rules remaining. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such rule.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /profiles/{id}/init-scripts:
+    post:
+      tags: [Profiles]
+      summary: Engine-level script injection
+      description: |
+        Installs JavaScript at the engine level
+        (Page.addScriptToEvaluateOnNewDocument): it runs on the current
+        document immediately and on every future document until removed or
+        the profile session ends. Registered scripts are replayed on the
+        next launch while the backend process is alive. The profile MUST be
+        running with CDP so the source can be validated live.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source]
+              properties:
+                source: { type: string, description: JavaScript source text. }
+      responses:
+        "200":
+          description: Injected.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  index: { type: integer, description: Script registry index. }
+        "400":
+          description: Empty source, or the script threw when validated live.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: Profile not running with CDP.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    get:
+      tags: [Profiles]
+      summary: List registered init scripts
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      responses:
+        "200":
+          description: Registered scripts (index + preview).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  profile_id: { type: string }
+                  count: { type: integer }
+                  scripts:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        index: { type: integer }
+                        chars: { type: integer }
+                        preview: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /profiles/{id}/init-scripts/{index}:
+    delete:
+      tags: [Profiles]
+      summary: Stop injecting an init script
+      description: |
+        Removes the script at `index` so it no longer runs on future
+        documents / next launches. Code already executed on an open document
+        cannot be un-run.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+        - name: index
+          in: path
+          required: true
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  removed_index: { type: integer }
+                  remaining: { type: integer }
+        "400":
+          description: Index out of range.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No init scripts registered for the profile.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /folders:
     get:
       tags: [Folders]
@@ -918,6 +1122,48 @@ components:
       description: Missing or invalid Bearer token.
 
   schemas:
+    NetRule:
+      type: object
+      description: |
+        One protocol-level interception rule. Matching is a `*` glob on
+        `url`. At least one side effect is required: `block`, `response.mock`,
+        `response.body`, or a `request` / real-`response` rewrite.
+      properties:
+        id: { type: string, description: Rule id; upsert replaces a same-id rule. }
+        url: { type: string, description: URL glob, e.g. "https://example.com/*". }
+        method:
+          type: string
+          description: Only intercept requests with this method (optional).
+        block:
+          type: boolean
+          description: Abort the request (Fetch.failRequest).
+        request:
+          type: object
+          description: Outgoing request edits.
+          properties:
+            url: { type: string }
+            method: { type: string }
+            headers:
+              type: object
+              additionalProperties: { type: string }
+            post_data: { type: string }
+        response:
+          type: object
+          description: Response rewrite (real response) or mock short-circuit.
+          properties:
+            status: { type: integer, example: 200 }
+            headers:
+              type: object
+              additionalProperties: { type: string }
+            content_type: { type: string }
+            body: { type: string, description: Replacement body (UTF-8). }
+            mock:
+              type: object
+              additionalProperties: true
+              description: Fulfill without contacting the server (wins over body).
+            mock_status: { type: integer, default: 200 }
+      required: [url]
+
     Error:
       type: object
       properties:

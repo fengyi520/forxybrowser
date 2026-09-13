@@ -1631,15 +1631,100 @@ async fn script_test_ep(Json(body): Json<ScriptTestBody>) -> ApiResult {
     Ok(Json(json!({ "ok": true, "profile_id": body.profile_id, "step": step_desc })))
 }
 
+
+// ---- engine-level network interception & init-script injection (external agents) ----
+// These bridge the built-in agent capabilities (fetch_intercept rules; CDP
+// Page.addScriptToEvaluateOnNewDocument init scripts) to external REST
+// clients / the MCP server. net-rules live in backend memory and are
+// re-applied on profile launch; init-scripts require a RUNNING profile.
+
+/// PUT /profiles/:id/net-rules — upsert one protocol-level interception rule.
+/// Body is a NetRule JSON: { id, url (glob, * wildcard), method?, block?,
+/// request?{url,method,headers,post_data}, response?{status,headers,
+/// content_type,body,mock,mock_status} }.
+async fn set_net_rule(Path(id): Path<String>, Json(rule): Json<Value>) -> ApiResult {
+    let rule: crate::fetch_intercept::NetRule = serde_json::from_value(rule)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid network rule: {e}")))?;
+    let out = crate::fetch_intercept::set_rule(&id, &rule)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// GET /profiles/:id/net-rules — list active interception rules for a profile.
+async fn list_net_rules(Path(id): Path<String>) -> ApiResult {
+    let out = crate::fetch_intercept::list_rules(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// DELETE /profiles/:id/net-rules/:rule_id — remove one rule and refresh worker.
+async fn delete_net_rule(Path((id, rule_id)): Path<(String, String)>) -> ApiResult {
+    let out = crate::fetch_intercept::remove_rule(&id, &rule_id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// DELETE /profiles/:id/net-rules — clear every rule and stop the worker.
+async fn clear_net_rules(Path(id): Path<String>) -> ApiResult {
+    let out = crate::fetch_intercept::clear_rules(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct InitScriptBody {
+    source: String,
+}
+
+/// POST /profiles/:id/init-scripts — engine-level injection (runs now + every
+/// future document; replayed on relaunch within this session). Requires the
+/// profile to be running with CDP so the script can be validated live.
+async fn inject_init_script_ep(Path(id): Path<String>, Json(body): Json<InitScriptBody>) -> ApiResult {
+    let source = body.source.trim();
+    if source.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "source must not be empty"));
+    }
+    let out = crate::cdp_min::inject_init_script(&id, source)
+        .await
+        .map_err(|e| {
+            let m = e.to_string();
+            if m.contains("not running with CDP") || m.starts_with("profile ") && m.contains("start it first") {
+                err(StatusCode::CONFLICT, m)
+            } else if m.contains("exception") || m.contains("failed") {
+                err(StatusCode::BAD_REQUEST, m)
+            } else {
+                err(StatusCode::BAD_GATEWAY, m)
+            }
+        })?;
+    Ok(Json(out))
+}
+
+/// GET /profiles/:id/init-scripts — list registered init scripts (index/preview).
+async fn list_init_scripts_ep(Path(id): Path<String>) -> ApiResult {
+    let out = crate::cdp_min::list_init_scripts(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// DELETE /profiles/:id/init-scripts/:index — stop injecting script at index.
+async fn delete_init_script_ep(Path((id, index)): Path<(String, usize)>) -> ApiResult {
+    let out = crate::cdp_min::remove_init_script(&id, index).map_err(|e| {
+        let m = e.to_string();
+        if m.contains("no init scripts") {
+            err(StatusCode::NOT_FOUND, m)
+        } else if m.contains("out of range") {
+            err(StatusCode::BAD_REQUEST, m)
+        } else {
+            err(StatusCode::INTERNAL_SERVER_ERROR, m)
+        }
+    })?;
+    Ok(Json(out))
+}
+
 // ---- server ----
 
-pub async fn serve(secret: String, port: u16) {
-    set_secret(&secret);
-    if let Ok(s) = crate::settings::load() {
-        set_log_enabled(s.api_log_enabled);
-    }
-
-    let protected = Router::new()
+fn api_router() -> Router {
+    Router::new()
         .route("/profiles", get(list_profiles).post(create_profile))
         .route("/profiles/temporary", post(create_temporary))
         .route("/profiles/:id", get(get_profile).patch(edit_profile).delete(delete_profile))
@@ -1685,8 +1770,21 @@ pub async fn serve(secret: String, port: u16) {
         .route("/profiles/:id/script/status", get(script_status_ep))
         .route("/profiles/:id/script/record", get(script_record_status))
         .route("/profiles/:id/script/test", post(script_test_ep))
+        .route("/profiles/:id/net-rules", get(list_net_rules).put(set_net_rule).delete(clear_net_rules))
+        .route("/profiles/:id/net-rules/:rule_id", delete(delete_net_rule))
+        .route("/profiles/:id/init-scripts", get(list_init_scripts_ep).post(inject_init_script_ep))
+        .route("/profiles/:id/init-scripts/:index", delete(delete_init_script_ep))
         .nest("/v1", crate::openai_api::router())
-        .route_layer(middleware::from_fn(auth));
+        .route_layer(middleware::from_fn(auth))
+}
+
+pub async fn serve(secret: String, port: u16) {
+    set_secret(&secret);
+    if let Ok(s) = crate::settings::load() {
+        set_log_enabled(s.api_log_enabled);
+    }
+
+    let protected = api_router();
 
     let app = Router::new()
         .route("/health", get(health))
@@ -1704,3 +1802,154 @@ pub async fn serve(secret: String, port: u16) {
         Err(e) => eprintln!("[launcher] API bind {addr} failed: {e}"),
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    fn app() -> Router {
+        Router::new()
+            .route("/health", get(health))
+            .merge(api_router())
+            .layer(middleware::from_fn(request_logger))
+    }
+
+    fn bearer(secret: &str) -> String {
+        format!("Bearer {}", mint(secret, 60).unwrap())
+    }
+
+    fn req_get(uri: &str, token: Option<&str>) -> HttpRequest<Body> {
+        let mut b = HttpRequest::builder().uri(uri);
+        if let Some(t) = token {
+            b = b.header(AUTHORIZATION, t);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    fn json_req(method: &str, uri: &str, token: &str, body: &str) -> HttpRequest<Body> {
+        HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header(AUTHORIZATION, token)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_is_public() {
+        set_secret("t");
+        let res = app().oneshot(req_get("/health", None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn protected_routes_require_token() {
+        set_secret("t");
+        let res = app().oneshot(req_get("/profiles", None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn net_rules_crud_roundtrip() {
+        set_secret("t");
+        let tok = bearer("t");
+        let pid = "test-net-rules-admin";
+
+        // invalid rule (no block/request/response side effect) -> 400
+        let res = app()
+            .oneshot(json_req(
+                "PUT",
+                &format!("/profiles/{pid}/net-rules"),
+                &tok,
+                r#"{"id":"r1","url":"*"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // valid rule -> 200 and listed
+        let res = app()
+            .oneshot(json_req(
+                "PUT",
+                &format!("/profiles/{pid}/net-rules"),
+                &tok,
+                r#"{"id":"admin-r1","url":"https://example.com/*","block":true}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app()
+            .oneshot(req_get(&format!("/profiles/{pid}/net-rules"), Some(&tok)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert_eq!(v["count"], json!(1));
+
+        // DELETE all -> ok, list empty again
+        let res = app()
+            .oneshot(json_req("DELETE", &format!("/profiles/{pid}/net-rules"), &tok, ""))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app()
+            .oneshot(req_get(&format!("/profiles/{pid}/net-rules"), Some(&tok)))
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert_eq!(v["count"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn remove_net_rule_404_when_gone() {
+        set_secret("t");
+        let tok = bearer("t");
+        let pid = "test-net-rules-gone";
+        let res = app()
+            .oneshot(json_req("DELETE", &format!("/profiles/{pid}/net-rules/nope"), &tok, ""))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn init_scripts_require_running_profile() {
+        set_secret("t");
+        let tok = bearer("t");
+        let pid = "test-init-script-not-running";
+        let res = app()
+            .oneshot(json_req(
+                "POST",
+                &format!("/profiles/{pid}/init-scripts"),
+                &tok,
+                r#"{"source":"window.__x=1"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn init_scripts_list_empty_for_unknown_profile() {
+        set_secret("t");
+        let tok = bearer("t");
+        let pid = "test-init-script-unknown";
+        let res = app()
+            .oneshot(req_get(&format!("/profiles/{pid}/init-scripts"), Some(&tok)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert_eq!(v["count"], json!(0));
+    }
+}
+

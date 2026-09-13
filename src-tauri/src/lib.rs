@@ -10,6 +10,7 @@ mod coherence;
 mod cookies;
 mod detect;
 mod extensions;
+mod fetch_intercept;
 mod fingerprints;
 mod launch;
 mod mcp_setup;
@@ -2238,6 +2239,7 @@ fn proxy_pool_mark_failure(id: String, proxy_id: String) -> Result<(), String> {
     proxy_pool::mark_failure(&id, &proxy_id).map_err(|e| e.to_string())
 }
 
+#[cfg(not(test))]
 pub fn run() {
     tauri::Builder::default()
         // Must be the first plugin: a second launch focuses the running window.

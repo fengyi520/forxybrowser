@@ -443,6 +443,67 @@ server.tool(
     text(await api(`/profiles/${id}/cookies`, { method: "POST", body: { cookies } })),
 );
 
+// ============ engine-level interception & injection (external agents) ============
+// These bridge the built-in agent capabilities to any MCP client:
+//   - Network rules (fetch_intercept) rewrite requests/responses at the CDP
+//     Fetch protocol level. They live in backend memory and are re-applied on
+//     profile launch, so the profile does NOT need to be running to set them.
+//   - Init scripts (cdp_min::inject_init_script) run via
+//     Page.addScriptToEvaluateOnNewDocument — engine-level injection. They DO
+//     require a running profile with CDP.
+
+server.tool(
+  "set_network_rule",
+  "Upsert one protocol-level network interception rule for a profile. Body: { id, url (glob, * wildcard), method?, block?, request?{url,method,headers,post_data}, response?{status,headers,content_type,body,mock,mock_status} }. Rule is re-applied when the profile launches, so the profile may be stopped.",
+  { profile_id: z.string(), rule: z.record(z.string(), z.any()) },
+  async ({ profile_id, rule }) => text(await api(`/profiles/${profile_id}/net-rules`, { method: "PUT", body: rule })),
+);
+
+server.tool(
+  "list_network_rules",
+  "List active network interception rules for a profile.",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/net-rules`)),
+);
+
+server.tool(
+  "remove_network_rule",
+  "Remove one network interception rule by rule id and refresh the worker.",
+  { profile_id: z.string(), rule_id: z.string() },
+  async ({ profile_id, rule_id }) =>
+    text(await api(`/profiles/${profile_id}/net-rules/${encodeURIComponent(rule_id)}`, { method: "DELETE" })),
+);
+
+server.tool(
+  "clear_network_rules",
+  "Remove every network interception rule for a profile and stop its worker.",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/net-rules`, { method: "DELETE" })),
+);
+
+server.tool(
+  "inject_init_script",
+  "Engine-level JavaScript injection (Page.addScriptToEvaluateOnNewDocument): runs now on the current page and on every future document until removed or the profile session ends. Requires a RUNNING profile with CDP.",
+  { profile_id: z.string(), source: z.string() },
+  async ({ profile_id, source }) =>
+    text(await api(`/profiles/${profile_id}/init-scripts`, { method: "POST", body: { source } })),
+);
+
+server.tool(
+  "list_init_scripts",
+  "List registered init scripts for a profile (index + preview).",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/init-scripts`)),
+);
+
+server.tool(
+  "remove_init_script",
+  "Stop injecting the init script at the given index (see list_init_scripts).",
+  { profile_id: z.string(), index: z.number().int().min(0) },
+  async ({ profile_id, index }) =>
+    text(await api(`/profiles/${profile_id}/init-scripts/${index}`, { method: "DELETE" })),
+);
+
 // ================= CDP browser tools (patchright) =================
 
 server.tool(

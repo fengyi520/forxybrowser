@@ -37,6 +37,54 @@ pub async fn handle_dialog(profile_id: &str, accept: bool, prompt_text: &str) ->
     cdp_min::handle_dialog(profile_id, accept, prompt_text).await.map_err(|e| anyhow!(e.to_string()))
 }
 
+// ---- engine-level init-script injection (引擎级注入) tools ----
+
+/// Install a script at engine level: it runs on the current document right
+/// away and on every future document (navigations included). Registered
+/// scripts are replayed when the profile is relaunched within this session.
+pub async fn inject_init_script(profile_id: &str, source: &str) -> Result<Value> {
+    cdp_min::inject_init_script(profile_id, source).await.map_err(|e| anyhow!(e.to_string()))
+}
+
+/// List the init scripts currently registered for a profile (index + preview).
+pub fn list_init_scripts(profile_id: &str) -> Result<Value> {
+    cdp_min::list_init_scripts(profile_id).map_err(|e| anyhow!(e.to_string()))
+}
+
+/// Stop injecting the script at `index` on future documents / next launches.
+pub fn remove_init_script(profile_id: &str, index: usize) -> Result<Value> {
+    cdp_min::remove_init_script(profile_id, index).map_err(|e| anyhow!(e.to_string()))
+}
+
+/// Add or replace a protocol-level network interception rule for a profile.
+/// Rules live in backend memory (like init scripts) and are re-applied on the
+/// next launch while this backend process is alive. Rule shape:
+/// { id, url (glob with *), method?, block?, request?{url,method,headers,post_data},
+///   response?{status,headers,content_type,body,mock,mock_status} }.
+/// block aborts the request, response.mock short-circuits without a network
+/// call, request edits rewrite the outgoing request, and response fields
+/// rewrite the real response body/status/headers.
+pub fn set_network_rule(profile_id: &str, rule: &Value) -> Result<Value> {
+    let rule: crate::fetch_intercept::NetRule = serde_json::from_value(rule.clone())
+        .map_err(|e| anyhow!("invalid network rule: {e}"))?;
+    crate::fetch_intercept::set_rule(profile_id, &rule)
+}
+
+/// List the network interception rules currently active for a profile.
+pub fn list_network_rules(profile_id: &str) -> Result<Value> {
+    crate::fetch_intercept::list_rules(profile_id)
+}
+
+/// Remove one network interception rule by id.
+pub fn remove_network_rule(profile_id: &str, id: &str) -> Result<Value> {
+    crate::fetch_intercept::remove_rule(profile_id, id)
+}
+
+/// Remove every network interception rule for a profile and stop its worker.
+pub fn clear_network_rules(profile_id: &str) -> Result<Value> {
+    crate::fetch_intercept::clear_rules(profile_id)
+}
+
 // ---- account pool (账号池) tools ----
 
 /// Query / filter accounts. Filters are optional and combinable.
