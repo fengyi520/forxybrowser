@@ -1961,6 +1961,57 @@ fn network_chain() -> NetworkChain {
     }
 }
 
+// ---- engine-level network interception & injection UI (方案B/方案A 前端) ----
+
+/// List protocol-level interception rules for a profile (mirrors REST
+/// GET /profiles/:id/net-rules). Rules live in backend memory and are
+/// re-applied when the profile launches, so the profile may be stopped.
+#[tauri::command]
+fn net_rules_list(profile_id: String) -> Result<Value, String> {
+    crate::fetch_intercept::list_rules(&profile_id).map_err(|e| e.to_string())
+}
+
+/// Upsert one protocol-level interception rule (REST PUT /profiles/:id/net-rules).
+#[tauri::command]
+fn net_rule_set(profile_id: String, rule: Value) -> Result<Value, String> {
+    let rule: crate::fetch_intercept::NetRule =
+        serde_json::from_value(rule).map_err(|e| format!("invalid network rule: {e}"))?;
+    crate::fetch_intercept::set_rule(&profile_id, &rule).map_err(|e| e.to_string())
+}
+
+/// Remove one rule by id and refresh the worker (REST DELETE /net-rules/:rule_id).
+#[tauri::command]
+fn net_rule_remove(profile_id: String, rule_id: String) -> Result<Value, String> {
+    crate::fetch_intercept::remove_rule(&profile_id, &rule_id).map_err(|e| e.to_string())
+}
+
+/// Clear every rule for a profile and stop its worker (REST DELETE /net-rules).
+#[tauri::command]
+fn net_rules_clear(profile_id: String) -> Result<Value, String> {
+    crate::fetch_intercept::clear_rules(&profile_id).map_err(|e| e.to_string())
+}
+
+/// List engine-level init scripts for a profile (REST GET /init-scripts).
+#[tauri::command]
+fn init_scripts_list(profile_id: String) -> Result<Value, String> {
+    crate::cdp_min::list_init_scripts(&profile_id).map_err(|e| e.to_string())
+}
+
+/// Engine-level injection: runs now and on every future document; requires a
+/// RUNNING profile with CDP (REST POST /init-scripts).
+#[tauri::command]
+async fn init_script_inject(profile_id: String, source: String) -> Result<Value, String> {
+    crate::cdp_min::inject_init_script(&profile_id, &source)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Stop injecting the init script at `index` (REST DELETE /init-scripts/:index).
+#[tauri::command]
+fn init_script_remove(profile_id: String, index: usize) -> Result<Value, String> {
+    crate::cdp_min::remove_init_script(&profile_id, index).map_err(|e| e.to_string())
+}
+
 // ---- Automation API ----
 
 /// API connection info: base URL + permanent Bearer JWT (no raw key exposed).
@@ -2347,6 +2398,13 @@ pub fn run() {
             system_proxy_geo,
             ip_env_probe,
             network_chain,
+            net_rules_list,
+            net_rule_set,
+            net_rule_remove,
+            net_rules_clear,
+            init_scripts_list,
+            init_script_inject,
+            init_script_remove,
             sync_groups,
             sync_set_tabs,
             sync_tabs_enabled,
