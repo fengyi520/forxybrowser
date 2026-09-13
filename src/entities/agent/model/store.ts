@@ -133,8 +133,27 @@ export const useAgent = create<AgentState>((set, get) => ({
     const history = [...get().messages, userMsg];
     const placeholder: AgentMessage = { role: "assistant", content: "" };
     set({ messages: [...history, placeholder], busy: true, error: null, progress: null });
+
+    // First message in an unsaved "New chat": promote it to a real persisted
+    // session so the conversation survives switching to another session,
+    // creating a new one, or restarting the app. The backend only persists
+    // turns that carry a session id.
+    let sessionId = get().activeSessionId;
+    if (!sessionId) {
+      try {
+        const { session } = await agentSessionCreate();
+        sessionId = session.id;
+        set({ activeSessionId: session.id, error: null });
+        void get().loadSessions();
+      } catch {
+        // Best-effort persistence: still let the turn run unsaved when the
+        // session create fails.
+        sessionId = null;
+      }
+    }
+
     try {
-      const reply = await agentChatStream(history, get().activeSessionId, (ev) => {
+      const reply = await agentChatStream(history, sessionId, (ev) => {
         if (ev.type === "progress") {
           // Tool-loop activity: update the indicator, never append to the
           // assistant bubble. The next token / final reply keeps the bubble
@@ -185,7 +204,7 @@ export const useAgent = create<AgentState>((set, get) => ({
         return { messages: msgs, busy: false, progress: null };
       });
       // The turn updated the session; refresh the sidebar metadata.
-      if (get().activeSessionId) void get().loadSessions();
+      if (sessionId) void get().loadSessions();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       set((st) => ({
