@@ -153,6 +153,13 @@ fn tools() -> Value {
             "parameters": { "type": "object", "properties": {} }
         }},
         { "type": "function", "function": {
+            "name": "docs_search",
+            "description": "Search the Agent documentation index (builtin troubleshooting docs + user-imported documents) for a query. Returns ranked matches with titles, categories and a snippet. Use this FIRST when the user hits an error (startup/proxy/CDP/network intercept/401/cookie/MCP...) or asks how a feature works — quote the exact fix instead of guessing.",
+            "parameters": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Keywords to search, e.g. 'socks5h', '401', 'init script'" }
+            }, "required": ["query"] }
+        }},
+        { "type": "function", "function": {
             "name": "memory_profile",
             "description": "Profile/account-scoped structured memory: reads or writes metadata tied to one profile_id (or account_id). Keys like warming_day keep state such as 'this account is on day N'. Pass value to write, omit value to read; omit key with no value to dump everything for the scope.",
             "parameters": { "type": "object", "properties": {
@@ -755,6 +762,9 @@ Common workflows:\
   list_running. Never claim the windows were stopped until list_running says so.\
 - before any page tool: find the id with list_profiles or profile_info, \
   start_profile, then navigate / get_content / evaluate / click / fill on that id.\
+\
+- troubleshooting: before guessing at a fix, call docs_search with the error \
+  text / feature name to pull the exact remedy from the documentation index.\
 Report results concisely as plain text; state clearly when a profile is not \
 running or a tool call failed.";
 
@@ -1997,6 +2007,10 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
         }
         "tool_index" => {
             Ok(crate::agent_tools::tool_index())
+        }
+        "docs_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or_default();
+            crate::agent_docs::search(query, 8).map_err(|e| e.to_string())
         }
         "memory_profile" => {
             let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or_default();

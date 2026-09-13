@@ -19,6 +19,7 @@ import {
   webhookTest,
 } from "../../entities/settings";
 import { DataRootCard } from "../../features/manage-profiles/ui/DataRootCard";
+import { AgentDocsCard } from "../../features/agent-docs/ui/AgentDocsCard";
 import { useT } from "../../shared/i18n";
 import { useLang, type Lang } from "../../shared/i18n/store";
 
@@ -517,6 +518,10 @@ export function SettingsPage() {
             onChange={(checked) => setAgentPrefs({ notifications_enabled: checked })}
           />
         </div>
+      </SettingsCard>
+
+      <SettingsCard title={t("Agent documentation index")}>
+        <AgentDocsCard />
       </SettingsCard>
 
       <SettingsCard title={t("Proxy geo checker")}>

@@ -28,6 +28,7 @@ mod settings;
 mod accounts;
 mod agent_script;
 mod agent_tools;
+mod agent_docs;
 mod alerts;
 mod fingerprint_templates;
 mod proxy_pool;
@@ -1886,6 +1887,47 @@ fn settings_save(mut value: settings::Settings) -> Result<(), String> {
     settings::save(&value).map_err(|e| e.to_string())
 }
 
+// ---- Agent documentation index (文档索引导入) ----
+
+/// All documents: builtin knowledge docs + user-imported ones. The list is
+/// rebuilt from disk on every call, so imports show up immediately.
+#[tauri::command]
+fn docs_list() -> Result<Value, String> {
+    let docs = crate::agent_docs::list().map_err(|e| e.to_string())?;
+    let builtin = docs.iter().filter(|d| d.source == "builtin").count();
+    Ok(serde_json::json!({
+        "docs": docs,
+        "builtin_count": builtin,
+        "user_count": docs.len() - builtin,
+    }))
+}
+
+/// Create or update an imported document. id empty/omitted creates a new
+/// entry; builtin documents are read-only.
+#[tauri::command]
+fn docs_add(
+    title: String,
+    category: String,
+    tags: Vec<String>,
+    content: String,
+    id: Option<String>,
+) -> Result<Value, String> {
+    let doc = crate::agent_docs::save_entry(
+        id.as_deref().unwrap_or(""),
+        &title,
+        &category,
+        &tags,
+        &content,
+    )
+    .map_err(|e| e.to_string())?;
+    serde_json::to_value(&doc).map_err(|e| e.to_string())
+}
+
+/// Remove an imported document by id (builtin docs are read-only).
+#[tauri::command]
+fn docs_remove(id: String) -> Result<bool, String> {
+    crate::agent_docs::remove(&id).map_err(|e| e.to_string())
+}
 #[derive(serde::Serialize)]
 struct NetworkHop {
     kind: String,
@@ -2382,6 +2424,9 @@ pub fn run() {
             fingerprint_coherence,
             settings_get,
             settings_save,
+            docs_list,
+            docs_add,
+            docs_remove,
             agent_chat,
             agent_chat_stream,
             agent_config,
@@ -2586,9 +2631,3 @@ pub fn run() {
             }
         });
 }
-
-
-
-
-
-

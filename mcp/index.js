@@ -1476,6 +1476,57 @@ server.tool(
   },
 );
 
+// ================= Agent docs (文档索引导入) =================
+//
+// The Agent documentation index: builtin troubleshooting docs plus documents
+// the user imports from the settings page. `docs_search` is the first stop
+// for "an error happened / how do I do X" — it returns ranked fixes.
+
+server.tool(
+  "docs_search",
+  "Search the Agent documentation index (builtin troubleshooting docs + user-imported documents) for a query. Returns ranked matches with titles, categories, tags and a snippet. Call this first when the user hits an error or asks how a feature works.",
+  { query: z.string().describe("Keywords to search, e.g. 'socks5h', '401', 'init script'") },
+  async ({ query }) =>
+    text(
+      await api(
+        `/agents/docs/search?q=${encodeURIComponent(query)}`,
+      ),
+    ),
+);
+
+server.tool(
+  "docs_list",
+  "List every document in the Agent documentation index (builtin + imported), with counts.",
+  {},
+  async () => text(await api("/agents/docs")),
+);
+
+server.tool(
+  "docs_add",
+  "Import a document into the Agent documentation index. `title` and `content` are required; `category` and `tags` make it easier to find. Content may be plain text or Markdown.",
+  {
+    title: z.string(),
+    content: z.string(),
+    category: z.string().optional(),
+    tags: z.array(z.string()).optional(),
+  },
+  async ({ title, content, category, tags }) =>
+    text(
+      await api("/agents/docs", {
+        method: "POST",
+        body: { title, content, category: category ?? "", tags: tags ?? [] },
+      }),
+    ),
+);
+
+server.tool(
+  "docs_remove",
+  "Remove an imported document from the Agent documentation index by its id (builtin documents are read-only).",
+  { id: z.string() },
+  async ({ id }) =>
+    text(await api(`/agents/docs/${encodeURIComponent(id)}`, { method: "DELETE" })),
+);
+
 // ---------- run ----------
 //
 // Two transports:

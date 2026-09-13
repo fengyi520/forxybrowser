@@ -66,6 +66,26 @@ export type WebhookSettings = {
   timeout_ms: number;
 };
 
+/** One document in the Agent documentation index (builtin or user-imported). */
+export type AgentDoc = {
+  id: string;
+  title: string;
+  /** Free-form category, e.g. "启动" / "代理" / "AI 网关". */
+  category: string;
+  tags: string[];
+  /** Plain text or Markdown body, searched as-is. */
+  content: string;
+  /** "builtin" | "user". */
+  source: string;
+  added_at: string;
+};
+
+export type AgentDocList = {
+  docs: AgentDoc[];
+  builtin_count: number;
+  user_count: number;
+};
+
 /** Preferences for the built-in AI Agent; snake_case matches the Rust side. */
 export type AgentPrefs = {
   /** "auto" (follow the user) | "zh" | "en". */

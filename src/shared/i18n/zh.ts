@@ -206,6 +206,25 @@ export const zh: Record<string, string> = {
   "Double-confirm destructive actions": "危险操作需二次确认",
   "Cross-session memory": "跨会话记忆",
   "Proactive alerts (cookie expiry / failing proxy)": "主动提醒（Cookie 失效 / 代理失败）",
+  "Agent documentation index": "Agent 文档索引导入",
+  "The Agent keeps a searchable knowledge index. Builtin troubleshooting docs cover startup/proxy/CDP/network-intercept/AI-gateway errors; you can import your own Markdown/text notes (or paste them) so the Agent can locate the exact fix for your workflow instead of guessing. When you ask about an error, the Agent reads this index first.":
+    "Agent 维护一个可检索的知识索引：内置排错文档覆盖 启动 / 代理 / CDP / 网络拦截 / AI 网关 等常见错误；你也可以导入自己的 Markdown/文本笔记（或直接粘贴），让 Agent 遇到问题时能直接定位到你的工作流对应的修复步骤，而不是靠猜。你询问报错时，Agent 会先检索这份索引。",
+  "Builtin {v} docs": "内置文档 {v} 篇",
+  "Imported {v}": "已导入 {v} 篇",
+  "Import a file": "导入本地文件",
+  "Import .md / .txt": "导入 .md / .txt",
+  "The file name becomes the document title and its content is indexed verbatim. Supported: .md, .mdx, .txt, .markdown.":
+    "文件名会作为文档标题，正文内容原样建入索引。支持 .md、.mdx、.txt、.markdown。",
+  "Or paste a note": "或粘贴笔记",
+  "Title (required)": "标题（必填）",
+  "Category (optional)": "分类（可选）",
+  "Content (required, plain text or Markdown)": "内容（必填，纯文本或 Markdown）",
+  "Add to index": "加入索引",
+  "Imported documents": "已导入文档",
+  "No category": "未分类",
+  "File import": "文件导入",
+  "Document added to the index.": "文档已加入索引。",
+  "Document removed.": "文档已删除。",
   "Baked into the Agent's system prompt and confirmation flow: reply language, how detailed answers are, whether state-changing tools ask before they run, memory, and proactive alerts. The Agent page uses these settings immediately.":
     "这些偏好会注入助手（Agent）的系统提示词与确认流程：回复语言、回答详略、有状态操作是否先征询确认、跨会话记忆以及主动提醒。助手页面会立即生效。",
 

@@ -1721,6 +1721,71 @@ async fn delete_init_script_ep(Path((id, index)): Path<(String, usize)>) -> ApiR
     Ok(Json(out))
 }
 
+// ---- Agent documentation index (文档索引导入) ----
+
+/// GET /agents/docs — all documents (builtin knowledge + user imports) with counts.
+async fn docs_list_ep() -> ApiResult {
+    let docs = crate::agent_docs::list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let builtin = docs.iter().filter(|d| d.source == "builtin").count();
+    Ok(Json(json!({
+        "docs": docs,
+        "builtin_count": builtin,
+        "user_count": docs.len() - builtin,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DocBody {
+    #[serde(default)]
+    id: String,
+    title: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    content: String,
+}
+
+/// POST /agents/docs — import a document into the Agent's searchable index.
+async fn docs_create_ep(Json(body): Json<DocBody>) -> ApiResult {
+    let doc = crate::agent_docs::save_entry(
+        &body.id,
+        &body.title,
+        &body.category,
+        &body.tags,
+        &body.content,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::notify_store_changed("agent-docs");
+    let v = serde_json::to_value(&doc).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(v))
+}
+
+/// DELETE /agents/docs/:id — remove an imported document (builtin = read-only).
+async fn docs_delete_ep(Path(id): Path<String>) -> ApiResult {
+    let removed = crate::agent_docs::remove(&id)
+        .map_err(|e| {
+            let m = e.to_string();
+            if m.contains("not found") {
+                err(StatusCode::NOT_FOUND, m)
+            } else {
+                err(StatusCode::BAD_REQUEST, m)
+            }
+        })?;
+    crate::notify_store_changed("agent-docs");
+    Ok(Json(json!({ "deleted": removed })))
+}
+
+/// GET /agents/docs/search?q=… — ranked keyword search; also used by the
+/// MCP / OpenAI `docs_search` tool so external agents can locate fixes.
+async fn docs_search_ep(Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    let query = q.get("q").cloned().unwrap_or_default();
+    let out = crate::agent_docs::search(&query, 20)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
 // ---- server ----
 
 fn api_router() -> Router {
@@ -1774,6 +1839,9 @@ fn api_router() -> Router {
         .route("/profiles/:id/net-rules/:rule_id", delete(delete_net_rule))
         .route("/profiles/:id/init-scripts", get(list_init_scripts_ep).post(inject_init_script_ep))
         .route("/profiles/:id/init-scripts/:index", delete(delete_init_script_ep))
+        .route("/agents/docs", get(docs_list_ep).post(docs_create_ep))
+        .route("/agents/docs/search", get(docs_search_ep))
+        .route("/agents/docs/:id", delete(docs_delete_ep))
         .nest("/v1", crate::openai_api::router())
         .route_layer(middleware::from_fn(auth))
 }
@@ -1938,6 +2006,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_docs_crud_and_search() {
+        set_secret("t");
+        let tok = bearer("t");
+
+        // create a doc -> 200, source user, has id
+        let res = app()
+            .oneshot(json_req(
+                "POST",
+                "/agents/docs",
+                &tok,
+                r#"{"title":"测试文档","category":"代理","tags":["socks5h"],"content":"body mentions socks5h import drop"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert_eq!(v["source"], json!("user"));
+        let id = v["id"].as_str().unwrap().to_string();
+
+        // visible in the list
+        let res = app()
+            .oneshot(req_get("/agents/docs", Some(&tok)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert!(v["user_count"].as_u64().unwrap() >= 1);
+        assert!(v["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == id));
+
+        // ranked search finds it
+        let res = app()
+            .oneshot(req_get("/agents/docs/search?q=socks5h", Some(&tok)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert!(v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == id));
+
+        // delete -> gone
+        let res = app()
+            .oneshot(json_req("DELETE", &format!("/agents/docs/{id}"), &tok, ""))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app()
+            .oneshot(req_get("/agents/docs", Some(&tok)))
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert!(!v["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == id));
+
+        // builtin docs are read-only -> 400
+        let res = app()
+            .oneshot(json_req("DELETE", "/agents/docs/builtin-1", &tok, ""))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+    #[tokio::test]
     async fn init_scripts_list_empty_for_unknown_profile() {
         set_secret("t");
         let tok = bearer("t");
@@ -1952,4 +2095,3 @@ mod tests {
         assert_eq!(v["count"], json!(0));
     }
 }
-
