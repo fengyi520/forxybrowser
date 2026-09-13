@@ -533,6 +533,9 @@ async fn loop_fn() {
                 execute_and_mark(&task).await;
             }
         }
+        // Autonomous weekly 养号 report (Settings → report_schedule). Fires
+        // at most once per week and re-arms on restart.
+        crate::alerts::maybe_fire_scheduled_report(&now);
     }
 }
 

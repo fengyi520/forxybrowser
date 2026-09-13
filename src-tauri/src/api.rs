@@ -302,6 +302,9 @@ struct CreateReq {
     /// Custom upstream proxy string (host:port or scheme://user:pass@host:port),
     /// used when `network == "custom"`.
     network_proxy: Option<String>,
+    /// Data-saver (save-data) mode: "off" | "images" | "images_video"
+    /// | "images_video_font". Omitted/empty = off.
+    save_data: Option<String>,
     fingerprint: Value,
 }
 
@@ -352,6 +355,9 @@ async fn persist_created(folder_override: Option<String>, body: CreateReq) -> Ap
         })?;
         meta["network_proxy"] = serde_json::to_value(up).unwrap_or(Value::Null);
     }
+    if let Some(s) = body.save_data.as_ref().filter(|s| !s.trim().is_empty()) {
+        meta["save_data"] = json!(s.trim());
+    }
     crate::ensure_default_noise(&mut cfg);
     cfg.insert("_meta".into(), meta);
 
@@ -385,6 +391,7 @@ pub(crate) async fn create_with_fingerprint(
         extensions: None,
         network: None,
         network_proxy: None,
+        save_data: None,
         fingerprint: fp_resp.get("fingerprint").cloned().unwrap_or(Value::Null),
     };
     let Json(created) = persist_created(None, body).await.map_err(|e| (e.0, e.1))?;
@@ -409,6 +416,8 @@ struct TempReq {
     network: Option<String>,
     /// Custom upstream proxy string, used when `network == "custom"`.
     network_proxy: Option<String>,
+    /// Data-saver mode: "off" | "images" | "images_video" | "images_video_font".
+    save_data: Option<String>,
     /// Per vector: `{"canvas": true}` or a full block. Omitted vectors stay off.
     noise: Option<Value>,
 }
@@ -444,6 +453,9 @@ async fn create_temporary(Json(body): Json<TempReq>) -> ApiResult {
             err(StatusCode::BAD_REQUEST, format!("unparseable network_proxy: {nstr}"))
         })?;
         meta["network_proxy"] = serde_json::to_value(up).unwrap_or(Value::Null);
+    }
+    if let Some(s) = body.save_data.as_ref().filter(|s| !s.trim().is_empty()) {
+        meta["save_data"] = json!(s.trim());
     }
     cfg.insert("_meta".into(), meta);
 
@@ -541,6 +553,8 @@ struct EditReq {
     network: Option<String>,
     /// Custom upstream proxy string, used when `network == "custom"`.
     network_proxy: Option<String>,
+    /// Data-saver mode; "" clears back to off.
+    save_data: Option<String>,
     /// Replace stored fingerprint verbatim.
     fingerprint: Option<Value>,
 }
@@ -620,6 +634,10 @@ async fn edit_profile(Path(id): Path<String>, Json(body): Json<EditReq>) -> ApiR
         })?;
         stored.meta.network_proxy = Some(up);
     }
+    // Data-saver (save-data) mode: "" clears back to off.
+    if let Some(s) = body.save_data.as_ref() {
+        stored.meta.save_data = (!s.is_empty()).then(|| s.clone());
+    }
 
     crate::profile::save_raw(&mut stored)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -628,6 +646,10 @@ async fn edit_profile(Path(id): Path<String>, Json(body): Json<EditReq>) -> ApiR
         crate::profile::set_folder(&id, f)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
+
+    // Hot-apply the (possibly changed) data-saver mode to the live worker.
+    let save_mode = stored.meta.save_data.as_deref().unwrap_or("off");
+    let _ = crate::fetch_intercept::set_save_data(&id, save_mode);
 
     let updated = crate::profile::load_raw(&id)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1671,6 +1693,40 @@ async fn clear_net_rules(Path(id): Path<String>) -> ApiResult {
     Ok(Json(out))
 }
 
+/// GET /profiles/:id/save-data — current data-saver mode for a profile.
+async fn get_save_data_ep(Path(id): Path<String>) -> ApiResult {
+    let mode = crate::fetch_intercept::save_data_mode(&id)
+        .unwrap_or_else(|| "off".to_string());
+    Ok(Json(json!({ "profile_id": id, "save_data": mode })))
+}
+
+#[derive(Deserialize)]
+struct SaveDataBody {
+    mode: String,
+}
+
+/// PUT /profiles/:id/save-data — persist + live-apply a data-saver mode.
+/// mode: "off" | "images" | "images_video" | "images_video_font".
+async fn set_save_data_ep(Path(id): Path<String>, Json(body): Json<SaveDataBody>) -> ApiResult {
+    let mut stored = crate::profile::load_raw(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let m = body.mode.trim();
+    if !matches!(m, "off" | "" | "images" | "images_video" | "images_video_font") {
+        return Err(err(StatusCode::BAD_REQUEST, format!("invalid save-data mode: {m}")));
+    }
+    stored.meta.save_data = if m.is_empty() || m == "off" {
+        None
+    } else {
+        Some(m.to_string())
+    };
+    crate::profile::save_raw(&mut stored)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out = crate::fetch_intercept::set_save_data(&id, if m.is_empty() { "off" } else { m })
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::notify_store_changed("profiles");
+    Ok(Json(out))
+}
+
 #[derive(Deserialize)]
 struct InitScriptBody {
     source: String,
@@ -1721,6 +1777,219 @@ async fn delete_init_script_ep(Path((id, index)): Path<(String, usize)>) -> ApiR
     Ok(Json(out))
 }
 
+// ---- packet capture (抓包面板) ----
+
+#[derive(Deserialize)]
+struct PacketListQuery {
+    limit: Option<usize>,
+    url: Option<String>,
+    status: Option<String>,
+    method: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+/// GET /profiles/:id/packets — list captured packets, newest first, with
+/// optional query filters ?limit=&url=&status=&method=&type=.
+async fn list_packets_ep(Path(id): Path<String>, Query(q): Query<PacketListQuery>) -> ApiResult {
+    Ok(Json(crate::packet_capture::list(
+        &id,
+        q.limit,
+        q.url.as_deref(),
+        q.status.as_deref(),
+        q.method.as_deref(),
+        q.kind.as_deref(),
+    )))
+}
+
+/// GET /profiles/:id/packets/:pid — one full record incl. headers + body.
+async fn get_packet_ep(Path((id, pid)): Path<(String, String)>) -> ApiResult {
+    match crate::packet_capture::get(&id, &pid) {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(err(StatusCode::NOT_FOUND, e.to_string())),
+    }
+}
+
+/// DELETE /profiles/:id/packets — clear the in-memory buffer + JSONL file.
+async fn clear_packets_ep(Path(id): Path<String>) -> ApiResult {
+    Ok(Json(crate::packet_capture::clear(&id)))
+}
+
+/// POST /profiles/:id/packets/capture — apply a partial capture-config patch
+/// ({ enabled, body_capture, max_body_bytes, persist, filter_urls,
+///   capture_types, skip_data, buffer_size, redact_sensitive }) and restart
+/// the worker.
+async fn set_packet_capture_ep(Path(id): Path<String>, Json(patch): Json<Value>) -> ApiResult {
+    let patch: crate::packet_capture::PacketCapturePatch = serde_json::from_value(patch)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid capture config: {e}")))?;
+    let out = crate::packet_capture::configure(&id, &patch)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// GET /profiles/:id/packets/status — worker liveness + config snapshot.
+async fn packet_status_ep(Path(id): Path<String>) -> ApiResult {
+    Ok(Json(crate::packet_capture::status(&id)))
+}
+
+/// GET /profiles/:id/packets/export.har — all captured packets as an
+/// HTTP Archive (HAR 1.2) document. Sensitive headers are already masked
+/// when the profile's redact_sensitive config is on.
+async fn export_packets_har_ep(Path(id): Path<String>) -> ApiResult {
+    let har = crate::packet_capture::export_har(&id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(har))
+}
+
+// ---- protocol replay (协议重放器) ----
+
+/// GET /replays — all replay templates, newest first.
+async fn list_replays_ep() -> ApiResult {
+    let list = crate::packet_replay::list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(list)))
+}
+
+/// GET /replays/:id — one replay template.
+async fn get_replay_ep(Path(id): Path<String>) -> ApiResult {
+    match crate::packet_replay::get(&id) {
+        Ok(t) => Ok(Json(json!(t))),
+        Err(e) => Err(err(StatusCode::NOT_FOUND, e.to_string())),
+    }
+}
+
+/// POST /replays — create a replay template (抓包 → 存模板 / 手写).
+async fn create_replay_ep(Json(body): Json<crate::packet_replay::ReplayTemplateInput>) -> ApiResult {
+    let tpl = crate::packet_replay::save_entry(body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!(tpl)))
+}
+
+/// PUT /replays/:id — update an existing replay template.
+async fn update_replay_ep(Path(id): Path<String>, Json(body): Json<crate::packet_replay::ReplayTemplateInput>) -> ApiResult {
+    let mut input = body;
+    input.id = id;
+    let tpl = crate::packet_replay::save_entry(input)
+        .map_err(|e| {
+            if e.to_string().starts_with("no replay template") {
+                err(StatusCode::NOT_FOUND, e.to_string())
+            } else {
+                err(StatusCode::BAD_REQUEST, e.to_string())
+            }
+        })?;
+    Ok(Json(json!(tpl)))
+}
+
+/// DELETE /replays/:id — remove a replay template.
+async fn delete_replay_ep(Path(id): Path<String>) -> ApiResult {
+    let removed = crate::packet_replay::delete(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": removed })))
+}
+
+#[derive(Deserialize)]
+struct ReplayImportBody {
+    packet_id: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// POST /profiles/:id/replays/import — turn a captured packet into a template.
+async fn import_packet_replay_ep(Path(id): Path<String>, Json(body): Json<ReplayImportBody>) -> ApiResult {
+    let tpl = crate::packet_replay::from_packet(&id, &body.packet_id, &body.name)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!(tpl)))
+}
+
+#[derive(Deserialize)]
+struct ReplayRunBody {
+    profile_id: String,
+    #[serde(default)]
+    overrides: crate::packet_replay::ReplayOverrides,
+}
+
+/// POST /replays/:id/run — replay a template inside the profile's own page
+/// session (自动带环境指纹/代理/登录态三件套).
+async fn run_replay_ep(Path(id): Path<String>, Json(body): Json<ReplayRunBody>) -> ApiResult {
+    let out = crate::packet_replay::run(&body.profile_id, &id, &body.overrides)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct ReplayBatchBody {
+    profile_id: String,
+    #[serde(default)]
+    items: Vec<crate::packet_replay::ReplayOverrides>,
+    #[serde(default)]
+    stop_on_error: bool,
+}
+
+/// POST /replays/:id/batch — run the template once per override item
+/// (按变量循环 / 多账号批量).
+async fn run_replay_batch_ep(Path(id): Path<String>, Json(body): Json<ReplayBatchBody>) -> ApiResult {
+    let out = crate::packet_replay::run_batch(&body.profile_id, &id, body.items, body.stop_on_error)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct ReplayExportBody {
+    id: String,
+    #[serde(default = "default_export_lang")]
+    lang: String,
+}
+
+fn default_export_lang() -> String {
+    "curl".to_string()
+}
+
+/// POST /replays/export-code — render a template as curl / Python code.
+async fn export_replay_code_ep(Json(body): Json<ReplayExportBody>) -> ApiResult {
+    let code = crate::packet_replay::export_code(&body.id, &body.lang)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "id": body.id, "lang": body.lang, "code": code })))
+}
+
+#[derive(Deserialize)]
+struct ReplayInlineBody {
+    profile_id: String,
+    #[serde(default = "default_replay_method")]
+    method: String,
+    url: String,
+    #[serde(default)]
+    headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    vars: std::collections::BTreeMap<String, Value>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+fn default_replay_method() -> String {
+    "GET".to_string()
+}
+
+/// POST /replays/inline — ad-hoc replay without a saved template. The request
+/// leaves through the profile's own page session, so 指纹/代理/登录态三件套
+/// are exactly the environment's real ones.
+async fn inline_replay_ep(Json(body): Json<ReplayInlineBody>) -> ApiResult {
+    let out = crate::packet_replay::replay_inline(
+        &body.profile_id,
+        &body.method,
+        &body.url,
+        body.headers,
+        body.body,
+        body.vars,
+        body.timeout_ms.unwrap_or(30_000),
+    )
+    .await
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
 // ---- Agent documentation index (文档索引导入) ----
 
 /// GET /agents/docs — all documents (builtin knowledge + user imports) with counts.
@@ -1786,6 +2055,137 @@ async fn docs_search_ep(Query(q): Query<HashMap<String, String>>) -> ApiResult {
     Ok(Json(out))
 }
 
+// ---- proactive reports (主动报告/周报) ----
+
+/// GET /agents/reports?kind=weekly|health|fired&limit=N — saved weekly
+/// reports, health snapshots and the fired alert log, newest first.
+async fn reports_history_ep(Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    let kind = q.get("kind").cloned();
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(20);
+    let out = crate::alerts::report_history(kind, limit)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// POST /agents/reports/weekly — generate + persist the weekly report now
+/// (webhook push follows the existing `report.weekly` subscription).
+async fn reports_weekly_ep() -> ApiResult {
+    let text = crate::alerts::weekly_report()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut v = serde_json::to_value(crate::alerts::report_history(
+        Some("weekly".into()),
+        1,
+    ))
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    v["markdown"] = json!(text);
+    Ok(Json(v))
+}
+
+/// POST /agents/reports/health — run the proactive scan, fire alert webhooks
+/// and persist a full health snapshot.
+async fn reports_health_ep() -> ApiResult {
+    let out = crate::alerts::health_scan_and_snapshot()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+// ---- SMS verification-code center (接码中心) ----
+
+/// GET /sms/settings — active 5sim-style prefs (normalised).
+async fn sms_settings_get_ep() -> ApiResult {
+    let prefs = crate::sms::settings_get()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(prefs)))
+}
+
+/// PUT /sms/settings — persist provider prefs.
+async fn sms_settings_set_ep(Json(body): Json<crate::settings::SmsPrefs>) -> ApiResult {
+    let prefs = crate::sms::settings_set(body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!(prefs)))
+}
+
+/// GET /sms/profile — provider account / balance.
+async fn sms_profile_ep() -> ApiResult {
+    let out = crate::sms::profile()
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// GET /sms/countries — provider country list with products (rent form).
+async fn sms_countries_ep() -> ApiResult {
+    let out = crate::sms::countries()
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
+/// GET /sms/prices?country=rus&product=instagram — operator/price list.
+async fn sms_prices_ep(Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    let country = q.get("country").cloned().unwrap_or_default();
+    let product = q.get("product").cloned().unwrap_or_default();
+    let out = crate::sms::prices(&country, &product)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// GET /sms/orders — local order history, newest first.
+async fn sms_history_ep() -> ApiResult {
+    let list = crate::sms::history()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(list)))
+}
+
+#[derive(Deserialize)]
+struct SmsOrderBody {
+    country: String,
+    #[serde(default)]
+    operator: String,
+    product: String,
+}
+
+/// POST /sms/orders — rent a number for country/product.
+async fn sms_order_ep(Json(body): Json<SmsOrderBody>) -> ApiResult {
+    let out = crate::sms::order(&body.country, &body.operator, &body.product)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
+/// DELETE /sms/orders/:id — drop the local order record.
+async fn sms_delete_ep(Path(id): Path<String>) -> ApiResult {
+    crate::sms::delete(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+/// POST /sms/orders/:id/check|finish|cancel — poll / finish / cancel.
+async fn sms_check_ep(Path(id): Path<String>) -> ApiResult {
+    let out = crate::sms::check(&id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
+async fn sms_finish_ep(Path(id): Path<String>) -> ApiResult {
+    let out = crate::sms::finish(&id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
+async fn sms_cancel_ep(Path(id): Path<String>) -> ApiResult {
+    let out = crate::sms::cancel(&id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
 // ---- server ----
 
 fn api_router() -> Router {
@@ -1837,11 +2237,36 @@ fn api_router() -> Router {
         .route("/profiles/:id/script/test", post(script_test_ep))
         .route("/profiles/:id/net-rules", get(list_net_rules).put(set_net_rule).delete(clear_net_rules))
         .route("/profiles/:id/net-rules/:rule_id", delete(delete_net_rule))
+        .route("/profiles/:id/save-data", get(get_save_data_ep).put(set_save_data_ep))
         .route("/profiles/:id/init-scripts", get(list_init_scripts_ep).post(inject_init_script_ep))
         .route("/profiles/:id/init-scripts/:index", delete(delete_init_script_ep))
+        .route("/profiles/:id/packets", get(list_packets_ep).delete(clear_packets_ep))
+        .route("/profiles/:id/packets/status", get(packet_status_ep))
+        .route("/profiles/:id/packets/capture", post(set_packet_capture_ep))
+        .route("/profiles/:id/packets/export.har", get(export_packets_har_ep))
+        .route("/profiles/:id/packets/:pid", get(get_packet_ep))
+        .route("/replays", get(list_replays_ep).post(create_replay_ep))
+        .route("/replays/export-code", post(export_replay_code_ep))
+        .route("/replays/inline", post(inline_replay_ep))
+        .route("/replays/:id", get(get_replay_ep).put(update_replay_ep).delete(delete_replay_ep))
+        .route("/replays/:id/run", post(run_replay_ep))
+        .route("/replays/:id/batch", post(run_replay_batch_ep))
+        .route("/profiles/:id/replays/import", post(import_packet_replay_ep))
         .route("/agents/docs", get(docs_list_ep).post(docs_create_ep))
         .route("/agents/docs/search", get(docs_search_ep))
         .route("/agents/docs/:id", delete(docs_delete_ep))
+        .route("/agents/reports", get(reports_history_ep))
+        .route("/agents/reports/weekly", post(reports_weekly_ep))
+        .route("/agents/reports/health", post(reports_health_ep))
+        .route("/sms/settings", get(sms_settings_get_ep).put(sms_settings_set_ep))
+        .route("/sms/profile", get(sms_profile_ep))
+        .route("/sms/prices", get(sms_prices_ep))
+        .route("/sms/countries", get(sms_countries_ep))
+        .route("/sms/orders", get(sms_history_ep).post(sms_order_ep))
+        .route("/sms/orders/:id", delete(sms_delete_ep))
+        .route("/sms/orders/:id/check", post(sms_check_ep))
+        .route("/sms/orders/:id/finish", post(sms_finish_ep))
+        .route("/sms/orders/:id/cancel", post(sms_cancel_ep))
         .nest("/v1", crate::openai_api::router())
         .route_layer(middleware::from_fn(auth))
 }
@@ -2093,5 +2518,96 @@ mod tests {
         let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
             .unwrap();
         assert_eq!(v["count"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn packets_status_configure_list_clear() {
+        set_secret("t");
+        let tok = bearer("t");
+        let pid = "test-packets-admin";
+
+        // default status: capture enabled, no worker (no CDP), empty buffer
+        let res = app()
+            .oneshot(req_get(&format!("/profiles/{pid}/packets/status"), Some(&tok)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert_eq!(v["profile_id"], json!(pid));
+        assert_eq!(v["config"]["enabled"], json!(true));
+        assert_eq!(v["config"]["body_capture"], json!(true));
+        assert_eq!(v["worker_alive"], json!(false));
+        assert_eq!(v["count"], json!(0));
+
+        // list is empty for an unknown profile
+        let res = app()
+            .oneshot(req_get(&format!("/profiles/{pid}/packets?limit=10"), Some(&tok)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert_eq!(v["count"], json!(0));
+        assert_eq!(v["packets"].as_array().unwrap().len(), 0);
+
+        // invalid patch -> 400
+        let res = app()
+            .oneshot(json_req(
+                "POST",
+                &format!("/profiles/{pid}/packets/capture"),
+                &tok,
+                r#"{"buffer_size":0}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // valid partial patch -> fresh status reflects it
+        let res = app()
+            .oneshot(json_req(
+                "POST",
+                &format!("/profiles/{pid}/packets/capture"),
+                &tok,
+                r#"{"enabled":false,"persist":true,"body_capture":false}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert_eq!(v["config"]["enabled"], json!(false));
+        assert_eq!(v["config"]["persist"], json!(true));
+        assert_eq!(v["config"]["body_capture"], json!(false));
+
+        // clear on an empty buffer -> ok
+        let res = app()
+            .oneshot(json_req("DELETE", &format!("/profiles/{pid}/packets"), &tok, ""))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert_eq!(v["ok"], json!(true));
+        assert_eq!(v["removed"], json!(0));
+
+        // fetching a nonexistent record -> 404
+        let res = app()
+            .oneshot(req_get(&format!("/profiles/{pid}/packets/nope"), Some(&tok)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // HAR export -> valid HAR 1.2 shell (empty entries for this profile)
+        let res = app()
+            .oneshot(req_get(&format!("/profiles/{pid}/packets/export.har"), Some(&tok)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+        assert_eq!(v["log"]["version"], json!("1.2"));
+        assert_eq!(v["log"]["creator"]["name"], json!("forxybrowser"));
+        assert_eq!(v["log"]["entries"].as_array().unwrap().len(), 0);
     }
 }

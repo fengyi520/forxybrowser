@@ -92,6 +92,7 @@ impl Tracker {
             // Stop the protocol-level Fetch interception worker (方案B) — its
             // CDP endpoint is gone, so retrying would just spin.
             crate::fetch_intercept::stop_worker(&profile_id);
+            crate::packet_capture::stop_worker(&profile_id);
             // Bump the persisted total runtime; non-temporary only (temp
             // profiles get deleted next line so their counter is moot).
             if !temporary {

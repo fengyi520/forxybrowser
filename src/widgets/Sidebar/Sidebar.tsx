@@ -19,7 +19,10 @@ import {
   ShardLogo,
   SyncIcon,
   ClockIcon,
+  NavReportsIcon,
+  NavPacketsIcon,
   FilterIcon,
+  NavSmsIcon,
 } from "../../shared/icons";
 import type { Section } from "../../shared/types";
 import { useNav } from "../../shared/model/navigation";
@@ -42,6 +45,9 @@ export function Sidebar() {
         { id: "proxies", label: t("Proxies"), svg: <RouteIcon className="size-[18px]" /> },
         { id: "proxy-pool", label: t("Proxy pools"), svg: <NavProxiesIcon className="size-[18px]" /> },
         { id: "network-hooks", label: t("Network hooks"), svg: <FilterIcon className="size-[18px]" /> },
+        { id: "packets", label: t("Packets"), svg: <NavPacketsIcon className="size-[18px]" /> },
+        { id: "replays", label: t("Replays"), svg: <NavScriptsIcon className="size-[18px]" /> },
+        { id: "sms", label: t("SMS codes"), svg: <NavSmsIcon className="size-[18px]" /> },
         { id: "sync", label: t("Window sync"), svg: <SyncIcon className="size-[18px]" /> },
       ],
     },
@@ -60,6 +66,7 @@ export function Sidebar() {
       label: t("System"),
       items: [
         { id: "schedules", label: t("Schedules"), svg: <ClockIcon className="size-[18px]" /> },
+        { id: "reports", label: t("Reports"), svg: <NavReportsIcon className="size-[18px]" /> },
         { id: "trash", label: t("Trash"), svg: <NavTrashIcon className="size-[18px]" /> },
         { id: "api", label: t("API"), svg: <NavApiIcon className="size-[18px]" /> },
         { id: "settings", label: t("Settings"), svg: <NavSettingsIcon className="size-[18px]" /> },
@@ -68,12 +75,12 @@ export function Sidebar() {
   ];
 
   return (
-    <aside className="flex flex-col border-r border-stroke-soft-200 bg-bg-white-0 py-2.5 pl-5 pr-2.5">
+    <aside className="flex min-h-0 flex-col border-r border-stroke-soft-200 bg-bg-white-0 py-2.5 pl-5 pr-2.5">
       <div className="flex items-center gap-2.5 pb-3.5 pt-1.5 text-label-sm font-bold tracking-tight text-text-strong-950">
         <span className="text-primary-base"><ShardLogo /></span>
         <span>forxybrowser</span>
       </div>
-      <nav>
+      <nav className="min-h-0 flex-1 overflow-y-auto scrollbar pr-1">
         {sections.map((sec) => (
           <div key={sec.label} className="mt-3.5 flex flex-col gap-1.5 first:mt-1">
             <div className="px-2 pb-1.5 text-subheading-2xs text-text-soft-400">{sec.label}</div>
@@ -102,7 +109,7 @@ export function Sidebar() {
           </div>
         ))}
       </nav>
-      <div className="mt-auto border-t border-stroke-soft-200 pt-2">
+      <div className="mt-auto shrink-0 border-t border-stroke-soft-200 pt-2">
         <ThemeSwitch />
       </div>
     </aside>

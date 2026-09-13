@@ -255,6 +255,10 @@ pub fn check_static(cfg: &Map<String, Value>) -> Vec<CoherenceIssue> {
     }
 
     // ---- screen sanity ----
+    // Phones legitimately render below 800x600 — only flag desktop claims.
+    let mobile_vp = mobile.unwrap_or(false)
+        || platform.eq_ignore_ascii_case("android")
+        || platform.eq_ignore_ascii_case("ios");
     let sw = screen.and_then(|s| s.get("width")).and_then(|v| v.as_u64());
     let sh = screen.and_then(|s| s.get("height")).and_then(|v| v.as_u64());
     match (sw, sh) {
@@ -266,7 +270,7 @@ pub fn check_static(cfg: &Map<String, Value>) -> Vec<CoherenceIssue> {
                 Some(format!("{w}x{h}")),
             ));
         }
-        (Some(w), Some(h)) if w < 800 || h < 600 => {
+        (Some(w), Some(h)) if !mobile_vp && (w < 800 || h < 600) => {
             out.push(CoherenceIssue::info(
                 "screen",
                 format!("屏幕分辨率 {w}x{h} 偏小，若非故意设置容易显得异常"),
@@ -588,7 +592,16 @@ fn ua_segment(ua: &str) -> Option<&str> {
     let open = ua.find('(')?;
     let close = ua[open..].find(')')? + open;
     let inner = &ua[open + 1..close];
-    Some(inner.split(';').next().unwrap_or(inner).trim())
+    let parts: Vec<&str> = inner.split(';').map(|s| s.trim()).collect();
+    let first = parts.first().copied().unwrap_or(inner);
+    // Android Chrome UAs open with "Linux; Android <N>; <model>" — the
+    // platform-defining token is "Android <N>", not the generic "Linux".
+    if first.eq_ignore_ascii_case("linux") {
+        if let Some(android) = parts.iter().find(|p| p.to_lowercase().starts_with("android")) {
+            return Some(android);
+        }
+    }
+    Some(first)
 }
 
 fn normalize_plat(p: &str) -> &str {
@@ -639,7 +652,8 @@ fn platform_value_matches(value: &str, seg: &str) -> bool {
     } else if sl.contains("linux") {
         vl.contains("linux")
     } else if sl.contains("android") {
-        vl.contains("android")
+        // Real Android platformValue is "Linux armv81" — accept either.
+        vl.contains("android") || vl.contains("linux")
     } else if sl.contains("iphone") || sl.contains("ios") {
         vl.contains("iphone") || vl.contains("ios")
     } else {

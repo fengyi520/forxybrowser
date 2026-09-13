@@ -55,6 +55,9 @@ import {
   User02Icon,
   RecordIcon as HugeRecordIcon,
   DocumentCodeIcon,
+  ChartHistogramIcon,
+  Radar02Icon,
+  SmsCodeIcon,
 } from "@hugeicons/core-free-icons";
 import type { ComponentProps } from "react";
 
@@ -83,7 +86,10 @@ export const NavAccountsIcon = make(User02Icon);
 export const NavScriptsIcon = make(DocumentCodeIcon);
 export const NavBookmarksIcon = make(Bookmark02Icon);
 export const NavTrashIcon = make(Delete03Icon);
+export const NavReportsIcon = make(ChartHistogramIcon);
 export const NavUpdaterIcon = make(ArrowReloadHorizontalIcon);
+export const NavPacketsIcon = make(Radar02Icon);
+export const NavSmsIcon = make(SmsCodeIcon);
 
 /* ── OS logos ── */
 export const AppleOsIcon = make(AppleIcon);

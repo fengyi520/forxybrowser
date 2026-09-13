@@ -13,8 +13,12 @@ export type Section =
   | "extensions"
   | "bookmarks"
   | "schedules"
+  | "reports"
   | "sync"
   | "network-hooks"
+  | "packets"
+  | "replays"
+  | "sms"
   | "trash"
   | "api"
   | "settings";

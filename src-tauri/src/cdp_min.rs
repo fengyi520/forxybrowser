@@ -12,6 +12,45 @@ use crate::process::Tracker;
 
 /// How long a single command may take (page loads included).
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Small non-cryptographic randomness helper for "human rhythm" jitter.
+/// Uses OS entropy when available (Windows build), else a clock-seeded mix.
+fn rand_u32() -> u32 {
+    #[cfg(windows)]
+    {
+        let mut buf = [0u8; 4];
+        if getrandom::getrandom(&mut buf).is_ok() {
+            return u32::from_ne_bytes(buf);
+        }
+    }
+    // Fallback: splitmix64-style mix of the monotonic clock.
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = t ^ (t >> 30);
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    x as u32
+}
+
+/// Uniform integer in [lo, hi] (inclusive).
+fn rand_range(lo: u32, hi: u32) -> u32 {
+    if hi <= lo {
+        return lo;
+    }
+    lo + (rand_u32() % (hi - lo + 1))
+}
+
+/// Uniform float in [lo, hi).
+fn rand_f64_range(lo: f64, hi: f64) -> f64 {
+    if hi <= lo {
+        return lo;
+    }
+    lo + ((rand_u32() as f64) / (u32::MAX as f64)) * (hi - lo)
+}
+
 
 struct Attached {
     ws: tokio_tungstenite::WebSocketStream<
@@ -177,12 +216,120 @@ pub async fn content(profile_id: &str, mode: &str) -> Result<Value> {
     Ok(json!({ "mode": mode, "length": raw.chars().count(), "content": capped }))
 }
 
-/// Click the first element matching a CSS selector (via the page's own events).
+/// Click the first element matching a CSS selector with real CDP input events
+/// (`Input.dispatchMouseEvent`, so the browser commits an isTrusted=true click
+/// chain) when the element is visible; falls back to the page's own `.click()`
+/// for hidden/zero-size elements and other edge cases.
 pub async fn click(profile_id: &str, selector: &str) -> Result<Value> {
+    // Phase 1: locate + scroll into view + read geometry (viewport coords),
+    // which Input.dispatchMouseEvent expects.
     let expr = format!(
         "(() => {{ const el = document.querySelector({sel}); \
          if (!el) return {{ ok: false, error: 'not found' }}; \
-         el.scrollIntoView({{ block: 'center' }}); el.click(); \
+         el.scrollIntoView({{ block: 'center', inline: 'center' }}); \
+         const r = el.getBoundingClientRect(); \
+         return {{ ok: true, tag: el.tagName, \
+                    text: (el.innerText||'').slice(0,80), \
+                    cx: r.left + r.width / 2, cy: r.top + r.height / 2, \
+                    w: r.width, h: r.height, \
+                    vw: window.innerWidth, vh: window.innerHeight, \
+                    visible: r.width > 0 && r.height > 0 }}; }})()",
+        sel = json!(selector)
+    );
+    let v = evaluate(profile_id, &expr).await?;
+    if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+        return Err(anyhow!("selector not found: {selector}"));
+    }
+    let tag = v.get("tag").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let text = v.get("text").and_then(|s| s.as_str()).unwrap_or("").to_string();
+
+    if v.get("visible").and_then(|b| b.as_bool()).unwrap_or(false) {
+        let cx = v.get("cx").and_then(|n| n.as_f64()).unwrap_or(0.0);
+        let cy = v.get("cy").and_then(|n| n.as_f64()).unwrap_or(0.0);
+        let w = v.get("w").and_then(|n| n.as_f64()).unwrap_or(0.0);
+        let h = v.get("h").and_then(|n| n.as_f64()).unwrap_or(0.0);
+        let vw = v.get("vw").and_then(|n| n.as_f64()).unwrap_or(1920.0);
+        let vh = v.get("vh").and_then(|n| n.as_f64()).unwrap_or(1080.0);
+
+        // Human rhythm: start the pointer off the element (20-60px away,
+        // clamped to the viewport), trace a slightly curved path in several
+        // small steps (8-25ms apart), hover briefly, then press + release —
+        // the renderer commits a real (isTrusted=true) click chain.
+        let dist = (w.max(h) / 2.0) + rand_f64_range(20.0, 60.0);
+        let ang = rand_f64_range(0.0, 2.0 * std::f64::consts::PI);
+        let sx = (cx + dist * ang.cos()).clamp(4.0, (vw - 4.0).max(4.0));
+        let sy = (cy + dist * ang.sin()).clamp(4.0, (vh - 4.0).max(4.0));
+        // End point stays inside the element, with a tiny random offset.
+        let off = (w.min(h) * 0.25).min(4.0);
+        let ex = cx + rand_f64_range(-off, off);
+        let ey = cy + rand_f64_range(-off, off);
+
+        let mut st = attach(profile_id).await?;
+        // 1) move to the off-element start.
+        let _ = page_call(&mut st, "Input.dispatchMouseEvent", json!({
+            "type": "mouseMoved", "x": sx, "y": sy,
+            "button": "none", "pointerType": "mouse"
+        })).await;
+
+        // 2) curved approach: quadratic Bézier with a perpendicular control
+        //    point, sampled a few times, small jitter between samples.
+        let steps = rand_range(4, 7) as usize;
+        let dx = ex - sx;
+        let dy = ey - sy;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let (px, py) = (-dy / len, dx / len); // perpendicular unit vector
+        let curve = rand_f64_range(8.0, 40.0)
+            * if rand_u32() & 1 == 0 { 1.0 } else { -1.0 };
+        let (ctrl_x, ctrl_y) =
+            ((sx + ex) / 2.0 + px * curve, (sy + ey) / 2.0 + py * curve);
+        for i in 1..=steps {
+            let t = i as f64 / (steps + 1) as f64;
+            let it = 1.0 - t;
+            let x = (it * it * sx + 2.0 * it * t * ctrl_x + t * t * ex)
+                + rand_f64_range(-1.5, 1.5);
+            let y = (it * it * sy + 2.0 * it * t * ctrl_y + t * t * ey)
+                + rand_f64_range(-1.5, 1.5);
+            let _ = page_call(&mut st, "Input.dispatchMouseEvent", json!({
+                "type": "mouseMoved", "x": x, "y": y,
+                "button": "none", "pointerType": "mouse"
+            })).await;
+            tokio::time::sleep(std::time::Duration::from_millis(rand_range(8, 25) as u64)).await;
+        }
+        // 3) final settle on the click point, then hover before pressing.
+        let _ = page_call(&mut st, "Input.dispatchMouseEvent", json!({
+            "type": "mouseMoved", "x": ex, "y": ey,
+            "button": "none", "pointerType": "mouse"
+        })).await;
+        tokio::time::sleep(std::time::Duration::from_millis(rand_range(50, 150) as u64)).await;
+
+        // 4) press + release: press tolerates only fatal errors; release
+        //    tolerates errors too (a navigation from the click may close the
+        //    socket mid-flight — press + release is what actually commits).
+        let pressed = page_call(&mut st, "Input.dispatchMouseEvent", json!({
+            "type": "mousePressed", "x": ex, "y": ey,
+            "button": "left", "buttons": 1, "clickCount": 1, "pointerType": "mouse"
+        }))
+        .await
+        .or_else(|e| Err(anyhow!("cdp click: {e:#}")))?;
+        tokio::time::sleep(std::time::Duration::from_millis(rand_range(60, 120) as u64)).await;
+        let _ = page_call(&mut st, "Input.dispatchMouseEvent", json!({
+            "type": "mouseReleased", "x": ex, "y": ey,
+            "button": "left", "buttons": 0, "clickCount": 1, "pointerType": "mouse"
+        })).await;
+        if let Some(err) = pressed.get("error") {
+            return Err(anyhow!("cdp click: {err}"));
+        }
+        return Ok(json!({
+            "ok": true, "tag": tag, "text": text, "input": "cdp",
+            "moves": steps + 2,
+        }));
+    }
+
+    // Hidden/zero-size element: only the page's own .click() reaches it.
+    let expr = format!(
+        "(() => {{ const el = document.querySelector({sel}); \
+         if (!el) return {{ ok: false }}; \
+         el.click(); \
          return {{ ok: true, tag: el.tagName, text: (el.innerText||'').slice(0,80) }}; }})()",
         sel = json!(selector)
     );
@@ -190,11 +337,114 @@ pub async fn click(profile_id: &str, selector: &str) -> Result<Value> {
     if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
         return Err(anyhow!("selector not found: {selector}"));
     }
-    Ok(v)
+    Ok(json!({
+        "ok": true,
+        "tag": v.get("tag").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+        "text": v.get("text").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+        "input": "js",
+    }))
 }
 
-/// Fill a field matching a CSS selector (value events included for React).
+/// Fill a field matching a CSS selector with real CDP input (`Input.insertText`
+/// after focus, producing isTrusted=true text-input events) when the element is
+/// editable; `<select>` and other non-editable elements fall back to a native
+/// value-setter + synthetic input/change events path (React-safe).
 pub async fn fill(profile_id: &str, selector: &str, value: &str) -> Result<Value> {
+    // Phase 1: focus + select existing content, report editability.
+    let expr = format!(
+        "(() => {{ const el = document.querySelector({sel}); \
+         if (!el) return {{ ok: false, error: 'not found' }}; \
+         const t = (el && el.type) || ''; \
+         const editable = (el instanceof HTMLInputElement && !['checkbox','radio','file','submit','button','reset','image'].includes(t)) \
+                        || el instanceof HTMLTextAreaElement \
+                        || el.isContentEditable; \
+         const isSelect = el instanceof HTMLSelectElement; \
+         el.focus(); \
+         try {{ if (el.select) el.select(); }} catch (e) {{}} \
+         return {{ ok: true, tag: el.tagName, editable, isSelect, \
+                    old: (el.value !== undefined && el.value !== null) ? el.value : (el.innerText || '') }}; }})()",
+        sel = json!(selector)
+    );
+    let v = evaluate(profile_id, &expr).await?;
+    if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+        return Err(anyhow!("selector not found: {selector}"));
+    }
+    let tag = v.get("tag").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let editable = v.get("editable").and_then(|b| b.as_bool()).unwrap_or(false);
+    let is_select = v.get("isSelect").and_then(|b| b.as_bool()).unwrap_or(false);
+    let old = v.get("old").and_then(|s| s.as_str()).unwrap_or("").to_string();
+
+    let mut st = attach(profile_id).await?;
+
+    // Phase 2: select element — value setter + change (no typed-input path).
+    if is_select {
+        let expr = format!(
+            "(() => {{ const el = document.querySelector({sel}); \
+             if (!el) return {{ ok: false }}; \
+             const proto = HTMLSelectElement.prototype; \
+             const setter = Object.getOwnPropertyDescriptor(proto, 'value').set; \
+             setter.call(el, {val}); \
+             el.dispatchEvent(new Event('change', {{ bubbles: true }})); \
+             return {{ ok: true }}; }})()",
+            sel = json!(selector),
+            val = json!(value)
+        );
+        let _ = page_call(&mut st, "Runtime.evaluate", json!({
+            "expression": expr, "returnByValue": true, "awaitPromise": true
+        })).await;
+        return Ok(json!({ "ok": true, "tag": tag, "input": "js" }));
+    }
+
+    // Phase 3: editable field — human-paced trusted input: send the value
+    // character by character (`Input.insertText` per char, so each keystroke
+    // commits its own isTrusted=true input event), with pauses that mimic a
+    // real typist (spaces/punctuation take a little longer). Empty values
+    // fall through to the fallback path, which clears the field cleanly.
+    if editable && !value.is_empty() {
+        let mut ok_types = true;
+        let mut typed = 0usize;
+        for ch in value.chars() {
+            let pause = if ch.is_whitespace() || ch.is_ascii_punctuation() {
+                rand_range(90, 210)
+            } else {
+                rand_range(40, 120)
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(pause as u64)).await;
+            let ins = page_call(&mut st, "Input.insertText", json!({ "text": ch.to_string() })).await;
+            if ins.is_err() {
+                ok_types = false;
+                break;
+            }
+            typed += 1;
+        }
+        if ok_types {
+            // Verify the value landed; number-like inputs may normalise the
+            // string, so only report the change, never fail the fill.
+            let expr = format!(
+                "(() => {{ const el = document.querySelector({sel}); \
+                 if (!el) return {{ ok: false }}; \
+                 const cur = (el.value !== undefined && el.value !== null) ? el.value : (el.innerText || ''); \
+                 return {{ ok: true, changed: cur !== {old} }}; }})()",
+                sel = json!(selector),
+                old = json!(old)
+            );
+            let chk = page_call(&mut st, "Runtime.evaluate", json!({
+                "expression": expr, "returnByValue": true, "awaitPromise": true
+            }))
+            .await
+            .unwrap_or(Value::Null);
+            let changed = chk
+                .pointer("/result/result/value/changed")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(true);
+            return Ok(json!({
+                "ok": true, "tag": tag, "input": "cdp", "changed": changed,
+                "chars": typed,
+            }));
+        }
+    }
+
+    // Phase 4: fallback — native setter + input/change events (React-safe).
     let expr = format!(
         "(() => {{ const el = document.querySelector({sel}); \
          if (!el) return {{ ok: false, error: 'not found' }}; \
@@ -208,11 +458,10 @@ pub async fn fill(profile_id: &str, selector: &str, value: &str) -> Result<Value
         sel = json!(selector),
         val = json!(value)
     );
-    let v = evaluate(profile_id, &expr).await?;
-    if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-        return Err(anyhow!("selector not found: {selector}"));
-    }
-    Ok(v)
+    let _ = page_call(&mut st, "Runtime.evaluate", json!({
+        "expression": expr, "returnByValue": true, "awaitPromise": true
+    })).await;
+    Ok(json!({ "ok": true, "tag": tag, "input": "js" }))
 }
 
 // ---- Network domain (browser-level cookies + per-page commands) ----

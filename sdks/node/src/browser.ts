@@ -206,7 +206,10 @@ export class Browser {
     const cdpMarker = join(udd, "DevToolsActivePort");
     if (opts.cdp) {
       if (existsSync(cdpMarker)) rmSync(cdpMarker, { force: true });
-      argv.push("--remote-debugging-port=0", "--remote-allow-origins=*");
+      // No `--remote-allow-origins` on purpose: Chromium rejects Origin-bearing
+      // WebSocket connections (browser pages), while patchright/connectOverCDP
+      // connects without an Origin header and stays allowed.
+      argv.push("--remote-debugging-port=0");
     }
     if (opts.headless) argv.push("--headless=new");
     if (opts.extraArgs) argv.push(...opts.extraArgs);

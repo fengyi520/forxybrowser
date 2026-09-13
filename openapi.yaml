@@ -103,6 +103,7 @@ tags:
   - name: Extensions
   - name: Bookmarks
   - name: Trash
+  - name: Replays
 
 paths:
   /health:
@@ -586,6 +587,75 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404":
           description: No such rule.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /profiles/{id}/save-data:
+    get:
+      tags: [Profiles]
+      summary: Get a profile's data-saver (save-data) mode
+      description: |
+        Returns the current data-saver mode for a profile
+        ("off" | "images" | "images_video" | "images_video_font") plus the
+        CDP resource types currently blocked. "images" blocks Image/Imageset;
+        "+video" also blocks Media; "+font" also blocks Font. Scripts,
+        styles, XHR/fetch, the document and WebSockets are never touched.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      responses:
+        "200":
+          description: Current mode.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  profile_id: { type: string }
+                  save_data: { type: string, example: "images" }
+                  blocked_types:
+                    type: array
+                    items: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    put:
+      tags: [Profiles]
+      summary: Set a profile's data-saver (save-data) mode
+      description: |
+        Persists and live-applies a data-saver mode for a profile. mode:
+        "off" (load everything) | "images" | "images_video" |
+        "images_video_font". Blocking images also removes graphic-captcha /
+        slider-background images, so captcha pages should switch back to
+        "off" first.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode]
+              properties:
+                mode: { type: string, enum: ["off", "images", "images_video", "images_video_font"] }
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  profile_id: { type: string }
+                  save_data: { type: string, example: "images" }
+        "400":
+          description: Invalid mode.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No such profile.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1100,6 +1170,333 @@ paths:
                   purged: { type: boolean, example: true }
                   id: { type: string, format: uuid }
         "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /replays:
+    get:
+      tags: [Replays]
+      summary: List replay templates
+      description: |
+        All saved protocol-replay templates, newest first. A template is a
+        captured or hand-written HTTP request that is replayed inside a
+        profile's own browser page session, so it automatically carries the
+        environment's fingerprint / proxy / login-state (指纹/代理/登录态)
+        three-piece protection.
+      responses:
+        "200":
+          description: Replay templates, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ReplayTemplate" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Replays]
+      summary: Create a replay template
+      description: |
+        Save a protocol-replay template (from a captured packet or written by
+        hand). `name` and `url` are required; everything else is optional and
+        defaults are applied. Pass an `id` to upsert an existing template.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReplayTemplateInput" }
+      responses:
+        "200":
+          description: The stored template.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReplayTemplate" }
+        "400":
+          description: Missing name/url, or invalid shape.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /replays/export-code:
+    post:
+      tags: [Replays]
+      summary: Export a template as curl / Python code
+      description: |
+        Render a saved template into developer-ready code so it can be run
+        outside the browser. Dynamic `{{var}}` placeholders stay in the output
+        so developers see exactly what to fill. `lang` defaults to `curl`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: { type: string, description: Template id. }
+                lang:
+                  type: string
+                  enum: [curl, python]
+                  default: curl
+      responses:
+        "200":
+          description: Generated code.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  lang: { type: string }
+                  code: { type: string, description: curl or Python source. }
+        "400":
+          description: Unknown template or lang.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /replays/inline:
+    post:
+      tags: [Replays]
+      summary: Ad-hoc replay without a saved template
+      description: |
+        Fire a one-off request through a profile's own page session (agent /
+        MCP quick path). Same fingerprint / proxy / login-state protection as
+        template replay: the request leaves from the profile's real browser
+        context with `credentials: include`, so cookies attach naturally.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profile_id, url]
+              properties:
+                profile_id: { type: string, description: Profile UUID to replay through. }
+                method: { type: string, default: GET, description: HTTP method; defaults to GET. }
+                url: { type: string }
+                headers:
+                  type: object
+                  additionalProperties: { type: string }
+                  description: Header map; cookie headers are handled by the browser itself.
+                body: { type: string, nullable: true, description: Raw request body. }
+                vars:
+                  type: object
+                  description: Extra variables for `{{var}}` placeholders in url/headers/body.
+                timeout_ms: { type: integer, default: 30000 }
+      responses:
+        "200":
+          description: The fetch result (status, headers, body, …).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReplayResult" }
+        "400":
+          description: Profile not running with CDP, or invalid request.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /replays/{id}:
+    get:
+      tags: [Replays]
+      summary: Get one replay template
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The template.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReplayTemplate" }
+        "404":
+          description: No such template.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    put:
+      tags: [Replays]
+      summary: Update a replay template
+      description: Replaces the template body; run stats (`run_count` / `last_run_*`) are preserved.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReplayTemplateInput" }
+      responses:
+        "200":
+          description: The updated template.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReplayTemplate" }
+        "400":
+          description: Invalid shape.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: No such template.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      tags: [Replays]
+      summary: Delete a replay template
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted: { type: boolean, example: true }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /replays/{id}/run:
+    post:
+      tags: [Replays]
+      summary: Replay a template on a profile
+      description: |
+        Run the template inside the profile's own page session with retry,
+        assertions and variable computation. The profile must be running with
+        CDP. `overrides` may swap headers/body/timeout and add run variables;
+        placeholders in the URL, headers and body resolve from
+        template `vars` + run `vars` + `captcha_js` + `params_js`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profile_id]
+              properties:
+                profile_id: { type: string, description: Profile UUID to replay through. }
+                overrides: { $ref: "#/components/schemas/ReplayOverrides" }
+      responses:
+        "200":
+          description: The fetch result with run metadata.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReplayResult" }
+        "400":
+          description: Profile not running with CDP, or template/JS error.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: No such template.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /replays/{id}/batch:
+    post:
+      tags: [Replays]
+      summary: Batch replay a template (variables / multi-account loop)
+      description: |
+        Run the same template once per override item — e.g. one item per
+        account with different `vars`/headers. Returns one row per item plus
+        an overall summary; `stop_on_error` stops at the first failed row.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profile_id]
+              properties:
+                profile_id: { type: string }
+                items:
+                  type: array
+                  items: { $ref: "#/components/schemas/ReplayOverrides" }
+                stop_on_error: { type: boolean, default: false }
+      responses:
+        "200":
+          description: One row per item plus the summary.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  template_id: { type: string }
+                  profile_id: { type: string }
+                  count: { type: integer, description: Rows produced. }
+                  failed: { type: integer, description: Failed rows. }
+                  rows:
+                    type: array
+                    items: { $ref: "#/components/schemas/ReplayResult" }
+        "400":
+          description: Profile not running with CDP, or template/JS error.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: No such template.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /profiles/{id}/replays/import:
+    post:
+      tags: [Replays]
+      summary: Turn a captured packet into a replay template
+      description: |
+        Convert a captured request packet (from the profile's built-in packet
+        capture) into a saved replay template. The template keeps the request
+        URL/method/headers/body; cookie headers are dropped so the browser
+        attaches the profile's own cookies on replay.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [packet_id]
+              properties:
+                packet_id: { type: string, description: Captured packet id. }
+                name: { type: string, description: Optional template name; defaults to the packet's URL/method. }
+      responses:
+        "200":
+          description: The imported template.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReplayTemplate" }
+        "400":
+          description: Unknown packet, or invalid shape.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
 
 components:
   securitySchemes:
@@ -1628,3 +2025,110 @@ components:
         password: { type: string }
         country: { type: string }
         notes: { type: string }
+
+
+    ReplayTemplate:
+      type: object
+      description: |
+        A saved protocol-replay template. Replayed inside a profile's own
+        browser page session, so the environment's fingerprint / proxy /
+        login-state (指纹/代理/登录态) are the real ones. Cookie-ish headers
+        are never stored — the browser attaches the profile's own cookies.
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        method: { type: string, default: GET }
+        url: { type: string }
+        headers:
+          type: object
+          additionalProperties: { type: string }
+        body: { type: string, description: "Raw request body; {{var}} placeholders resolve at replay time." }
+        vars:
+          type: object
+          description: Static variables pre-seeded for placeholder resolution.
+        params_js:
+          type: string
+          description: Optional JS (page context) evaluated before each replay; returned object merges into the variable pool (sign / timestamp / 加密参数).
+        captcha_js:
+          type: string
+          description: Optional captcha / 打码平台 JS returning tokens merged into vars (captcha + extra keys).
+        expect_status:
+          type: array
+          items: { type: integer }
+          description: HTTP statuses treated as success. Empty = any 2xx/3xx.
+        expect_contains:
+          type: string
+          description: Optional substring the response body must contain.
+        retry: { type: integer, description: Automatic retries when assertions fail (0 = none). }
+        retry_delay_ms: { type: integer, default: 1000 }
+        timeout_ms: { type: integer, default: 30000 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        run_count: { type: integer }
+        last_run_at: { type: string, format: date-time, nullable: true }
+        last_run_result: { type: string, nullable: true }
+        source_packet_id: { type: string, nullable: true }
+        source_profile_id: { type: string, nullable: true }
+
+    ReplayTemplateInput:
+      type: object
+      description: User-editable payload for create / update (all fields optional except name/url).
+      properties:
+        id: { type: string, description: Set to upsert an existing template; empty = create new. }
+        name: { type: string }
+        description: { type: string }
+        method: { type: string, default: GET }
+        url: { type: string }
+        headers:
+          type: object
+          additionalProperties: { type: string }
+        body: { type: string }
+        vars:
+          type: object
+        params_js: { type: string }
+        captcha_js: { type: string }
+        expect_status:
+          type: array
+          items: { type: integer }
+        expect_contains: { type: string }
+        retry: { type: integer }
+        retry_delay_ms: { type: integer }
+        timeout_ms: { type: integer }
+
+    ReplayOverrides:
+      type: object
+      description: Per-run overrides applied on top of a template.
+      properties:
+        headers:
+          type: object
+          additionalProperties: { type: string }
+        body: { type: string, nullable: true }
+        timeout_ms: { type: integer, nullable: true }
+        vars:
+          type: object
+          description: Extra variables merged into the placeholder pool for this run / batch item.
+
+    ReplayResult:
+      type: object
+      description: One replayed fetch result (also the row shape inside a batch response).
+      properties:
+        ok: { type: boolean, description: Passed the assertions (or `resp.ok` for inline). }
+        status: { type: integer }
+        statusText: { type: string }
+        headers:
+          type: object
+          additionalProperties: { type: string }
+        body: { type: string, description: Response body, truncated to ~2 MiB. }
+        bodyTruncated: { type: boolean }
+        finalUrl: { type: string }
+        usedVars:
+          type: object
+        error: { type: string, description: Present when the fetch threw (abort, network, …). }
+        profile_id: { type: string }
+        template_id: { type: string }
+        attempt: { type: integer, description: Attempt number (1 + retries). }
+        retrying: { type: boolean, description: Present while a failed attempt schedules a retry. }
+        time_ms: { type: integer }
+        auth_required: { type: boolean, description: True when the status looks like a login-expired 401/302 — refresh cookies and retry. }
+        index: { type: integer, description: Batch row index (batch responses only). }

@@ -515,11 +515,16 @@ async fn launch_profile_synced_inner(
         cmd.arg("--shardx-camera");
     }
 
-    // CDP: port=0 makes Chrome pick free port and write DevToolsActivePort.
+    // CDP: port=0 makes Chrome pick a free port and write DevToolsActivePort.
+    // `--remote-allow-origins` is deliberately NOT passed: Chromium then
+    // rejects every WebSocket connection carrying an Origin header (i.e. any
+    // browser page on this machine), while plain local tools (the Rust CDP
+    // client, MCP/SDK connectOverCDP) connect without one and stay allowed.
+    // A malicious web page can therefore never drive this profile's debug
+    // socket, even if it managed to learn the random port.
     if enable_cdp {
         let _ = std::fs::remove_file(udd.join("DevToolsActivePort"));
         cmd.arg("--remote-debugging-port=0");
-        cmd.arg("--remote-allow-origins=*");
     }
 
     if headless {
@@ -558,10 +563,18 @@ async fn launch_profile_synced_inner(
                 // profile: they live in backend memory, so every fresh launch must
                 // re-install them (best-effort; the page target may need a moment).
                 let replay_profile = profile_id.to_string();
+                let replay_save_data = stored.meta.save_data.clone();
                 tokio::spawn(async move {
                     // Protocol-level Fetch interception worker (方案B): rules live
                     // in backend memory, so re-spawn on every fresh launch.
+                    // Re-apply the persisted data-saver (省流) mode for this session.
+                    if let Some(m) = replay_save_data.as_deref() {
+                        let _ = crate::fetch_intercept::set_save_data(&replay_profile, m);
+                    } else {
+                        let _ = crate::fetch_intercept::set_save_data(&replay_profile, "off");
+                    }
                     crate::fetch_intercept::maybe_spawn_worker(&replay_profile);
+                    crate::packet_capture::maybe_spawn_worker(&replay_profile);
                     for _ in 0..10 {
                         match crate::cdp_min::replay_init_scripts(&replay_profile).await {
                             Ok(n) => {

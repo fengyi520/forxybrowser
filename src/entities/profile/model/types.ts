@@ -5,6 +5,9 @@ export type GeoMode = "auto" | "manual";
 /** Profile-level network environment pick. "global" = follow Settings. */
 export type ProfileNetworkMode = "global" | "direct" | "system" | "custom";
 
+/** Data-saver (省流) mode: blocks heavy resource downloads at the network layer. */
+export type SaveDataMode = "off" | "images" | "images_video" | "images_video_font";
+
 /// Custom upstream endpoint shape (mirrors the Rust UpstreamProxy JSON).
 export type ProfileUpstreamProxy = {
   kind: string;
@@ -38,6 +41,9 @@ export type ProfileMeta = {
   network: "direct" | "system" | "custom" | null;
   /// Custom upstream endpoint, used when `network === "custom"`.
   network_proxy: ProfileUpstreamProxy | null;
+  /// Data-saver (省流) mode: "off" | "images" | "images_video" |
+  /// "images_video_font"; null/absent = off.
+  save_data: SaveDataMode | null;
 };
 
 export type ProfileForm = {
@@ -55,6 +61,8 @@ export type ProfileForm = {
   network: ProfileNetworkMode;
   /// Custom upstream endpoint, used when `network === "custom"`.
   network_proxy: ProfileUpstreamProxy | null;
+  /// "off" = load everything (default).
+  save_data: SaveDataMode;
 
   gpu_preset_id: string;
   user_agent: string;
@@ -62,6 +70,13 @@ export type ProfileForm = {
   device_memory: number;
   /// Sec-CH-UA-Platform-Version override; empty = use donor preset's value.
   platform_version: string;
+  /// "mobile" applies a phone UA / viewport / touch / client-hints preset.
+  /// "desktop" is the ordinary fingerprint-library flow.
+  device_mode: "desktop" | "mobile";
+  /// Chosen MOBILE_DEVICE_PRESETS id; "" = custom/legacy mobile profile.
+  mobile_preset_id: string;
+  /// navigator.maxTouchPoints; 0 = desktop (no touch).
+  max_touch_points: number;
 
   timezone: string;
   language: string;

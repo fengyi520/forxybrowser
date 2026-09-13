@@ -713,6 +713,40 @@ fn tools() -> Value {
             "parameters": { "type": "object", "properties": {
                 "profile_id": { "type": "string" }
             }, "required": ["profile_id"] }
+        }},
+        { "type": "function", "function": {
+            "name": "set_save_data_mode",
+            "description": "Turn on/off a profile's data-saver (省流) mode and persist it. mode: \"off\" (load everything) | \"images\" (block Image/Imageset) | \"images_video\" (+ Media) | \"images_video_font\" (+ Font). Scripts, styles, XHR/fetch, the document and WebSockets are NEVER blocked, so pages keep working while heavy payloads stop downloading. NOTE: blocking images also removes graphic-captcha / slider-background images, so switch back to \"off\" first on captcha pages. Returns {profile_id, save_data, blocked_types}.",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" },
+                "mode": { "type": "string", "description": "\"off\" | \"images\" | \"images_video\" | \"images_video_font\"" }
+            }, "required": ["profile_id", "mode"] }
+        }},
+        { "type": "function", "function": {
+            "name": "get_save_data_mode",
+            "description": "Current data-saver (省流) mode for a profile and which CDP resource types are blocked. Returns {profile_id, save_data, blocked_types}.",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" }
+            }, "required": ["profile_id"] }
+        }},
+        { "type": "function", "function": {
+            "name": "replay_list",
+            "description": "List saved protocol-replay templates: id, name, method, url, created/updated, run_count and last run result. Use before replay_run to find a template_id, or to check whether a template already exists.",
+            "parameters": { "type": "object", "properties": {} }
+        }},
+        { "type": "function", "function": {
+            "name": "replay_run",
+            "description": "Replay an HTTP request inside the profile's OWN page session, so fingerprint, proxy, header order and cookie jar are all the profile's real ones (指纹/代理/登录态三件套). Two modes: (1) template — pass template_id (see replay_list) with optional overrides {headers, body, vars, timeout_ms}; (2) inline — pass method + url (+ headers/body/vars/timeout_ms) to fire the request without a saved template. Runs in the page context, so template params_js (签名/时间戳) and captcha_js (打码) keep working. Requires the profile running with CDP. Returns {ok, status, headers, body, auth_required, time_ms, attempt}; ok=false means the assertion failed (check body/status).",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" },
+                "template_id": { "type": "string", "description": "Saved template id (from replay_list). Omit to replay inline." },
+                "method": { "type": "string", "description": "HTTP method for inline replay, default GET." },
+                "url": { "type": "string", "description": "URL for inline replay (required when template_id is omitted)." },
+                "headers": { "type": "object", "description": "Extra headers merged on top of the template; inline mode: headers to send." },
+                "body": { "type": "string", "description": "Request body override." },
+                "vars": { "type": "object", "description": "Variables for {{placeholder}} resolution / JS params." },
+                "timeout_ms": { "type": "number", "description": "Request timeout, default 30000." }
+            }, "required": ["profile_id"] }
         }}
     ])
 }
@@ -762,7 +796,17 @@ Common workflows:\
   list_running. Never claim the windows were stopped until list_running says so.\
 - before any page tool: find the id with list_profiles or profile_info, \
   start_profile, then navigate / get_content / evaluate / click / fill on that id.\
+- protocol replay -> replay_list to see saved templates, then replay_run to fire \
+  one inside the profile's own page session (real fingerprint/proxy/cookie jar); \
+  pass template_id (or method+url inline). Requires the profile running with CDP.\
 \
+- data-saver (省流) mode -> get_save_data_mode to read a profile's \
+  current mode; set_save_data_mode(profile_id, mode) switches it between \
+  off / images / images_video / images_video_font. It blocks heavy resource \
+  downloads (images, optionally video/fonts) at the network layer without \
+  touching scripts, styles, XHR/fetch or the document. Remind the user that \
+  captcha pages need mode back to \"off\" first because their graphic-challenge \
+  images are blocked too.\
 - troubleshooting: before guessing at a fix, call docs_search with the error \
   text / feature name to pull the exact remedy from the documentation index.\
 Report results concisely as plain text; state clearly when a profile is not \
@@ -2145,6 +2189,78 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
                 return Err("profile_id is required".into());
             }
             crate::agent_tools::clear_network_rules(id).map_err(|e| e.to_string())
+        }
+        "set_save_data_mode" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            crate::agent_tools::set_save_data_mode(id, &mode).map_err(|e| e.to_string())
+        }
+        "get_save_data_mode" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            crate::agent_tools::get_save_data_mode(id).map_err(|e| e.to_string())
+        }
+        "replay_list" => {
+            let list = crate::packet_replay::list().map_err(|e| e.to_string())?;
+            serde_json::to_value(list).map_err(|e| e.to_string())
+        }
+        "replay_run" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            let template_id = args.get("template_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if template_id.is_empty() {
+                let method = args.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_string();
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                if url.is_empty() {
+                    return Err("template_id 或 url 至少要传一个".into());
+                }
+                let mut headers = std::collections::BTreeMap::new();
+                if let Some(h) = args.get("headers").and_then(|v| v.as_object()) {
+                    for (k, v) in h {
+                        if let Some(s) = v.as_str() {
+                            headers.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                let body = args.get("body").and_then(|v| v.as_str()).map(String::from);
+                let vars = args
+                    .get("vars")
+                    .and_then(|v| v.as_object())
+                    .map(|o| o.iter().map(|(k, x)| (k.clone(), x.clone())).collect())
+                    .unwrap_or_default();
+                let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(30_000);
+                crate::packet_replay::replay_inline(id, &method, &url, headers, body, vars, timeout_ms)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                let mut overrides = crate::packet_replay::ReplayOverrides::default();
+                if let Some(h) = args.get("headers").and_then(|v| v.as_object()) {
+                    for (k, v) in h {
+                        if let Some(s) = v.as_str() {
+                            overrides.headers.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                if let Some(b) = args.get("body").and_then(|v| v.as_str()) {
+                    overrides.body = Some(b.to_string());
+                }
+                overrides.timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+                if let Some(o) = args.get("vars").and_then(|v| v.as_object()) {
+                    for (k, v) in o {
+                        overrides.vars.insert(k.clone(), v.clone());
+                    }
+                }
+                crate::packet_replay::run(id, template_id, &overrides)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
         }
         other => Err(format!("unknown tool: {other}")),
     }

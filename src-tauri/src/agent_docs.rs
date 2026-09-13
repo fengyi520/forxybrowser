@@ -217,6 +217,20 @@ fn builtin_docs() -> Vec<DocEntry> {
             ["指纹", "audit", "检测", "coherence"],
             "用途：检查环境的指纹一致性，是否泄漏真实信息。\n用法：选择环境 → 「指纹检测/审计」会给出评分与问题清单（WebRTC 泄漏、时区、UA、Canvas 噪声等）；fix_fingerprint 可重新生成指纹，然后重启环境生效。\n注意：时区若选 Auto，来自代理提供方元数据，不保证等于当前出口 IP 的时区；如需严格一致，请在驱动侧用 Emulation.setTimezoneOverride 兜底（即 FORXY_GEOIP_OVERRIDE 的能力）。"
         ),
+        doc!(
+            "builtin-17",
+            "协议重放 replay_run 怎么用 / 报错修复",
+            "自动化",
+            ["replay", "重放", "协议", "template", "sign", "参数加密"],
+            "用途：把抓包得到的接口在环境自己的页面会话里重放，自动带上指纹/代理/登录态三件套，用于注册、AI 对话等协议操作。\n用法：1) 用 replay_list 查看已保存模板；2) 用 replay_run 传 template_id（或内联传 method+url）在指定环境上执行；3) 返回 {ok, status, headers, body, auth_required, time_ms, attempt}，ok=false 表示断言未过。\n常见问题：1) 报 `profile is not running with CDP` → 先 start_profile 再重放；2) 接口要 sign/时间戳 → 在模板的 params_js 里用 JS 计算，或用 vars 传参数；3) 验证码 → 用模板的 captcha_js 接打码平台；4) 返回 auth_required=true / 401/302 → 登录态过期，先补 Cookie 再重试；5) 模板不存在 → 先 replay_list 核对 template_id。"
+        ),
+        doc!(
+            "builtin-18",
+            "省流模式（data-saver）怎么用 / 页面图片不显示",
+            "网络拦截",
+            ["省流", "save-data", "省流量", "图片拦截", "images"],
+            "用途：按资源类型拦截大流量下载（图片，可叠加视频/字体），脚本、样式、XHR/Fetch、文档与 WebSocket 永不拦截，页面功能不受影响，适合省流/低带宽场景。\n用法：在环境的「网络环境」区域选择省流模式：关闭（加载全部）/ 图片 / 图片+视频 / 图片+视频+字体；也可用 set_save_data_mode(profile_id, mode) 让助手切换，get_save_data_mode 查询当前状态。\n常见问题：1) 页面图片空白 → 模式拦掉了 Image，切回「关闭」或调低档位；2) 图形验证码/滑块背景不显示 → 拦图片会把验证码图片一起拦掉，验证码页面请临时切回「关闭」；3) 改模式不生效 → 该环境需正在运行，且模式改动即时热应用；4) 环境重启后仍生效 → 模式已持久化到环境配置，启动时自动重放。"
+        ),
     ]
 }
 

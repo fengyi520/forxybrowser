@@ -8,7 +8,7 @@ import type { RtUpdate } from "../../shared/types";
 import { Topbar } from "../../shared/ui/Topbar";
 import { CopyField } from "../../shared/ui/CopyField";
 import { toast } from "../../shared/model/toast";
-import type { Settings, ApiInfo, WebhookTestResult, SystemProxyGeo, AgentPrefs } from "../../entities/settings";
+import type { Settings, ApiInfo, WebhookTestResult, SystemProxyGeo, AgentPrefs, SmsPrefs } from "../../entities/settings";
 import { HELPER_KINDS, WEBHOOK_EVENTS } from "../../entities/settings";
 import {
   settingsGet,
@@ -150,6 +150,31 @@ export function SettingsPage() {
         danger_double_confirm: s.agent_prefs?.danger_double_confirm ?? true,
         memory_enabled: s.agent_prefs?.memory_enabled ?? true,
         notifications_enabled: s.agent_prefs?.notifications_enabled ?? true,
+        ...patch,
+      },
+    });
+
+  /** Patch the weekly report schedule, keeping the other fields intact. */
+  const setReportSchedule = (patch: Partial<NonNullable<Settings["report_schedule"]>>) =>
+    setS({
+      ...s,
+      report_schedule: {
+        enabled: s.report_schedule?.enabled ?? true,
+        weekday: s.report_schedule?.weekday ?? 1,
+        time: s.report_schedule?.time ?? "09:00",
+        ...patch,
+      },
+    });
+  /** Patch the SMS center (接码中心) prefs, keeping the other fields intact. */
+  const setSmsPrefs = (patch: Partial<NonNullable<SmsPrefs>>) =>
+    setS({
+      ...s,
+      sms_prefs: {
+        provider: s.sms_prefs?.provider ?? "5sim",
+        base_url: s.sms_prefs?.base_url ?? "https://5sim.net/v1",
+        api_key: s.sms_prefs?.api_key ?? "",
+        poll_interval_ms: s.sms_prefs?.poll_interval_ms ?? 3000,
+        expiry_secs: s.sms_prefs?.expiry_secs ?? 600,
         ...patch,
       },
     });
@@ -524,6 +549,48 @@ export function SettingsPage() {
         <AgentDocsCard />
       </SettingsCard>
 
+
+      <SettingsCard title={t("Weekly report schedule")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("The launcher auto-generates and pushes the weekly 养号 report at the chosen weekday/time. The first tick at or after that time fires once per ISO week; app restarts re-arm it.")}
+        </p>
+        <div className="flex flex-col gap-3">
+          <Switch
+            label={t("Enable scheduled weekly report")}
+            checked={s.report_schedule?.enabled ?? true}
+            onChange={(checked) => setReportSchedule({ enabled: checked })}
+          />
+          {(s.report_schedule?.enabled ?? true) && (
+            <div className="flex flex-wrap items-end gap-3">
+              <Select
+                label={t("Weekday")}
+                size="small"
+                value={String(s.report_schedule?.weekday ?? 1)}
+                onChange={(v) => setReportSchedule({ weekday: Number(v) || 1 })}
+                options={[
+                  { value: "1", label: t("Monday") },
+                  { value: "2", label: t("Tuesday") },
+                  { value: "3", label: t("Wednesday") },
+                  { value: "4", label: t("Thursday") },
+                  { value: "5", label: t("Friday") },
+                  { value: "6", label: t("Saturday") },
+                  { value: "7", label: t("Sunday") },
+                ]}
+              />
+              <Input
+                label={t("Time (HH:MM)")}
+                inputSize="small"
+                value={s.report_schedule?.time ?? "09:00"}
+                onChange={(e) => {
+                  const v = e.target.value || "09:00";
+                  setReportSchedule({ time: v });
+                }}
+                placeholder="09:00"
+              />
+            </div>
+          )}
+        </div>
+      </SettingsCard>
       <SettingsCard title={t("Proxy geo checker")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
           {t("Which free public IP-geo service to hit when you press the proxy Test button. All three are no-key, rate-limited.")}
@@ -551,6 +618,60 @@ export function SettingsPage() {
           checked={s.api_log_enabled ?? true}
           onChange={(checked) => setS({ ...s, api_log_enabled: checked })}
         />
+      </SettingsCard>
+
+      <SettingsCard title={t("SMS center (verification codes)")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("Connects the built-in SMS center to a 5sim account. The API key is sealed with the rest of settings.json; leave the field empty to keep the saved key.")}
+        </p>
+        <div className="flex flex-col gap-3">
+          <Input
+            label={t("Provider")}
+            inputSize="small"
+            value={s.sms_prefs?.provider ?? "5sim"}
+            onChange={(e) => setSmsPrefs({ provider: e.target.value || "5sim" })}
+            placeholder="5sim"
+          />
+          <Input
+            label={t("API base URL")}
+            inputSize="small"
+            value={s.sms_prefs?.base_url ?? "https://5sim.net/v1"}
+            onChange={(e) => setSmsPrefs({ base_url: e.target.value })}
+            placeholder="https://5sim.net/v1"
+          />
+          <Input
+            label={t("API key")}
+            inputSize="small"
+            type="password"
+            value={s.sms_prefs?.api_key ?? ""}
+            onChange={(e) => setSmsPrefs({ api_key: e.target.value })}
+            placeholder={t("Leave empty to keep the saved key")}
+          />
+          <div className="grid grid-cols-2 gap-3">
+            <Input
+              label={t("Poll interval (ms)")}
+              inputSize="small"
+              type="number"
+              value={String(s.sms_prefs?.poll_interval_ms ?? 3000)}
+              onChange={(e) => setSmsPrefs({ poll_interval_ms: Number(e.target.value) || 3000 })}
+            />
+            <Input
+              label={t("Order expiry (s)")}
+              inputSize="small"
+              type="number"
+              value={String(s.sms_prefs?.expiry_secs ?? 600)}
+              onChange={(e) => setSmsPrefs({ expiry_secs: Number(e.target.value) || 600 })}
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <Button size="small" mode="filled" variant="primary" onClick={() => void save()}>
+              {t("Save settings")}
+            </Button>
+            <span className="text-label-xs text-text-soft-400">
+              {t("Takes effect immediately; the SMS center re-reads prefs on every request.")}
+            </span>
+          </div>
+        </div>
       </SettingsCard>
 
       <SettingsCard title={t("Webhook notifications")}>

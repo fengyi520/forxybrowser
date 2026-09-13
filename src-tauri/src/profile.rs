@@ -39,6 +39,10 @@ pub struct ProfileMeta {
     /// Custom upstream endpoint, used when `network == "custom"`.
     #[serde(default)]
     pub network_proxy: Option<crate::settings::UpstreamProxy>,
+    /// Profile-level data-saver (省流) mode; absent = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_data: Option<String>,
+
 }
 
 /// On-disk `<profiles_dir>/<id>.json`: FingerprintConfig + `_meta` envelope.
@@ -99,6 +103,10 @@ pub struct StoredMeta {
     /// Custom upstream endpoint, used when `network == "custom"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_proxy: Option<crate::settings::UpstreamProxy>,
+    /// Profile-level data-saver (省流) mode: "off" | "images" | "images_video"
+    /// | "images_video_font". None = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_data: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -172,6 +180,7 @@ pub fn list_all() -> Result<Vec<ProfileMeta>> {
             quick_code: stored.meta.quick_code,
             network: stored.meta.network,
             network_proxy: stored.meta.network_proxy,
+            save_data: stored.meta.save_data,
         });
     }
     // Pinned first, then newest-first by created_at; name fallback for same-second ties.
@@ -403,6 +412,7 @@ pub fn clone_profile(id: &str) -> Result<ProfileMeta> {
         quick_code: src.meta.quick_code,
         network: src.meta.network,
         network_proxy: src.meta.network_proxy,
+        save_data: src.meta.save_data,
     })
 }
 

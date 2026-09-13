@@ -121,6 +121,9 @@ struct WorkerHandle {
 #[derive(Default)]
 struct State {
     rules: HashMap<String, Vec<NetRule>>,
+    /// Per-profile data-saver (省流) mode: "images" | "images_video" |
+    /// "images_video_font". Absent = off (nothing blocked).
+    save_data: HashMap<String, String>,
     workers: HashMap<String, WorkerHandle>,
 }
 
@@ -260,6 +263,70 @@ pub fn clear_rules(profile_id: &str) -> Result<Value> {
     Ok(json!({ "ok": true, "removed": removed }))
 }
 
+// ======================= data-saver (省流) mode =======================
+
+/// Persist the profile's data-saver mode in backend memory and (re)start the
+/// interception worker only when it actually changed. Modes:
+///   "off" | "images" | "images_video" | "images_video_font".
+/// Blocks matching CDP resource types (Image/Imageset/Media/Font) at the
+/// Fetch pause, so pages keep working while heavy payloads stop downloading.
+pub fn set_save_data(profile_id: &str, mode: &str) -> Result<Value> {
+    let m = mode.trim().to_string();
+    if !matches!(m.as_str(), "off" | "" | "images" | "images_video" | "images_video_font") {
+        return Err(anyhow!("invalid save-data mode: {mode}"));
+    }
+    let changed = {
+        let mut st = STATE.lock().unwrap();
+        let next: Option<String> = if m.is_empty() || m == "off" {
+            None
+        } else {
+            Some(m)
+        };
+        let cur = st.save_data.get(profile_id).cloned();
+        if cur != next {
+            match &next {
+                Some(nm) => {
+                    st.save_data.insert(profile_id.to_string(), nm.clone());
+                }
+                None => {
+                    st.save_data.remove(profile_id);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        refresh_worker(profile_id);
+    }
+    Ok(json!({
+        "ok": true,
+        "profile_id": profile_id,
+        "save_data": save_data_mode(profile_id).unwrap_or_else(|| "off".to_string()),
+    }))
+}
+
+/// Current live data-saver mode for a profile; None = off.
+pub fn save_data_mode(profile_id: &str) -> Option<String> {
+    STATE.lock().unwrap().save_data.get(profile_id).cloned()
+}
+
+/// Does `mode` block this CDP resource type? Scripts, stylesheets, XHR/fetch,
+/// documents, websockets and manifests are never touched.
+fn save_data_blocks(mode: &str, resource_type: &str) -> bool {
+    let is_image = matches!(resource_type, "Image" | "Imageset");
+    let is_media = resource_type == "Media";
+    let is_font = resource_type == "Font";
+    match mode {
+        "images" => is_image,
+        "images_video" => is_image || is_media,
+        "images_video_font" => is_image || is_media || is_font,
+        _ => false,
+    }
+}
+
+
 // ======================= worker lifecycle =======================
 
 /// (Re)start the worker for a profile if it has rules; stop it otherwise.
@@ -272,7 +339,7 @@ fn refresh_worker(profile_id: &str) {
 /// Spawn a worker if this profile has rules and no worker exists yet.
 /// Safe to call on every launch: no-op when the worker is already alive.
 pub fn maybe_spawn_worker(profile_id: &str) {
-    if rules_snapshot(profile_id).is_empty() {
+    if rules_snapshot(profile_id).is_empty() && save_data_mode(profile_id).is_none() {
         return;
     }
     let mut st = STATE.lock().unwrap();
@@ -525,6 +592,24 @@ async fn handle_paused(w: &mut Worker, pending_resp: &mut HashMap<String, Respon
     // reaches the Response stage: cache hits, aborted, etc.).
     if pending_resp.len() > 1024 {
         pending_resp.clear();
+    }
+
+    // 0) Data-saver (省流) interception: block by CDP resource type
+    //    before URL-rule matching. Only heavy payloads are blocked (Image,
+    //    Imageset, Media, Font); scripts, stylesheets, XHR/fetch, documents
+    //    and websockets are never touched.
+    if let Some(mode) = save_data_mode(&w.profile_id) {
+        if let Some(rt) = params.get("resourceType").and_then(|v| v.as_str()) {
+            if save_data_blocks(&mode, rt) {
+                let _ = w
+                    .call(
+                        "Fetch.failRequest",
+                        json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                    )
+                    .await;
+                return;
+            }
+        }
     }
 
     let Some(rule) = match_rule(&w.profile_id, url, method) else {

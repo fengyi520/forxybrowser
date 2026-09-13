@@ -87,3 +87,83 @@ export const OS_OPTIONS: { id: string; label: string }[] = [
   { id: "Windows", label: "Windows" },
   { id: "Linux",   label: "Linux"   },
 ];
+
+export type MobileDevicePreset = {
+  id: string;
+  label: string;
+  os: "iOS" | "Android";
+  /// navigator.platform in library vocabulary (mirrors macOS/Windows/Linux).
+  platform: string;
+  /// navigator.platformValue ("iPhone", "Linux armv81").
+  platform_value: string;
+  ua: string;
+  platform_version: string;
+  hardware_concurrency: number;
+  device_memory: number;
+  max_touch_points: number;
+  screen: { width: number; height: number; avail_width: number; avail_height: number; device_pixel_ratio: number };
+  window: { outer_width: number; outer_height: number; inner_width: number; inner_height: number };
+};
+
+/// Curated phone emulation presets for the profile editor's Device mode.
+/// Selecting one overwrites navigator + client_hints + screen + window so the
+/// saved fingerprint reads like a real phone (WebGL/audio come from the
+/// underlying desktop donor until real mobile presets are added to the library).
+export const MOBILE_DEVICE_PRESETS: MobileDevicePreset[] = [
+  {
+    id: "iphone-14",
+    label: "iPhone 14 · iOS 17",
+    os: "iOS",
+    platform: "iOS",
+    platform_value: "iPhone",
+    ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    platform_version: "17.0.0",
+    hardware_concurrency: 6,
+    device_memory: 4,
+    max_touch_points: 5,
+    screen: { width: 390, height: 844, avail_width: 390, avail_height: 844, device_pixel_ratio: 3 },
+    window: { outer_width: 390, outer_height: 844, inner_width: 390, inner_height: 664 },
+  },
+  {
+    id: "iphone-15-pro",
+    label: "iPhone 15 Pro · iOS 17",
+    os: "iOS",
+    platform: "iOS",
+    platform_value: "iPhone",
+    ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+    platform_version: "17.5.0",
+    hardware_concurrency: 6,
+    device_memory: 8,
+    max_touch_points: 5,
+    screen: { width: 393, height: 852, avail_width: 393, avail_height: 852, device_pixel_ratio: 3 },
+    window: { outer_width: 393, outer_height: 852, inner_width: 393, inner_height: 664 },
+  },
+  {
+    id: "pixel-8",
+    label: "Google Pixel 8 · Android 14",
+    os: "Android",
+    platform: "Android",
+    platform_value: "Linux armv81",
+    ua: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36",
+    platform_version: "14.0.0",
+    hardware_concurrency: 8,
+    device_memory: 8,
+    max_touch_points: 5,
+    screen: { width: 412, height: 915, avail_width: 412, avail_height: 915, device_pixel_ratio: 2.625 },
+    window: { outer_width: 412, outer_height: 915, inner_width: 412, inner_height: 800 },
+  },
+  {
+    id: "galaxy-s24",
+    label: "Samsung Galaxy S24 · Android 14",
+    os: "Android",
+    platform: "Android",
+    platform_value: "Linux armv81",
+    ua: "Mozilla/5.0 (Linux; Android 14; SM-S921B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36",
+    platform_version: "14.0.0",
+    hardware_concurrency: 8,
+    device_memory: 8,
+    max_touch_points: 5,
+    screen: { width: 360, height: 780, avail_width: 360, avail_height: 780, device_pixel_ratio: 3 },
+    window: { outer_width: 360, outer_height: 780, inner_width: 360, inner_height: 664 },
+  },
+];

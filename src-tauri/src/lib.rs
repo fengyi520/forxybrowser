@@ -11,6 +11,8 @@ mod cookies;
 mod detect;
 mod extensions;
 mod fetch_intercept;
+mod packet_capture;
+mod packet_replay;
 mod fingerprints;
 mod launch;
 mod mcp_setup;
@@ -26,6 +28,7 @@ mod scheduler;
 mod sessions;
 mod settings;
 mod accounts;
+mod sms;
 mod agent_script;
 mod agent_tools;
 mod agent_docs;
@@ -189,6 +192,19 @@ const LINUX_PLATFORM_VERSIONS: &[&str] = &[
     "6.14.0", "6.15.0", "6.16.0",
 ];
 
+// Mobile: Android reports the real Sec-CH-UA-Platform-Version ("14.0.0"),
+// iOS Safari reports e.g. "17.0.0" — weighted to current releases.
+const ANDROID_PLATFORM_VERSIONS: &[&str] = &[
+    "12.0.0", "13.0.0",
+    "14.0.0", "14.0.0", "14.0.0",
+    "15.0.0",
+];
+const IOS_PLATFORM_VERSIONS: &[&str] = &[
+    "16.0.0", "16.4.0",
+    "17.0.0", "17.4.0", "17.5.0",
+    "18.0.0",
+];
+
 /// Write a random platform_version into navigator + client_hints; unknown platforms left alone.
 pub(crate) fn randomize_platform_version(payload: &mut serde_json::Map<String, Value>) {
     let platform = payload
@@ -200,6 +216,8 @@ pub(crate) fn randomize_platform_version(payload: &mut serde_json::Map<String, V
         "macOS"   => MACOS_PLATFORM_VERSIONS,
         "Windows" => WINDOWS_PLATFORM_VERSIONS,
         "Linux"   => LINUX_PLATFORM_VERSIONS,
+        "Android" => ANDROID_PLATFORM_VERSIONS,
+        "iOS"     => IOS_PLATFORM_VERSIONS,
         _         => return,
     };
     let pick_idx = (uuid::Uuid::new_v4().as_bytes()[0] as usize) % pool.len();
@@ -309,6 +327,22 @@ pub(crate) fn randomize_hardware(payload: &mut serde_json::Map<String, Value>) {
         .unwrap_or("");
     let pick8 = || uuid::Uuid::new_v4().as_bytes()[0] as usize;
 
+    // Mobile devices keep phone-class hardware: never resolve through the
+    // desktop model table or the host PC's cores/RAM.
+    if platform == "Android" || platform == "iOS" {
+        let cores = if platform == "Android" {
+            [4u32, 6, 8][pick8() % 3]
+        } else {
+            [4u32, 5, 6][pick8() % 3]
+        };
+        let mem = [4u32, 8][pick8() % 2];
+        if let Some(nav) = payload.get_mut("navigator").and_then(|v| v.as_object_mut()) {
+            nav.insert("hardware_concurrency".into(), Value::from(cores));
+            nav.insert("device_memory".into(), Value::from(mem));
+        }
+        return;
+    }
+
     let (cores, mem): (u32, u32) = if let Some(pool) = mac_hw_configs(model) {
         pool[pick8() % pool.len()]
     } else if platform == "Windows" || platform == "Linux" {
@@ -352,12 +386,46 @@ pub(crate) fn randomize_hardware(payload: &mut serde_json::Map<String, Value>) {
     }
 }
 
+/// True when the config emulates a phone/tablet: client_hints.mobile, a
+/// mobile navigator.platform, or physical touch points > 0.
+fn payload_is_mobile(payload: &serde_json::Map<String, Value>) -> bool {
+    if payload
+        .get("client_hints")
+        .and_then(|c| c.get("mobile"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    if let Some(plat) = payload
+        .get("navigator")
+        .and_then(|n| n.get("platform"))
+        .and_then(|v| v.as_str())
+    {
+        if plat.eq_ignore_ascii_case("android") || plat.eq_ignore_ascii_case("ios") {
+            return true;
+        }
+    }
+    payload
+        .get("navigator")
+        .and_then(|n| n.get("max_touch_points"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        > 0
+}
+
 /// Clamp profile.screen to the real display when it's smaller than the FP claim.
 /// On Win/Linux always use the real display (presets rarely match user monitors).
 fn clamp_screen_to_real_display(
     window: &tauri::WebviewWindow,
     payload: &mut serde_json::Map<String, Value>,
 ) {
+    // Mobile profiles keep their phone-sized viewport; clamping to the host
+    // monitor would turn a 390x844 phone into a desktop panel.
+    if payload_is_mobile(payload) {
+        eprintln!("[launcher] display: mobile fingerprint — screen clamp skipped");
+        return;
+    }
     let Some(monitor) = window
         .primary_monitor()
         .ok()
@@ -476,6 +544,12 @@ pub fn save_profile_core(
     let mut stored: profile::StoredProfile =
         serde_json::from_value(payload).map_err(|e| e.to_string())?;
     profile::save_raw(&mut stored).map_err(|e| e.to_string())?;
+    // Hot-apply the data-saver (省流) mode to a live interception
+    // worker (no-op when the profile is stopped — launch re-applies it).
+    let _ = crate::fetch_intercept::set_save_data(
+        &stored.meta.id,
+        stored.meta.save_data.as_deref().unwrap_or("off"),
+    );
     let name = stored
         .config
         .get("name")
@@ -504,6 +578,7 @@ pub fn save_profile_core(
         quick_code: stored.meta.quick_code,
         network: stored.meta.network,
         network_proxy: stored.meta.network_proxy,
+        save_data: stored.meta.save_data,
     })
 }
 
@@ -954,6 +1029,8 @@ fn normalize_fingerprint_platform(p: &str) -> String {
         "windows" | "win" => "Windows".into(),
         "linux" => "Linux".into(),
         "mac" | "macos" | "osx" | "darwin" => "macOS".into(),
+        "android" => "Android".into(),
+        "ios" | "iphone" | "ipad" => "iOS".into(),
         other => other.to_string(),
     }
 }
@@ -1764,6 +1841,28 @@ fn agent_weekly_report() -> Result<String, String> {
     crate::alerts::weekly_report()
 }
 
+/// History for the Reports page: saved weekly reports, health snapshots and
+/// the fired alert log, newest first. `kind` filters ("weekly" | "health" |
+/// "fired"), `limit` caps each list.
+#[tauri::command]
+fn reports_history(kind: Option<String>, limit: Option<usize>) -> Result<serde_json::Value, String> {
+    crate::alerts::report_history(kind, limit.unwrap_or(20))
+}
+
+/// Generate + persist the weekly report right now (Reports page button). Same
+/// output as the Agent's `agent_weekly_report`; returns the Markdown text.
+#[tauri::command]
+fn reports_generate_weekly() -> Result<String, String> {
+    crate::alerts::weekly_report()
+}
+
+/// Run a proactive health scan right now: fire cookie/proxy alert webhooks,
+/// persist a full snapshot and return it for the Reports page.
+#[tauri::command]
+fn reports_health_scan() -> Result<serde_json::Value, String> {
+    crate::alerts::health_scan_and_snapshot()
+}
+
 // ---- Multi-session (item 6) ---- \
 /// List all saved Agent chat sessions (newest first) with their metadata.
 #[tauri::command]
@@ -2054,6 +2153,169 @@ fn init_script_remove(profile_id: String, index: usize) -> Result<Value, String>
     crate::cdp_min::remove_init_script(&profile_id, index).map_err(|e| e.to_string())
 }
 
+// ---- packet capture (抓包面板) ----
+
+/// Capture status for a profile (worker alive, ring buffer size, config).
+/// Mirrors REST GET /profiles/:id/packets/status.
+#[tauri::command]
+fn packet_status(profile_id: String) -> Result<Value, String> {
+    Ok(crate::packet_capture::status(&profile_id))
+}
+
+/// Apply a partial capture-config patch and restart the worker (REST
+/// POST /profiles/:id/packets/capture). Accepts any subset of
+/// { enabled, body_capture, max_body_bytes, persist, filter_urls,
+///   capture_types, skip_data, buffer_size }.
+#[tauri::command]
+fn packet_configure(profile_id: String, patch: Value) -> Result<Value, String> {
+    let patch: crate::packet_capture::PacketCapturePatch =
+        serde_json::from_value(patch).map_err(|e| format!("invalid capture config: {e}"))?;
+    crate::packet_capture::configure(&profile_id, &patch).map_err(|e| e.to_string())
+}
+
+/// List captured packets, newest first, with optional filters (REST
+/// GET /profiles/:id/packets). `kind` maps to the record's resource type.
+#[tauri::command]
+fn packet_list(
+    profile_id: String,
+    limit: Option<usize>,
+    url: Option<String>,
+    status: Option<String>,
+    method: Option<String>,
+    kind: Option<String>,
+) -> Result<Value, String> {
+    Ok(crate::packet_capture::list(
+        &profile_id,
+        limit,
+        url.as_deref(),
+        status.as_deref(),
+        method.as_deref(),
+        kind.as_deref(),
+    ))
+}
+
+/// One full capture record incl. headers + body (REST GET /profiles/:id/packets/:pid).
+#[tauri::command]
+fn packet_get(profile_id: String, id: String) -> Result<Value, String> {
+    crate::packet_capture::get(&profile_id, &id).map_err(|e| e.to_string())
+}
+
+/// Empty the in-memory buffer and delete the profile's JSONL (REST
+/// DELETE /profiles/:id/packets).
+#[tauri::command]
+fn packet_clear(profile_id: String) -> Result<Value, String> {
+    Ok(crate::packet_capture::clear(&profile_id))
+}
+
+/// Export captured packets to a HAR 1.2 document (REST
+/// GET /profiles/:id/packets/export.har). Returns pretty-printed JSON.
+#[tauri::command]
+fn packet_export_har(profile_id: String) -> Result<String, String> {
+    let har = crate::packet_capture::export_har(&profile_id).map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&har).map_err(|e| e.to_string())
+}
+
+/// Write a HAR 1.2 export of the captured packets to an absolute path picked
+/// by the user (mirrors cookies_export_to_file); returns bytes written.
+#[tauri::command]
+fn packet_export_har_to_file(profile_id: String, path: String) -> Result<usize, String> {
+    let har = crate::packet_capture::export_har(&profile_id).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?;
+    let p = std::path::Path::new(&path);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(p, text.as_bytes()).map_err(|e| format!("write {path}: {e}"))?;
+    Ok(text.len())
+}
+
+// ---- Protocol replay (协议重放器) ----
+
+/// All replay templates, newest first (REST GET /replays).
+#[tauri::command]
+fn replay_list() -> Result<Vec<crate::packet_replay::ReplayTemplate>, String> {
+    crate::packet_replay::list().map_err(|e| e.to_string())
+}
+
+/// One replay template by id (REST GET /replays/:id).
+#[tauri::command]
+fn replay_get(id: String) -> Result<crate::packet_replay::ReplayTemplate, String> {
+    crate::packet_replay::get(&id).map_err(|e| e.to_string())
+}
+
+/// Create or update a replay template (REST POST/PUT /replays).
+#[tauri::command]
+fn replay_save(input: crate::packet_replay::ReplayTemplateInput) -> Result<crate::packet_replay::ReplayTemplate, String> {
+    crate::packet_replay::save_entry(input).map_err(|e| e.to_string())
+}
+
+/// Delete a replay template (REST DELETE /replays/:id).
+#[tauri::command]
+fn replay_delete(id: String) -> Result<bool, String> {
+    crate::packet_replay::delete(&id).map_err(|e| e.to_string())
+}
+
+/// 抓包 → 一键存模板: import a captured packet as a new replay template.
+#[tauri::command]
+fn replay_import_from_packet(profile_id: String, packet_id: String, name: String) -> Result<crate::packet_replay::ReplayTemplate, String> {
+    crate::packet_replay::from_packet(&profile_id, &packet_id, &name).map_err(|e| e.to_string())
+}
+
+/// Replay a template inside the profile's own page session. The request
+/// leaves through the environment's real Chromium network stack, so TLS/JA3
+/// fingerprint, proxy, header order and the profile's cookie jar are all the
+/// profile's own (指纹/代理/登录态三件套).
+#[tauri::command]
+async fn replay_run(profile_id: String, template_id: String, overrides: Option<crate::packet_replay::ReplayOverrides>) -> Result<Value, String> {
+    let overrides = overrides.unwrap_or_default();
+    crate::packet_replay::run(&profile_id, &template_id, &overrides)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Batch replay over a list of variable/header overrides (多账号 / 按变量循环).
+#[tauri::command]
+async fn replay_run_batch(
+    profile_id: String,
+    template_id: String,
+    items: Vec<crate::packet_replay::ReplayOverrides>,
+    stop_on_error: bool,
+) -> Result<Value, String> {
+    crate::packet_replay::run_batch(&profile_id, &template_id, items, stop_on_error)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Ad-hoc replay without a template (agent / MCP quick path), same
+/// 三件套 protection as template replay.
+#[tauri::command]
+async fn replay_inline(
+    profile_id: String,
+    method: String,
+    url: String,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+    body: Option<String>,
+    vars: Option<std::collections::BTreeMap<String, Value>>,
+    timeout_ms: Option<u64>,
+) -> Result<Value, String> {
+    crate::packet_replay::replay_inline(
+        &profile_id,
+        &method,
+        &url,
+        headers.unwrap_or_default(),
+        body,
+        vars.unwrap_or_default(),
+        timeout_ms.unwrap_or(30_000),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Export a template as curl or Python code (投喂开发者).
+#[tauri::command]
+fn replay_export_code(template_id: String, lang: String) -> Result<String, String> {
+    crate::packet_replay::export_code(&template_id, &lang).map_err(|e| e.to_string())
+}
 // ---- Automation API ----
 
 /// API connection info: base URL + permanent Bearer JWT (no raw key exposed).
@@ -2161,6 +2423,65 @@ fn accounts_batch_set_status(
 #[tauri::command]
 fn accounts_stats() -> Result<serde_json::Value, String> {
     accounts::stats().map_err(|e| e.to_string())
+}
+
+// ---- SMS verification-code center (接码中心) ----
+
+#[tauri::command]
+fn sms_settings_get() -> Result<settings::SmsPrefs, String> {
+    sms::settings_get().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn sms_settings_set(prefs: settings::SmsPrefs) -> Result<settings::SmsPrefs, String> {
+    sms::settings_set(prefs).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sms_profile() -> Result<serde_json::Value, String> {
+    sms::profile().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sms_prices(country: String, product: String) -> Result<serde_json::Value, String> {
+    sms::prices(&country, &product).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sms_order(country: String, operator: String, product: String) -> Result<sms::SmsOrder, String> {
+    sms::order(&country, &operator, &product).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sms_check(id: String) -> Result<sms::SmsOrder, String> {
+    sms::check(&id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sms_finish(id: String) -> Result<sms::SmsOrder, String> {
+    sms::finish(&id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sms_cancel(id: String) -> Result<sms::SmsOrder, String> {
+    sms::cancel(&id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn sms_history() -> Result<Vec<sms::SmsOrder>, String> {
+    sms::history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sms_countries() -> Result<Vec<sms::SmsCountry>, String> {
+    sms::countries().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn sms_delete(id: String) -> Result<(), String> {
+    sms::delete(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("sms");
+    Ok(())
 }
 
 // ---- Automation scripts (自动化脚本引擎) ----
@@ -2433,6 +2754,9 @@ pub fn run() {
             agent_confirm,
             agent_health_check,
             agent_weekly_report,
+            reports_history,
+            reports_generate_weekly,
+            reports_health_scan,
             agent_sessions,
             agent_session_create,
             agent_session_rename,
@@ -2450,6 +2774,22 @@ pub fn run() {
             init_scripts_list,
             init_script_inject,
             init_script_remove,
+            packet_status,
+            packet_configure,
+            packet_list,
+            packet_get,
+            packet_clear,
+            packet_export_har,
+            packet_export_har_to_file,
+            replay_list,
+            replay_get,
+            replay_save,
+            replay_delete,
+            replay_import_from_packet,
+            replay_run,
+            replay_run_batch,
+            replay_inline,
+            replay_export_code,
             sync_groups,
             sync_set_tabs,
             sync_tabs_enabled,
@@ -2509,6 +2849,17 @@ pub fn run() {
             proxy_pool_next,
             proxy_pool_resolve,
             proxy_pool_mark_failure,
+            sms_settings_get,
+            sms_settings_set,
+            sms_profile,
+            sms_prices,
+            sms_order,
+            sms_check,
+            sms_finish,
+            sms_cancel,
+            sms_history,
+            sms_countries,
+    sms_delete,
         ])
         .setup(|app| {
             let _ = APP_HANDLE.set(app.handle().clone());

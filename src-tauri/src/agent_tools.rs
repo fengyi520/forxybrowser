@@ -85,6 +85,49 @@ pub fn clear_network_rules(profile_id: &str) -> Result<Value> {
     crate::fetch_intercept::clear_rules(profile_id)
 }
 
+// ---- data-saver (省流) mode tools ----
+
+/// Set a profile's data-saver (省流) mode and persist it to disk.
+/// mode: "off" | "images" | "images_video" | "images_video_font".
+/// images blocks Image/Imageset; +video also blocks Media; +font also blocks
+/// Font. Scripts/Styles/XHR/Fetch/Document/WebSocket are never touched.
+pub fn set_save_data_mode(profile_id: &str, mode: &str) -> Result<Value> {
+    let mut stored = crate::profile::load_raw(profile_id)?;
+    let m = mode.trim();
+    if !matches!(m, "off" | "" | "images" | "images_video" | "images_video_font") {
+        return Err(anyhow!("invalid save-data mode: {mode}"));
+    }
+    let resolved = if m.is_empty() { "off" } else { m };
+    stored.meta.save_data = if resolved == "off" { None } else { Some(resolved.to_string()) };
+    crate::profile::save_raw(&mut stored)?;
+    let out = crate::fetch_intercept::set_save_data(profile_id, resolved)?;
+    let mut v = out;
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("blocked_types".into(), json!(save_data_blocked_types(resolved)));
+    }
+    Ok(v)
+}
+
+/// Current data-saver mode for a profile (live backend state, persisted).
+pub fn get_save_data_mode(profile_id: &str) -> Result<Value> {
+    let mode = crate::fetch_intercept::save_data_mode(profile_id)
+        .unwrap_or_else(|| "off".to_string());
+    Ok(json!({
+        "profile_id": profile_id,
+        "save_data": mode,
+        "blocked_types": save_data_blocked_types(&mode),
+    }))
+}
+
+fn save_data_blocked_types(mode: &str) -> Vec<&'static str> {
+    match mode {
+        "images" => vec!["Image", "Imageset"],
+        "images_video" => vec!["Image", "Imageset", "Media"],
+        "images_video_font" => vec!["Image", "Imageset", "Media", "Font"],
+        _ => vec![],
+    }
+}
+
 // ---- account pool (账号池) tools ----
 
 /// Query / filter accounts. Filters are optional and combinable.
@@ -233,6 +276,7 @@ pub fn tool_index() -> Value {
             "profiles": ["list_profiles", "create_profile", "start_profile", "stop_profile", "profile_info", "create_custom_profile"],
             "page_automation": ["navigate", "get_content", "evaluate", "click", "fill", "wait_for_element", "list_tabs", "switch_tab", "close_tab", "scroll", "extract_table", "handle_dialog", "capture_screenshot", "run_script"],
             "cookies": ["list_cookies", "set_cookies", "clone_cookies", "export_cookies_to_file", "import_cookies_from_file", "batch_export_cookies"],
+            "replay": ["replay_list", "replay_run"],
             "accounts": ["accounts_list", "account_stats", "account_batch_save", "account_import_from_profile", "account_check_cookies", "account_batch_set_status"],
             "proxies": ["list_proxies", "test_proxy", "best_proxy"],
             "schedules": ["list_schedules", "create_schedule", "delete_schedule", "run_schedule_now"],

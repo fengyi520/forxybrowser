@@ -482,6 +482,20 @@ server.tool(
 );
 
 server.tool(
+  "set_save_data_mode",
+  "Turn on/off a profile's data-saver (save-data) mode and persist it. mode: \"off\" (load everything) | \"images\" (block Image/Imageset) | \"images_video\" (+ Media) | \"images_video_font\" (+ Font). Scripts/styles/XHR/Fetch/Document/WebSocket are never blocked. NOTE: blocking images also blocks graphic-captcha / slider-background images, so switch back to \"off\" first on captcha pages.",
+  { profile_id: z.string(), mode: z.string() },
+  async ({ profile_id, mode }) => text(await api(`/profiles/${profile_id}/save-data`, { method: "PUT", body: { mode } })),
+);
+
+server.tool(
+  "get_save_data_mode",
+  "Current data-saver (save-data) mode for a profile and which CDP resource types are blocked.",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/save-data`)),
+);
+
+server.tool(
   "inject_init_script",
   "Engine-level JavaScript injection (Page.addScriptToEvaluateOnNewDocument): runs now on the current page and on every future document until removed or the profile session ends. Requires a RUNNING profile with CDP.",
   { profile_id: z.string(), source: z.string() },
@@ -502,6 +516,165 @@ server.tool(
   { profile_id: z.string(), index: z.number().int().min(0) },
   async ({ profile_id, index }) =>
     text(await api(`/profiles/${profile_id}/init-scripts/${index}`, { method: "DELETE" })),
+);
+
+// ---------- packet capture (抓包面板) ----------
+// Read-only CDP Network-domain capture runs in the launcher process; these
+// tools just read/configure it through the local REST API. Capture is enabled
+// by default (in-memory only) and does not pause or rewrite traffic, so it
+// coexists with network-rule interception.
+
+server.tool(
+  "list_packets",
+  "List captured HTTP requests for a profile, newest first. Optional filters: limit (max rows), url (substring), status (HTTP code), method (GET/POST/...), type (resource type e.g. Document/XHR/Fetch/Image). Each row includes id, timestamp, method, url, status, type, mime, body size and whether a body was captured, plus target_id/target_title identifying which window or tab the request came from; use get_packet for full headers+body.",
+  {
+    profile_id: z.string(),
+    limit: z.number().int().min(1).max(1000).optional(),
+    url: z.string().optional(),
+    status: z.string().optional(),
+    method: z.string().optional(),
+    type: z.string().optional(),
+  },
+  async ({ profile_id, limit, url, status, method, type }) => {
+    const q = new URLSearchParams();
+    if (limit !== undefined) q.set("limit", String(limit));
+    if (url) q.set("url", url);
+    if (status) q.set("status", status);
+    if (method) q.set("method", method);
+    if (type) q.set("type", type);
+    const qs = q.toString();
+    return text(await api(`/profiles/${profile_id}/packets${qs ? `?${qs}` : ""}`));
+  },
+);
+
+server.tool(
+  "get_packet",
+  "Return one full captured request/response record for a profile, including request headers, response headers, posted data and the response body (text or base64). packet_id comes from list_packets.",
+  { profile_id: z.string(), packet_id: z.string() },
+  async ({ profile_id, packet_id }) =>
+    text(await api(`/profiles/${profile_id}/packets/${encodeURIComponent(packet_id)}`)),
+);
+
+server.tool(
+  "clear_packets",
+  "Empty the in-memory captured-packet buffer for a profile and delete its on-disk JSONL log (if persistence was enabled).",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/packets`, { method: "DELETE" })),
+);
+
+server.tool(
+  "export_packets_har",
+  "Export the profile's captured packets as a standard HAR 1.2 document (JSON log object with entries). Sensitive headers are already masked when the profile's redact_sensitive config is enabled. Returns the full HAR.",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/packets/export.har`)),
+);
+
+server.tool(
+  "set_packet_capture",
+  "Configure the profile's read-only packet capture. Accepts a partial object: { enabled, body_capture, max_body_bytes, persist, filter_urls, capture_types, skip_data, redact_sensitive, buffer_size }. enabled=false stops the worker; body_capture=false skips response-body fetching; persist=true appends each finished request to <data_root>/packets/<profile_id>.jsonl; filter_urls are globs (empty = capture all); redact_sensitive=true (default) masks Cookie/Authorization/Set-Cookie/token header values to first4****last4. Returns the fresh capture status.",
+  { profile_id: z.string(), config: z.record(z.string(), z.any()) },
+  async ({ profile_id, config }) =>
+    text(await api(`/profiles/${profile_id}/packets/capture`, { method: "POST", body: config })),
+);
+
+server.tool(
+  "packet_capture_status",
+  "Return the packet-capture status for a profile: whether the worker is alive, enabled/body/persist flags, buffer size / remaining slots, and the count of captured packets.",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/packets/status`)),
+);
+
+// ---------- protocol replay (协议重放) ----------
+// Saved replay templates live in the launcher store. replay_run fires the
+// request through the profile's OWN page session, so the fingerprint, proxy,
+// header order and cookie jar are exactly the environment's real ones
+// (指纹/代理/登录态三件套). The profile must be running with CDP.
+
+server.tool(
+  "list_replays",
+  "List saved protocol-replay templates, newest first: id, name, method, url, created/updated, run_count and last run result.",
+  {},
+  async () => text(await api("/replays")),
+);
+
+server.tool(
+  "get_replay",
+  "Return one saved replay template by id: full headers, body, vars, params_js (签名/时间戳 JS), captcha_js (打码平台), assertions and retry settings.",
+  { id: z.string() },
+  async ({ id }) => text(await api(`/replays/${encodeURIComponent(id)}`)),
+);
+
+server.tool(
+  "create_replay",
+  "Create or update a replay template. body accepts: { id (omit to create), name, description, method, url, headers{}, body, vars{}, params_js (JS computing sign/timestamp/加密参数 computed in the page), captcha_js (打码平台 JS), expect_status[], expect_contains, retry, retry_delay_ms, timeout_ms }. Pass id to update an existing template. Returns the saved template.",
+  { body: z.record(z.string(), z.any()) },
+  async ({ body }) => text(await api("/replays", { method: "POST", body })),
+);
+
+server.tool(
+  "delete_replay",
+  "Delete a saved replay template by id.",
+  { id: z.string() },
+  async ({ id }) => text(await api(`/replays/${encodeURIComponent(id)}`, { method: "DELETE" })),
+);
+
+server.tool(
+  "replay_run",
+  "Replay a saved template (template_id) or fire an inline request (method+url) inside the profile's OWN page session — the request carries the profile's real fingerprint, proxy, header order and cookie jar (三件套). Requires the profile running with CDP. overrides/template_id are optional in inline mode. Returns { ok, status, headers, body, auth_required, time_ms, attempt }; ok=false means an assertion failed.",
+  {
+    profile_id: z.string(),
+    template_id: z.string().optional(),
+    method: z.string().optional(),
+    url: z.string().optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    body: z.string().optional(),
+    vars: z.record(z.string(), z.any()).optional(),
+    timeout_ms: z.number().optional(),
+  },
+  async ({ profile_id, template_id, method, url, headers, body, vars, timeout_ms }) => {
+    if (template_id) {
+      return text(await api(`/replays/${encodeURIComponent(template_id)}/run`, {
+        method: "POST",
+        body: { profile_id, overrides: { headers, body, vars, timeout_ms } },
+      }));
+    }
+    return text(await api("/replays/inline", {
+      method: "POST",
+      body: { profile_id, method: method ?? "GET", url, headers, body, vars, timeout_ms },
+    }));
+  },
+);
+
+server.tool(
+  "replay_batch",
+  "Run a saved template once per override item (按变量循环 / 多账号批量). items is an array of { headers{}, body?, vars{}, timeout_ms? }. stop_on_error=false keeps going after a failed item. Returns per-item results.",
+  {
+    id: z.string(),
+    profile_id: z.string(),
+    items: z.array(z.record(z.string(), z.any())),
+    stop_on_error: z.boolean().optional(),
+  },
+  async ({ id, profile_id, items, stop_on_error }) =>
+    text(await api(`/replays/${encodeURIComponent(id)}/batch`, {
+      method: "POST",
+      body: { profile_id, items, stop_on_error: !!stop_on_error },
+    })),
+);
+
+server.tool(
+  "replay_export_code",
+  "Render a saved replay template as curl or Python requests code (投喂开发者). lang: curl (default) | python.",
+  { id: z.string(), lang: z.enum(["curl", "python"]).optional() },
+  async ({ id, lang }) =>
+    text(await api("/replays/export-code", { method: "POST", body: { id, lang: lang ?? "curl" } })),
+);
+
+server.tool(
+  "replay_import_from_packet",
+  "Turn a captured packet (see list_packets) into a replay template for a profile. Returns the new template with cookies stripped (the browser attaches the profile's own cookie jar on replay).",
+  { profile_id: z.string(), packet_id: z.string(), name: z.string().optional() },
+  async ({ profile_id, packet_id, name }) =>
+    text(await api(`/profiles/${profile_id}/replays/import`, { method: "POST", body: { packet_id, name: name ?? "" } })),
 );
 
 // ================= CDP browser tools (patchright) =================

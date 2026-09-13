@@ -3,8 +3,11 @@
 //! per-session de-duplication — an alert fires when it appears or when its
 //! severity changes, not on every scan.
 
+use chrono::{Datelike, Timelike};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use crate::{accounts, proxy, scheduler, webhook};
@@ -64,6 +67,7 @@ pub fn fire_health_alerts() -> Value {
                 "proxy.failing"
             };
             webhook::fire(event, a.clone());
+            record_fired(event, a);
             fired += 1;
         }
     }
@@ -174,5 +178,166 @@ pub fn weekly_report() -> Result<String, String> {
             }),
         );
     }
+    // Keep every generated weekly report in <config_root>/reports so the
+    // Reports page can show a history even when no webhook is configured.
+    let _ = save_report(
+        "weekly",
+        &json!({
+            "generated_at": chrono::Utc::now().to_rfc3339(),
+            "markdown": text,
+            "summary": format!(
+                "accounts={total} cookie_ok={cookie_ok} failing_proxies={}",
+                failing.len()
+            ),
+        }),
+    );
     Ok(text)
+}
+
+// ---- report history storage (主动报告/周报 UI) ----
+
+/// <config_root>/reports — weekly reports, health snapshots and the fired
+/// alert log all live here so the Reports page and external agents can read
+/// history without touching the live process state.
+fn reports_dir() -> Result<PathBuf, String> {
+    let d = crate::store::config_root()
+        .map_err(|e| e.to_string())?
+        .join("reports");
+    if !d.exists() {
+        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    }
+    Ok(d)
+}
+
+/// Persist one generated artifact (weekly report / health snapshot) as
+/// `reports/<kind>-<timestamp>.json`. Returns the file stem as the id.
+pub fn save_report(kind: &str, value: &Value) -> Result<String, String> {
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let id = format!("{kind}-{ts}");
+    let path = reports_dir()?.join(format!("{id}.json"));
+    let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+/// Append one fired webhook event to `reports/fired.jsonl` (JSONL) so the
+/// Reports page can show what proactive alerts were pushed, and when.
+fn record_fired(event: &str, details: &Value) {
+    let Ok(dir) = reports_dir() else { return };
+    let line = json!({
+        "at": chrono::Utc::now().to_rfc3339(),
+        "event": event,
+        "details": details,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("fired.jsonl"))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Latest saved artifacts: `weekly` + `health` snapshots and the `fired`
+/// alert log, newest first. `kind` filters to one channel, `limit` caps each.
+pub fn report_history(kind: Option<String>, limit: usize) -> Result<Value, String> {
+    let dir = reports_dir()?;
+    let limit = limit.max(1).min(200);
+    // kind filter: pass "" = all
+    let want = kind.unwrap_or_default();
+    let mut weekly: Vec<Value> = Vec::new();
+    let mut health: Vec<Value> = Vec::new();
+    if want.is_empty() || want == "weekly" || want == "health" {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut files: Vec<_> = rd
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .map(|x| x == "json")
+                        .unwrap_or(false)
+                })
+                .collect();
+            // Stems sort lexicographically by timestamp: weekly-20260913-……
+            files.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+            for e in files {
+                let name = e.file_name().to_string_lossy().to_string();
+                let Ok(body) = std::fs::read_to_string(e.path()) else { continue };
+                let Ok(mut v) = serde_json::from_str::<Value>(&body) else { continue };
+                v["id"] = json!(name.trim_end_matches(".json"));
+                if name.starts_with("weekly-") && weekly.len() < limit {
+                    weekly.push(v);
+                } else if name.starts_with("health-") && health.len() < limit {
+                    health.push(v);
+                }
+            }
+        }
+    }
+    let mut fired: Vec<Value> = Vec::new();
+    if want.is_empty() || want == "fired" {
+        if let Ok(body) = std::fs::read_to_string(dir.join("fired.jsonl")) {
+            for line in body.lines().rev() {
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    fired.push(v);
+                }
+                if fired.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(json!({ "weekly": weekly, "health": health, "fired": fired }))
+}
+
+/// On-demand "health scan" for the Reports page: fire proactive webhooks
+/// (so alerts dedupe + log as usual) then persist a full snapshot.
+pub fn health_scan_and_snapshot() -> Result<Value, String> {
+    let fired = fire_health_alerts();
+    let report = crate::agent_tools::health_report().map_err(|e| e.to_string())?;
+    let id = save_report("health", &report)?;
+    Ok(json!({
+        "saved_id": id,
+        "report": report,
+        "fired_summary": fired,
+    }))
+}
+
+static LAST_WEEKLY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn last_weekly() -> &'static Mutex<Option<String>> {
+    LAST_WEEKLY.get_or_init(|| Mutex::new(None))
+}
+
+/// Autonomous weekly report: called from the scheduler tick. Fires exactly
+/// once per ISO calendar week when Settings → report_schedule is due, and
+/// re-arms on app restart (same behaviour as the alert dedup).
+pub fn maybe_fire_scheduled_report(now: &chrono::DateTime<chrono::Local>) {
+    let Some(s) = crate::settings::load().ok().and_then(|s| s.report_schedule) else {
+        return;
+    };
+    if !s.enabled {
+        return;
+    }
+    let Some((h, m)) = s.parsed_time() else { return };
+    let iso_wd = now.weekday().num_days_from_monday() + 1;
+    if iso_wd != u32::from(s.weekday) {
+        return;
+    }
+    if (now.hour(), now.minute()) < (h as u32, m as u32) {
+        return;
+    }
+    let week_key = format!(
+        "{}-{:02}",
+        now.iso_week().year(),
+        now.iso_week().week()
+    );
+    let mut last = last_weekly().lock().unwrap_or_else(|p| p.into_inner());
+    if last.as_deref() == Some(&week_key) {
+        return; // already generated this week
+    }
+    *last = Some(week_key);
+    match weekly_report() {
+        Ok(text) => eprintln!("[alerts] scheduled weekly report generated ({} chars)", text.len()),
+        Err(e) => eprintln!("[alerts] scheduled weekly report failed: {e}"),
+    }
 }

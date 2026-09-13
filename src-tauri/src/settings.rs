@@ -107,6 +107,47 @@ pub struct Settings {
     /// system prompt and the confirmation flow by openai_api.rs.
     #[serde(default)]
     pub agent_prefs: Option<AgentPrefs>,
+
+    // ---- Proactive reports (weekly 养号 report) ----
+    /// When enabled with a weekday + local "HH:MM", the app generates and
+    /// pushes the weekly report by itself (in addition to the Agent's
+    /// on-demand `weekly_report` tool). Weekday: 1 = Monday … 7 = Sunday.
+    #[serde(default)]
+    pub report_schedule: Option<ReportSchedule>,
+
+    // ---- SMS verification-code center (接码中心) ----
+    /// Provider connection for renting phone numbers and polling SMS.
+    /// Absent = defaults (5sim.net, no key, poll every 3s, 10min expiry).
+    #[serde(default)]
+    pub sms_prefs: Option<SmsPrefs>,
+}
+
+/// Connection + behaviour for the SMS verification-code center.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmsPrefs {
+    /// Provider name shown in the UI ("5sim" today, extensible later).
+    pub provider: String,
+    /// API root; defaults to https://5sim.net/v1.
+    pub base_url: String,
+    /// Provider API key (stored inside the vault-sealed settings.json).
+    pub api_key: String,
+    /// How often active orders are re-polled, in milliseconds.
+    pub poll_interval_ms: u64,
+    /// How long a rented number stays "active" locally, in seconds.
+    pub expiry_secs: u64,
+}
+
+impl Default for SmsPrefs {
+    fn default() -> Self {
+        Self {
+            provider: "5sim".to_string(),
+            base_url: crate::sms::DEFAULT_BASE_URL.to_string(),
+            api_key: String::new(),
+            poll_interval_ms: 3_000,
+            expiry_secs: 600,
+        }
+    }
 }
 
 /// Upstream LLM for the OpenAI-compatible gateway.
@@ -169,7 +210,38 @@ impl AgentPrefs {
     }
 }
 
+
+/// When the app should generate + push the weekly report on its own.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReportSchedule {
+    /// Master switch: false disables the autonomous weekly report.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 1 = Monday … 7 = Sunday (ISO weekday).
+    #[serde(default)]
+    pub weekday: u32,
+    /// Local wall-clock "HH:MM" (24h).
+    #[serde(default = "default_report_time")]
+    pub time: String,
+}
+
+fn default_report_time() -> String {
+    "09:00".into()
+}
+
+impl ReportSchedule {
+    /// Parse the configured time into (hour, minute); None when malformed so
+    /// the scheduler simply skips this week instead of erroring forever.
+    pub fn parsed_time(&self) -> Option<(u32, u32)> {
+        let mut it = self.time.split(':');
+        let h = it.next()?.trim().parse::<u32>().ok()?;
+        let m = it.next()?.trim().parse::<u32>().ok()?;
+        (h <= 23 && m <= 59).then_some((h, m))
+    }
+}
+
 fn default_agent_pref_lang() -> String {
+
     "auto".into()
 }
 
@@ -398,6 +470,8 @@ pub fn load() -> Result<Settings> {
             webhook: None,
             agent_memory: None,
             agent_prefs: None,
+            report_schedule: None,
+            sms_prefs: None,
         });
     }
     let body = vault::read_text(&path).or_else(|_| fs::read_to_string(&path)).unwrap_or_default();

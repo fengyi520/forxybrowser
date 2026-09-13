@@ -17,8 +17,9 @@ import { HOST_OS } from "../../../shared/lib/utils";
 import {
   AUTO_TZ, TIMEZONES, LOCALES,
   MEMORY_OPTIONS, CPU_OPTIONS, MEDIA_COUNT_OPTIONS, OS_OPTIONS,
+  MOBILE_DEVICE_PRESETS,
 } from "../../../shared/constants";
-import type { ProfileForm, GeoMode, WebRtcMode, ProfileNetworkMode, ProfileUpstreamProxy } from "../../../entities/profile";
+import type { ProfileForm, GeoMode, WebRtcMode, ProfileNetworkMode, ProfileUpstreamProxy, SaveDataMode } from "../../../entities/profile";
 import type { FingerprintEntry } from "../../../entities/fingerprint";
 import { fingerprintNew } from "../../../entities/fingerprint";
 import { parseUpstreamString } from "../../../entities/proxy";
@@ -60,6 +61,22 @@ export function InlineEditor({
     if (randomizing) return;
     setRandomizing(true);
     try {
+      if (f.device_mode === "mobile") {
+        // Mobile randomize is self-contained: draw a random phone preset and
+        // fill UA / viewport / touch / client-hints fields — no Rust call.
+        const p = MOBILE_DEVICE_PRESETS[Math.floor(Math.random() * MOBILE_DEVICE_PRESETS.length)];
+        setDraft({
+          ...f,
+          mobile_preset_id: p.id,
+          user_agent: p.ua,
+          hardware_concurrency: p.hardware_concurrency,
+          device_memory: p.device_memory,
+          platform_version: p.platform_version,
+          max_touch_points: p.max_touch_points,
+        });
+        toast.ok(t("Randomized a fresh fingerprint"));
+        return;
+      }
       const cfg = await fingerprintNew(osFilter);
       const next = fromStored(cfg);
       // Refresh the OS tabs so the form matches what actually came back.
@@ -185,6 +202,43 @@ export function InlineEditor({
     }
   };
 
+  /// Apply a mobile device preset: UA, viewport, touch and client-hints fields.
+  const setMobilePreset = (id: string) => {
+    const p = MOBILE_DEVICE_PRESETS.find((x) => x.id === id);
+    if (!p) return;
+    setDraft({
+      ...f,
+      device_mode: "mobile",
+      mobile_preset_id: id,
+      user_agent: p.ua,
+      hardware_concurrency: p.hardware_concurrency,
+      device_memory: p.device_memory,
+      platform_version: p.platform_version,
+      max_touch_points: p.max_touch_points,
+    });
+  };
+
+  /// Toggle between desktop fingerprint-library flow and phone emulation.
+  const setDeviceMode = (m: "desktop" | "mobile") => {
+    if (m === f.device_mode) return;
+    if (m === "mobile") {
+      setMobilePreset(MOBILE_DEVICE_PRESETS[0].id);
+      return;
+    }
+    // Back to desktop: re-snap the UA/hardware from the bound library
+    // fingerprint (the library only holds desktop donors, so gpu_preset_id is
+    // always desktop — the mobile preset never touched it).
+    const fp = fingerprints.find((x) => x.id === f.gpu_preset_id);
+    const nav = fp?.payload?.navigator ?? {};
+    setDraft({
+      ...f,
+      device_mode: "desktop",
+      mobile_preset_id: "",
+      max_touch_points: 0,
+      user_agent: nav.user_agent ?? f.user_agent,
+    });
+  };
+
   return (
     <div
       className={
@@ -201,37 +255,67 @@ export function InlineEditor({
           <Field label="Profile name" value={f.name} onChange={(v) => u("name", v)} placeholder="e.g. shop-pl-1" />
 
           <label className="flex flex-col gap-1">
-            <span className="text-label-base font-medium text-text-strong-900">Operating system</span>
+            <span className="text-label-base font-medium text-text-strong-900">{t("Device mode")}</span>
             <SegmentControl
               size="small"
               className="w-full *:flex-1"
-              value={osFilter}
-              items={OS_OPTIONS.map((o) => ({ value: o.id, label: o.label }))}
-              onChange={pickOs}
+              value={f.device_mode}
+              items={[
+                { value: "desktop", label: t("Desktop") },
+                { value: "mobile", label: t("Mobile") },
+              ]}
+              onChange={(v) => setDeviceMode(v as "desktop" | "mobile")}
             />
           </label>
 
-          <div className="flex items-end gap-2">
-            <label className="flex min-w-0 flex-1 flex-col gap-1">
+          {f.device_mode === "mobile" ? (
+            <label className="flex flex-col gap-1">
+              <span className="text-label-base font-medium text-text-strong-900">{t("Mobile device preset")}</span>
               <CSSelect
-                value={f.gpu_preset_id}
-                onChange={(v) => setGpu(v)}
-                title="GPU / device (from Fingerprint Library)"
-                placeholder={`— no ${osFilter} fingerprints in library —`}
-                options={gpusForOs.map((g) => ({ value: g.id, label: g.label }))}
+                value={f.mobile_preset_id}
+                onChange={(v) => setMobilePreset(v)}
+                options={MOBILE_DEVICE_PRESETS.map((p) => ({ value: p.id, label: p.label }))}
               />
+              <span className="text-paragraph-xs text-text-soft-400">
+                {t("Emulates a phone viewport, touch points, mobile UA and client hints.")}
+              </span>
             </label>
-            <Button
-              variant="neutral"
-              mode="stroke"
-              size="small"
-              className="shrink-0"
-              disabled={randomizing}
-              onClick={applyRandom}
-            >
-              {randomizing ? "…" : t("Randomize fingerprint")}
-            </Button>
-          </div>
+          ) : (
+            <>
+              <label className="flex flex-col gap-1">
+                <span className="text-label-base font-medium text-text-strong-900">Operating system</span>
+                <SegmentControl
+                  size="small"
+                  className="w-full *:flex-1"
+                  value={osFilter}
+                  items={OS_OPTIONS.map((o) => ({ value: o.id, label: o.label }))}
+                  onChange={pickOs}
+                />
+              </label>
+
+              <div className="flex items-end gap-2">
+                <label className="flex min-w-0 flex-1 flex-col gap-1">
+                  <CSSelect
+                    value={f.gpu_preset_id}
+                    onChange={(v) => setGpu(v)}
+                    title="GPU / device (from Fingerprint Library)"
+                    placeholder={`— no ${osFilter} fingerprints in library —`}
+                    options={gpusForOs.map((g) => ({ value: g.id, label: g.label }))}
+                  />
+                </label>
+                <Button
+                  variant="neutral"
+                  mode="stroke"
+                  size="small"
+                  className="shrink-0"
+                  disabled={randomizing}
+                  onClick={applyRandom}
+                >
+                  {randomizing ? "…" : t("Randomize fingerprint")}
+                </Button>
+              </div>
+            </>
+          )}
 
           <Field label="User-Agent" value={f.user_agent} onChange={(v) => u("user_agent", v)} mono />
 
@@ -300,6 +384,25 @@ export function InlineEditor({
               )}
             </div>
           )}
+
+          <label className="flex flex-col gap-1">
+            <span className="text-label-base font-medium text-text-strong-900">
+              {t("Data saver (省流) mode")}
+            </span>
+            <CSSelect
+              value={f.save_data}
+              onChange={(v) => u("save_data", v as SaveDataMode)}
+              options={[
+                { value: "off", label: t("Off (load everything)") },
+                { value: "images", label: t("Images") },
+                { value: "images_video", label: t("Images + video") },
+                { value: "images_video_font", label: t("Images + video + fonts") },
+              ]}
+            />
+            <p className="m-0 -mt-1 text-paragraph-xs text-text-soft-400">
+              {t("Blocks heavy downloads (images, optionally video/fonts) at the network layer; scripts, styles and XHR/fetch are never blocked. Captcha pages need this switched back to Off because their graphic-challenge images are blocked too.")}
+            </p>
+          </label>
 
           <label className="flex flex-col gap-1">
             <span className="text-label-base font-medium text-text-strong-900">Engine</span>

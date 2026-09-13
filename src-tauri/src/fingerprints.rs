@@ -55,6 +55,8 @@ fn tag_color_for(platform: &str) -> String {
         "macOS" => "#8b5cf6".into(),
         "Windows" => "#5dade2".into(),
         "Linux" => "#4ade80".into(),
+        "Android" => "#3ddc84".into(),
+        "iOS" => "#0a84ff".into(),
         _ => "#a78bfa".into(),
     }
 }

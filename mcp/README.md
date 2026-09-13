@@ -87,11 +87,31 @@ MCP_HTTP_PORT=40326 FORXY_API=http://127.0.0.1:40326 FORXY_TOKEN=… node index.
   stopped.
 - `list_network_rules(profile_id)` / `remove_network_rule(profile_id, rule_id)` /
   `clear_network_rules(profile_id)`
+- Data-saver (省流) mode — network-layer bandwidth saving, resets a profile's
+  heavy downloads (images, optionally video/fonts) without touching scripts, styles,
+  XHR/fetch, the document or WebSockets:
+  - `set_save_data_mode(profile_id, mode)` — mode: `off` (load everything) | `images` |
+    `images_video` | `images_video_font`. Persists + hot-applies; returns
+    `{profile_id, save_data, blocked_types}`.
+  - `get_save_data_mode(profile_id)` — current mode + blocked CDP resource types.
+  ⚠️ Blocking images also removes graphic-captcha / slider-background images, so
+    switch back to `off` first on captcha pages.
 - `inject_init_script(profile_id, source)` — engine-level JavaScript injection
   (`Page.addScriptToEvaluateOnNewDocument`): runs on the current document and
   every future one until removed. Replayed on relaunch. **Requires the profile
   to be running with CDP.**
 - `list_init_scripts(profile_id)` / `remove_init_script(profile_id, index)`
+- Protocol replay (走 profile 自身页面会话重放 — 自动携带该环境的
+  指纹/代理/登录态三件套；`params_js` 挂签名/时间戳等加密参数 JS，
+  `captcha_js` 挂打码平台 JS，`auth_required=true` 表示登录态过期需补 cookie):
+  - `list_replays`, `get_replay(id)`, `create_replay(template)`,
+    `delete_replay(id)`
+  - `replay_run(profile_id, template_id?, …)` — 有 `template_id` 走
+    `/replays/:id/run`，否则走 `/replays/inline` 直接发一个请求
+  - `replay_batch(profile_id, template_id, items, stop_on_error?)` — 按变量/
+    多账号循环重放
+  - `replay_export_code(id, lang?['curl'|'python'])` — 导出投喂开发者
+  - `replay_import_from_packet(profile_id, packet_id, name?)` — 抓包一键存模板
 
 **Browser (CDP via patchright)** — auto-starts the profile (CDP, optional
 headless) if it isn't running; actions target the profile's *active* tab:

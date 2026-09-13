@@ -5,10 +5,44 @@ import { toast } from "../../shared/lib/toast";
 import { useT } from "../../shared/i18n";
 import { useAccounts, ACCOUNT_STATUSES, type AccountEntry } from "../../entities/account";
 
+const CUSTOM_MARKER = "__custom__";
+
+const PLATFORM_PRESETS: { value: string; label: string }[] = [
+  { value: "facebook.com", label: "Facebook" },
+  { value: "google.com", label: "Google / Gmail" },
+  { value: "amazon.com", label: "Amazon" },
+  { value: "tiktok.com", label: "TikTok" },
+  { value: "x.com", label: "X (Twitter)" },
+  { value: "instagram.com", label: "Instagram" },
+  { value: "youtube.com", label: "YouTube" },
+  { value: "telegram.org", label: "Telegram" },
+  { value: "discord.com", label: "Discord" },
+  { value: "linkedin.com", label: "LinkedIn" },
+  { value: "pinterest.com", label: "Pinterest" },
+  { value: "reddit.com", label: "Reddit" },
+  { value: "ebay.com", label: "eBay" },
+  { value: "shopify.com", label: "Shopify" },
+  { value: "paypal.com", label: "PayPal" },
+  { value: "whatsapp.com", label: "WhatsApp" },
+  { value: "shopee.com", label: "Shopee" },
+  { value: "lazada.com", label: "Lazada" },
+  { value: "douyin.com", label: "抖音 Douyin" },
+  { value: "xiaohongshu.com", label: "小红书 Xiaohongshu" },
+  { value: "taobao.com", label: "淘宝 Taobao" },
+  { value: "pinduoduo.com", label: "拼多多 Pinduoduo" },
+  { value: "weibo.com", label: "微博 Weibo" },
+  { value: "zhihu.com", label: "知乎 Zhihu" },
+  { value: "other", label: "Other" },
+];
+
 /// New / edit account dialog. Empty id = create.
 export function AccountEditor({ initial, onClose }: { initial: AccountEntry; onClose: () => void }) {
   const t = useT();
   const [a, setA] = useState<AccountEntry>(initial);
+  const [platformMode, setPlatformMode] = useState<"preset" | "custom">(
+    PLATFORM_PRESETS.some((p) => p.value === initial.platform) ? "preset" : "custom",
+  );
+
   const profiles = useAccounts((s) => s.profiles);
   const proxies = useAccounts((s) => s.proxies);
   const save = useAccounts((s) => s.save);
@@ -52,12 +86,37 @@ export function AccountEditor({ initial, onClose }: { initial: AccountEntry; onC
       onCancel={onClose}
     >
       <div className="flex flex-col gap-3 py-4">
-        <Field
+        <Select
           label={t("Platform")}
-          value={a.platform}
-          onChange={(v: string) => setA({ ...a, platform: v })}
-          placeholder="facebook / google / amazon / tiktok …"
+          size="small"
+          value={platformMode === "preset" ? a.platform : CUSTOM_MARKER}
+          onChange={(v) => {
+            if (v === CUSTOM_MARKER) {
+              setPlatformMode("custom");
+            } else {
+              setPlatformMode("preset");
+              setA({ ...a, platform: v });
+            }
+          }}
+          placeholder={t("Select a platform…")}
+          isSearchable
+          searchPlaceholder={t("Search platform or website…")}
+          options={[
+            ...PLATFORM_PRESETS,
+            { value: CUSTOM_MARKER, label: t("Custom…") },
+          ]}
         />
+        {platformMode === "custom" && (
+          <Field
+            label={t("Custom platform / website")}
+            value={a.platform}
+            onChange={(v: string) => setA({ ...a, platform: v })}
+            placeholder={t("e.g. example.com or your custom platform name")}
+          />
+        )}
+        <p className="m-0 text-paragraph-xs text-text-soft-400">
+          {t("Use the same website format everywhere (e.g. facebook.com) so platform stats stay grouped.")}
+        </p>
         <Field
           label={t("Account name")}
           value={a.account_name}

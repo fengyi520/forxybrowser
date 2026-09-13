@@ -43,6 +43,24 @@ export type Settings = {
   agent_prefs?: AgentPrefs | null;
   /** Webhook event notification for automation dashboards. */
   webhook?: WebhookSettings | null;
+  /** Autonomous weekly report schedule (Proactive reports). */
+  report_schedule?: ReportSchedule | null;
+  /** SMS verification-code center (接码中心) provider connection. */
+  sms_prefs?: SmsPrefs | null;
+};
+
+/** Connection + behaviour for the SMS verification-code center (5sim). */
+export type SmsPrefs = {
+  /** Provider slug ("5sim" today). */
+  provider: string;
+  /** Provider API root; defaults to https://5sim.net/v1. */
+  base_url: string;
+  /** Provider API key (vault-sealed with the rest of settings.json). */
+  api_key: string;
+  /** How often active orders are re-polled, ms. */
+  poll_interval_ms: number;
+  /** How long a rented number stays "active" locally, seconds. */
+  expiry_secs: number;
 };
 
 /** Outbound webhook configuration (snake_case matches the Rust side). */
@@ -196,3 +214,12 @@ export type SystemProxyGeo = {
   risk?: string;
 };
 
+
+/** Autonomous weekly report schedule. Matches Rust settings::ReportSchedule. */
+export type ReportSchedule = {
+  enabled: boolean;
+  /** 1=Monday … 7=Sunday. */
+  weekday: number;
+  /** "HH:MM" 24h, e.g. "09:00". */
+  time: string;
+};
