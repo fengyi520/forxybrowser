@@ -11,3 +11,12 @@ src-tauri/icons-backup-shardx/
 
 # 引擎本地缓存（离线/预置引擎包，不入库）
 engine-cache/
+
+# 本地开发临时脚本/产物（一次性 patch/probe，不入库）
+/temp/
+/temp_*.py
+/temp_*.bak
+
+# Python 缓存
+__pycache__/
+*.pyc
