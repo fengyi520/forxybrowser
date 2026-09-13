@@ -604,7 +604,7 @@ fn ua_segment(ua: &str) -> Option<&str> {
     Some(first)
 }
 
-fn normalize_plat(p: &str) -> &str {
+pub fn normalize_plat(p: &str) -> &str {
     let l = p.to_lowercase();
     if l.contains("win") {
         "windows"
@@ -623,7 +623,7 @@ fn normalize_plat(p: &str) -> &str {
 
 /// Does `platform` look like it belongs to normalized family `fam`? `fam` may
 /// be a normalized name or a raw UA segment ("Windows NT 10.0", "Macintosh", …).
-fn platform_matches(platform: &str, fam: &str) -> bool {
+pub fn platform_matches(platform: &str, fam: &str) -> bool {
     let pl = normalize_plat(platform);
     let fl = fam.to_lowercase();
     if fl.contains("win") {
@@ -642,7 +642,7 @@ fn platform_matches(platform: &str, fam: &str) -> bool {
 }
 
 /// platform_value ("Win64", "Linux x86_64", "MacIntel") vs a UA segment.
-fn platform_value_matches(value: &str, seg: &str) -> bool {
+pub fn platform_value_matches(value: &str, seg: &str) -> bool {
     let vl = value.to_lowercase();
     let sl = seg.to_lowercase();
     if sl.contains("windows") || sl.contains("win") {

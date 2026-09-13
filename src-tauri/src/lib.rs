@@ -6,7 +6,7 @@ mod api;
 mod bookmarks;
 mod chain;
 mod cdp_min;
-mod coherence;
+pub mod coherence;
 mod cookies;
 mod detect;
 mod extensions;
