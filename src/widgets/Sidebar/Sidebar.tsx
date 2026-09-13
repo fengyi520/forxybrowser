@@ -19,6 +19,7 @@ import {
   ShardLogo,
   SyncIcon,
   ClockIcon,
+  FilterIcon,
 } from "../../shared/icons";
 import type { Section } from "../../shared/types";
 import { useNav } from "../../shared/model/navigation";
@@ -40,6 +41,7 @@ export function Sidebar() {
         { id: "scripts", label: t("Scripts"), svg: <NavScriptsIcon className="size-[18px]" /> },
         { id: "proxies", label: t("Proxies"), svg: <RouteIcon className="size-[18px]" /> },
         { id: "proxy-pool", label: t("Proxy pools"), svg: <NavProxiesIcon className="size-[18px]" /> },
+        { id: "network-hooks", label: t("Network hooks"), svg: <FilterIcon className="size-[18px]" /> },
         { id: "sync", label: t("Window sync"), svg: <SyncIcon className="size-[18px]" /> },
       ],
     },

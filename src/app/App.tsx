@@ -10,6 +10,7 @@ import { BrowsersPage } from "../pages/browsers";
 import { AccountsPage } from "../pages/accounts";
 import { ScriptsPage } from "../pages/scripts";
 import { ProxiesPage } from "../pages/proxies";
+import { NetworkHooksPage } from "../pages/network-hooks";
 import { ProxyPoolPage } from "../pages/proxy-pool";
 import { SyncPage } from "../pages/sync";
 import { FingerprintsPage } from "../pages/fingerprints";
@@ -49,6 +50,7 @@ export function App() {
             {section === "scripts" && <ScriptsPage />}
             {section === "proxies" && <ProxiesPage />}
             {section === "proxy-pool" && <ProxyPoolPage />}
+            {section === "network-hooks" && <NetworkHooksPage />}
             {section === "sync" && <SyncPage />}
             {section === "fingerprints" && <FingerprintsPage />}
             {section === "fingerprint-templates" && <FingerprintTemplatesPage />}

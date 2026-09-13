@@ -1218,6 +1218,7 @@ export const zh: Record<string, string> = {
   'Remove "{label}" from the template library?': "确定从模板库删除「{label}」？",
   // ---- Automation scripts (自动化脚本引擎) ----
   "Scripts": "脚本",
+  "Network hooks": "网络拦截",
   "Script": "脚本",
   "New script": "新建脚本",
   "Edit script": "编辑脚本",

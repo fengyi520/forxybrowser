@@ -1,0 +1,636 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Alert, Button, DialogModal, Select, Textarea } from "@proxyshard/shardx-ui-kit";
+import { Topbar } from "../../shared/ui/Topbar";
+import { Field } from "../../shared/ui/Field";
+import { AddIcon, DeleteIcon, EditIcon, FilterIcon, InfoIcon, RefreshIcon } from "../../shared/icons";
+import { profileList } from "../../entities/profile/model/api";
+import type { ProfileMeta } from "../../entities/profile/model/types";
+
+// ---- data shapes (mirror Rust fetch_intercept::NetRule / cdp_min lists) ----
+
+type NetRule = {
+  id: string;
+  url: string;
+  method?: string | null;
+  block?: string | null;
+  request?: {
+    url?: string;
+    method?: string;
+    headers?: Record<string, string>;
+    post_data?: string;
+  } | null;
+  response?: {
+    status?: number;
+    headers?: Record<string, string>;
+    content_type?: string;
+    body?: string;
+    mock?: unknown;
+    mock_status?: number;
+  } | null;
+};
+
+type InitScriptInfo = { index: number; chars: number; preview: string };
+
+const BLOCK_REASONS = [
+  "BlockedByClient",
+  "Failed",
+  "Aborted",
+  "AccessDenied",
+  "ConnectionFailed",
+  "InternetDisconnected",
+  "TimedOut",
+];
+
+// ---- rule tag helpers ----
+
+type TagSpec = { label: string; cls: string };
+function ruleTags(r: NetRule): TagSpec[] {
+  const out: TagSpec[] = [];
+  if (r.block) {
+    out.push({ label: "Block", cls: "bg-error-alpha-10 text-error-base ring-error-alpha-24" });
+  }
+  if (r.response?.mock !== undefined && r.response?.mock !== null) {
+    out.push({ label: "Mock", cls: "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24" });
+  }
+  const req = r.request;
+  if (req && (req.url || req.method || (req.headers && Object.keys(req.headers).length) || req.post_data)) {
+    out.push({ label: "Req改写", cls: "bg-bg-weak-50 text-text-sub-600 ring-stroke-soft-200" });
+  }
+  const resp = r.response;
+  if (resp && (resp.status || resp.content_type || (resp.headers && Object.keys(resp.headers).length))) {
+    out.push({ label: "Resp改写", cls: "bg-bg-weak-50 text-text-sub-600 ring-stroke-soft-200" });
+  }
+  if (resp?.body) {
+    out.push({ label: "替换body", cls: "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24" });
+  }
+  return out;
+}
+
+function headerJSON(h?: Record<string, string> | null): string {
+  try {
+    return h && Object.keys(h).length ? JSON.stringify(h, null, 2) : "";
+  } catch {
+    return "";
+  }
+}
+
+// ---- rule editor draft ----
+
+type Draft = {
+  id: string;
+  url: string;
+  method: string;
+  block: string;
+  reqUrl: string;
+  reqMethod: string;
+  reqHeaders: string;
+  reqPostData: string;
+  respStatus: string;
+  respContentType: string;
+  respHeaders: string;
+  respBody: string;
+  respMock: string;
+  respMockStatus: string;
+};
+
+function emptyDraft(): Draft {
+  return {
+    id: `r_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+    url: "",
+    method: "",
+    block: "",
+    reqUrl: "",
+    reqMethod: "",
+    reqHeaders: "",
+    reqPostData: "",
+    respStatus: "",
+    respContentType: "",
+    respHeaders: "",
+    respBody: "",
+    respMock: "",
+    respMockStatus: "",
+  };
+}
+
+function toDraft(r: NetRule): Draft {
+  return {
+    id: r.id,
+    url: r.url,
+    method: r.method ?? "",
+    block: r.block ?? "",
+    reqUrl: r.request?.url ?? "",
+    reqMethod: r.request?.method ?? "",
+    reqHeaders: headerJSON(r.request?.headers),
+    reqPostData: r.request?.post_data ?? "",
+    respStatus: r.response?.status != null ? String(r.response.status) : "",
+    respContentType: r.response?.content_type ?? "",
+    respHeaders: headerJSON(r.response?.headers),
+    respBody: r.response?.body ?? "",
+    respMock: r.response?.mock != null ? JSON.stringify(r.response.mock, null, 2) : "",
+    respMockStatus: r.response?.mock_status != null ? String(r.response.mock_status) : "",
+  };
+}
+
+function parseHeadersJson(s: string): { ok: true; value: Record<string, string> } | { ok: false; msg: string } {
+  const t = s.trim();
+  if (!t) return { ok: true, value: {} };
+  try {
+    const v = JSON.parse(t);
+    if (typeof v !== "object" || v === null || Array.isArray(v)) {
+      return { ok: false, msg: "必须是 JSON 对象，例如 {\"X-Token\": \"abc\"}" };
+    }
+    for (const [k, val] of Object.entries(v)) {
+      if (typeof val !== "string") return { ok: false, msg: `Header ${k} 的值必须是字符串` };
+    }
+    return { ok: true, value: v as Record<string, string> };
+  } catch {
+    return { ok: false, msg: "JSON 解析失败，请检查格式" };
+  }
+}
+
+function toRule(d: Draft): { ok: true; rule: NetRule } | { ok: false; msg: string } {
+  if (!d.url.trim()) return { ok: false, msg: "URL 匹配不能为空" };
+  if (!d.id.trim()) return { ok: false, msg: "规则 id 缺失" };
+
+  const hdr = parseHeadersJson(d.reqHeaders);
+  if (!hdr.ok) return hdr;
+  const respHdr = parseHeadersJson(d.respHeaders);
+  if (!respHdr.ok) return respHdr;
+
+  let respMock: unknown = undefined;
+  if (d.respMock.trim()) {
+    try {
+      respMock = JSON.parse(d.respMock);
+    } catch {
+      return { ok: false, msg: "Mock JSON 解析失败，请检查格式" };
+    }
+  }
+
+  const status = d.respStatus.trim() ? Number(d.respStatus) : undefined;
+  if (status !== undefined && (Number.isNaN(status) || status < 100 || status > 599)) {
+    return { ok: false, msg: "响应状态码必须是 100-599 之间的数字" };
+  }
+  const mockStatus = d.respMockStatus.trim() ? Number(d.respMockStatus) : undefined;
+  if (mockStatus !== undefined && (Number.isNaN(mockStatus) || mockStatus < 100 || mockStatus > 599)) {
+    return { ok: false, msg: "Mock 状态码必须是 100-599 之间的数字" };
+  }
+
+  const request =
+    d.reqUrl || d.reqMethod || Object.keys(hdr.value).length || d.reqPostData
+      ? {
+          url: d.reqUrl || undefined,
+          method: d.reqMethod || undefined,
+          headers: Object.keys(hdr.value).length ? hdr.value : undefined,
+          post_data: d.reqPostData || undefined,
+        }
+      : undefined;
+  const response =
+    status !== undefined ||
+    d.respContentType ||
+    Object.keys(respHdr.value).length ||
+    d.respBody ||
+    respMock !== undefined ||
+    mockStatus !== undefined
+      ? {
+          status,
+          content_type: d.respContentType || undefined,
+          headers: Object.keys(respHdr.value).length ? respHdr.value : undefined,
+          body: d.respBody || undefined,
+          mock: respMock,
+          mock_status: mockStatus,
+        }
+      : undefined;
+
+  const rule: NetRule = {
+    id: d.id.trim(),
+    url: d.url.trim(),
+    method: d.method.trim() || undefined,
+    block: d.block || undefined,
+    request,
+    response,
+  };
+  if (!rule.block && !rule.request && !rule.response) {
+    return { ok: false, msg: "规则至少需要一个动作：拦截(Block)、请求改写或响应改写" };
+  }
+  return { ok: true, rule };
+}
+
+// ---- rule editor modal ----
+
+function RuleEditor({
+  initial,
+  busy,
+  onSave,
+  onClose,
+}: {
+  initial: NetRule | null;
+  busy: boolean;
+  onSave: (rule: NetRule) => void;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState<Draft>(() => (initial ? toDraft(initial) : emptyDraft()));
+  const [err, setErr] = useState("");
+  const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setDraft((d) => ({ ...d, [k]: v }));
+
+  const submit = () => {
+    const r = toRule(draft);
+    if (!r.ok) {
+      setErr(r.msg);
+      return;
+    }
+    setErr("");
+    onSave(r.rule);
+  };
+
+  return (
+    <DialogModal
+      open
+      onClose={onClose}
+      title={initial ? "编辑网络规则" : "新建网络规则"}
+      subtitle={initial ? `id: ${initial.id}` : "id 自动生成，保存后按 id 覆盖"}
+      confirmLabel="保存规则"
+      onConfirm={submit}
+      isLoading={busy}
+      isDisabled={busy}
+      cancelLabel="取消"
+      onCancel={onClose}
+      maxWidthClassName="max-w-2xl"
+    >
+      <div className="flex max-h-[70vh] flex-col gap-3 overflow-y-auto py-3">
+        {err && <Alert status="error" title={err} />}
+
+        <Field label="URL 匹配（必填，* 为通配，无通配即子串匹配）" value={draft.url} onChange={(v) => set("url", v)} placeholder="https://api.example.com/*" mono />
+        <Field label="请求方法过滤（可选，留空 = 全部，如 GET / POST）" value={draft.method} onChange={(v) => set("method", v)} placeholder="GET" />
+        <Select
+          label="拦截行为（可选，与改写互斥优先）"
+          size="small"
+          value={draft.block}
+          onChange={(v) => set("block", v)}
+          placeholder="不拦截"
+          options={[{ label: "不拦截", value: "" }, ...BLOCK_REASONS.map((b) => ({ label: b, value: b }))]}
+        />
+
+        <div className="mb-1 mt-2 border-t border-stroke-soft-200 pt-3 text-label-xs text-text-sub-600">
+          请求改写（协议级，对浏览器发出的请求生效）
+        </div>
+        <Field label="改写 URL（可选）" value={draft.reqUrl} onChange={(v) => set("reqUrl", v)} mono />
+        <Field label="改写方法（可选）" value={draft.reqMethod} onChange={(v) => set("reqMethod", v)} mono />
+        <div>
+          <Textarea
+            label="请求头覆盖/新增（可选，JSON 对象）"
+            value={draft.reqHeaders}
+            onChange={(e) => set("reqHeaders", e.target.value)}
+            placeholder={'{"X-Api-Key": "sk-xxx"}'}
+            className="mono"
+            rows={3}
+          />
+        </div>
+        <Field label="替换 POST body（可选，仅对带 body 的请求生效）" value={draft.reqPostData} onChange={(v) => set("reqPostData", v)} mono />
+
+        <div className="mb-1 mt-2 border-t border-stroke-soft-200 pt-3 text-label-xs text-text-sub-600">
+          响应改写（对真实响应改状态码/头；body 与 Mock 为合成响应、不发真实请求）
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="响应状态码（可选）" value={draft.respStatus} onChange={(v) => set("respStatus", v)} placeholder="200" />
+          <Field label="Content-Type 覆盖（可选）" value={draft.respContentType} onChange={(v) => set("respContentType", v)} placeholder="application/json" />
+        </div>
+        <div>
+          <Textarea
+            label="响应头覆盖/新增（可选，JSON 对象）"
+            value={draft.respHeaders}
+            onChange={(e) => set("respHeaders", e.target.value)}
+            placeholder={'{"Access-Control-Allow-Origin": "*"}'}
+            className="mono"
+            rows={3}
+          />
+        </div>
+        <div>
+          <Textarea
+            label="替换响应体（可选，原始文本，命中后不再发起真实请求）"
+            value={draft.respBody}
+            onChange={(e) => set("respBody", e.target.value)}
+            placeholder='{"ok": true}'
+            className="mono"
+            rows={4}
+          />
+        </div>
+        <div>
+          <Textarea
+            label="Mock 响应（可选，JSON 对象，完全不打网络；与替换响应体二选一）"
+            value={draft.respMock}
+            onChange={(e) => set("respMock", e.target.value)}
+            placeholder='{"code": 0, "data": []}'
+            className="mono"
+            rows={4}
+          />
+        </div>
+        <Field label="Mock 状态码（可选，默认 200）" value={draft.respMockStatus} onChange={(v) => set("respMockStatus", v)} placeholder="200" />
+      </div>
+    </DialogModal>
+  );
+}
+
+// ---- page ----
+
+export function NetworkHooksPage() {
+  const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
+  const [profileId, setProfileId] = useState("");
+  const [rules, setRules] = useState<NetRule[]>([]);
+  const [scripts, setScripts] = useState<InitScriptInfo[]>([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<NetRule | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [source, setSource] = useState("");
+  const [injecting, setInjecting] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const refresh = useCallback(async (pid: string) => {
+    setError("");
+    try {
+      const [rv, sv] = await Promise.all([
+        invoke<{ rules: NetRule[] }>("net_rules_list", { profileId: pid }),
+        invoke<InitScriptInfo[]>("init_scripts_list", { profileId: pid }),
+      ]);
+      setRules(rv.rules ?? []);
+      setScripts(sv ?? []);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    profileList()
+      .then((list) => {
+        if (!alive) return;
+        setProfiles(list);
+        if (list.length) {
+          setProfileId(list[0].id);
+          void refresh(list[0].id);
+        }
+      })
+      .catch((e) => {
+        if (alive) setError(String(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [refresh]);
+
+  const saveRule = async (rule: NetRule) => {
+    if (!profileId) return;
+    setSaving(true);
+    setError("");
+    try {
+      await invoke("net_rule_set", { profileId, rule });
+      setEditing(null);
+      setCreating(false);
+      await refresh(profileId);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeRule = async (id: string) => {
+    if (!profileId) return;
+    try {
+      await invoke("net_rule_remove", { profileId, ruleId: id });
+      await refresh(profileId);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const clearRules = async () => {
+    if (!profileId) return;
+    setBusy(true);
+    setError("");
+    try {
+      await invoke("net_rules_clear", { profileId });
+      await refresh(profileId);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const inject = async () => {
+    if (!profileId || !source.trim()) return;
+    setInjecting(true);
+    setError("");
+    try {
+      await invoke("init_script_inject", { profileId, source });
+      setSource("");
+      await refresh(profileId);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setInjecting(false);
+    }
+  };
+
+  const removeScript = async (index: number) => {
+    if (!profileId) return;
+    try {
+      await invoke("init_script_remove", { profileId, index });
+      await refresh(profileId);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const profileOptions = useMemo(
+    () => profiles.map((p) => ({ label: p.name, value: p.id })),
+    [profiles],
+  );
+  const selectedName = useMemo(
+    () => profiles.find((p) => p.id === profileId)?.name ?? "",
+    [profiles, profileId],
+  );
+
+  return (
+    <div>
+      <Topbar crumbs={["Workspace", "Network hooks"]} search="" onSearch={() => {}} />
+
+      <div className="mb-3.5 flex items-end justify-between gap-4">
+        <div>
+          <h2 className="m-0 text-title-h6 text-text-strong-950">网络拦截 / 引擎级注入</h2>
+          <p className="m-0 mt-1 text-paragraph-xs text-text-soft-400">
+            给指定环境配置协议级请求/响应改写（方案B）与引擎级初始化脚本（方案A）。
+            规则保存在后端内存中，环境启动时自动重放；初始化脚本需要环境处于运行状态。
+          </p>
+        </div>
+      </div>
+
+      <div className="mb-4 flex max-w-xl flex-col gap-3">
+        <div className="flex items-end gap-3">
+          <div className="min-w-0 flex-1">
+            <Select
+              label="选择环境"
+              size="small"
+              isSearchable
+              searchPlaceholder="搜索环境名称…"
+              value={profileId}
+              onChange={(v) => {
+                setProfileId(v);
+                void refresh(v);
+              }}
+              placeholder="选择一个环境"
+              options={profileOptions}
+            />
+          </div>
+          <Button
+            variant="neutral"
+            mode="ghost"
+            size="small"
+            leftIcon={<RefreshIcon className="size-4" />}
+            onClick={() => profileId && void refresh(profileId)}
+          >
+            刷新
+          </Button>
+        </div>
+        {error && <Alert status="error" title={error} />}
+      </div>
+
+      {!profileId ? (
+        <div className="rounded-xl bg-bg-white-0 p-8 text-center text-paragraph-sm text-text-soft-400 ring-1 ring-inset ring-stroke-soft-200">
+          请先在上方选择一个环境（Profile）。
+        </div>
+      ) : (
+        <div className="grid items-start gap-4 [grid-template-columns:1.5fr_1fr]">
+          {/* ---- 网络拦截规则（方案B） ---- */}
+          <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-label-xs text-text-strong-950">
+                <FilterIcon className="size-4 text-primary-base" />
+                网络拦截规则（协议级）
+                <span className="rounded-4 bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">
+                  {rules.length}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {rules.length > 0 && (
+                  <Button variant="error" mode="ghost" size="2xsmall" leftIcon={<DeleteIcon className="size-3.5" />} onClick={clearRules} isLoading={busy}>
+                    清空
+                  </Button>
+                )}
+                <Button variant="primary" mode="filled" size="2xsmall" leftIcon={<AddIcon className="size-3.5" />} onClick={() => { setEditing(null); setCreating(true); }}>
+                  新建规则
+                </Button>
+              </div>
+            </div>
+
+            <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
+              <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
+              规则按顺序匹配，命中即生效；环境停止/重启后仍保留（当前进程内）。浏览器窗口会话中的导航、图片、脚本、XHR/fetch 都会被拦截。
+            </p>
+
+            {rules.length === 0 ? (
+              <div className="rounded-lg bg-bg-weak-50 p-6 text-center text-paragraph-xs text-text-soft-400">
+                还没有规则。点「新建规则」添加：可中断请求（Block）、改写请求（URL/方法/头/body）、
+                改写真实响应（状态码/头）或返回合成/Mock 响应。
+              </div>
+            ) : (
+              <div className="flex flex-col divide-y divide-stroke-soft-200">
+                {rules.map((r) => (
+                  <div key={r.id} className="group flex items-center gap-3 py-2.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <code className="mono text-label-xs text-text-strong-950" title={r.url}>{r.url}</code>
+                        {r.method && (
+                          <span className="rounded-4 bg-bg-weak-50 px-1.5 py-px font-mono text-[10.5px] text-text-sub-600">{r.method}</span>
+                        )}
+                        {ruleTags(r).map((tag) => (
+                          <span key={tag.label} className={`rounded-4 px-1.5 py-px text-[10.5px] font-medium ring-1 ring-inset ${tag.cls}`}>
+                            {tag.label}
+                          </span>
+                        ))}
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-text-soft-400 mono" title={r.id}>{r.id}</div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                      <Button variant="neutral" mode="ghost" size="2xsmall" leftIcon={<EditIcon className="size-3.5" />} onClick={() => { setCreating(false); setEditing(r); }}>
+                        编辑
+                      </Button>
+                      <Button variant="error" mode="ghost" size="2xsmall" leftIcon={<DeleteIcon className="size-3.5" />} onClick={() => void removeRule(r.id)}>
+                        删除
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* ---- 引擎级注入脚本（方案A） ---- */}
+          <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
+            <div className="mb-3 flex items-center gap-1.5 text-label-xs text-text-strong-950">
+              <FilterIcon className="size-4 text-primary-base" />
+              引擎级注入脚本
+              <span className="rounded-4 bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">{scripts.length}</span>
+            </div>
+
+            <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
+              <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
+              注入的脚本会在当前页面立即执行，并在此环境之后每个新文档创建时自动运行（引擎级，页面 JS 无法删除）。
+              需要环境正在运行。
+            </p>
+
+            {scripts.length > 0 && (
+              <div className="mb-3 flex flex-col gap-2">
+                {scripts.map((s) => (
+                  <div key={s.index} className="group rounded-lg bg-bg-weak-50 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] tabular-nums text-text-soft-400">#{s.index} · {s.chars} 字符</span>
+                      <button
+                        className="cursor-pointer border-0 bg-transparent p-0 text-text-soft-400 transition-colors hover:text-error-base"
+                        title="删除脚本"
+                        onClick={() => void removeScript(s.index)}
+                      >
+                        <DeleteIcon className="size-3.5" />
+                      </button>
+                    </div>
+                    <pre className="m-0 mt-1 whitespace-pre-wrap break-all font-mono text-[10.5px] leading-relaxed text-text-sub-600">{s.preview}</pre>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-col gap-2">
+              <Textarea
+                label="注入脚本（JS 源码）"
+                value={source}
+                onChange={(e) => setSource(e.target.value)}
+                placeholder={'window.__fxNet = { addRule(){}, removeRule(){}, hits: 0 };'}
+                className="mono"
+                rows={6}
+              />
+              <div className="flex justify-end">
+                <Button
+                  variant="primary"
+                  mode="filled"
+                  size="small"
+                  leftIcon={<AddIcon className="size-3.5" />}
+                  isLoading={injecting}
+                  disabled={injecting || !source.trim()}
+                  onClick={() => void inject()}
+                >
+                  注入到 {selectedName || "该环境"}
+                </Button>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {(creating || editing) && (
+        <RuleEditor initial={editing} busy={saving} onSave={(rule) => void saveRule(rule)} onClose={() => { setEditing(null); setCreating(false); }} />
+      )}
+    </div>
+  );
+}

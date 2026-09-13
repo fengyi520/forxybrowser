@@ -14,6 +14,7 @@ export type Section =
   | "bookmarks"
   | "schedules"
   | "sync"
+  | "network-hooks"
   | "trash"
   | "api"
   | "settings";
