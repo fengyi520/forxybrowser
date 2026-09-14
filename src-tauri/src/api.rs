@@ -915,6 +915,49 @@ struct BatchStartReq {
     /// Extra attempts per failed profile (default 1 -> up to 2 tries).
     #[serde(default)]
     retries: Option<u32>,
+    /// Warm-up pre-flight (default true): validate every profile up front —
+    /// loadable, engine binary present, user-data dir writable, proxy entry
+    /// resolvable — and fail fast without launching the doomed ones.
+    #[serde(default = "default_true")]
+    preflight: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Deterministic warm check for one profile — no network, just "could this
+/// possibly launch". Shared with the batch endpoint so a broken set fails
+/// fast instead of N doomed spawn attempts each burning a stagger slot.
+fn preflight_check(profile_id: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let stored = crate::profile::load_raw(profile_id)
+        .with_context(|| format!("profile `{profile_id}` unreadable"))?;
+    let bin = crate::launch::resolve_binary_for(stored.meta.engine_id.as_deref())
+        .with_context(|| format!("profile `{profile_id}` engine unresolvable"))?;
+    if !bin.exists() {
+        anyhow::bail!(
+            "profile `{profile_id}` engine binary missing: {}",
+            bin.display()
+        );
+    }
+    let udd = crate::profile::user_data_dir(profile_id)
+        .with_context(|| format!("profile `{profile_id}` user-data dir unavailable"))?;
+    std::fs::create_dir_all(&udd)
+        .with_context(|| format!("profile `{profile_id}` user-data dir unwritable"))?;
+    if let Some(pid) = stored.meta.proxy_id.as_deref() {
+        if crate::proxy::get(pid)
+            .with_context(|| format!("profile `{profile_id}` proxy store unreadable"))?
+            .is_none()
+        {
+            anyhow::bail!("profile `{profile_id}` proxy `{pid}` no longer exists");
+        }
+    } else if let Some(ip) = stored.meta.inline_proxy.as_ref() {
+        if ip.host.is_empty() || ip.port == 0 {
+            anyhow::bail!("profile `{profile_id}` inline proxy has no host/port");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]
@@ -934,11 +977,31 @@ async fn batch_start_profiles(Json(body): Json<BatchStartReq>) -> ApiResult {
 
     // Dedupe while keeping the caller's order.
     let mut seen = std::collections::HashSet::new();
-    let ids: Vec<String> = body
+    let mut ids: Vec<String> = body
         .profile_ids
         .into_iter()
         .filter(|id| seen.insert(id.clone()))
         .collect();
+
+    // Warm-up pre-flight: nothing is spawned until every launchable profile
+    // has passed a cheap local check, so a broken batch (missing engine,
+    // dangling proxy, unwritable dir) fails fast instead of consuming the
+    // whole stagger window on doomed attempts. Turn off with `preflight:false`.
+    let preflight_failed: Vec<serde_json::Value>;
+    if body.preflight {
+        let mut ok = Vec::with_capacity(ids.len());
+        let mut bad = Vec::new();
+        for id in ids.drain(..) {
+            match preflight_check(&id) {
+                Ok(()) => ok.push(id),
+                Err(e) => bad.push(json!({ "profile_id": id, "error": e.to_string() })),
+            }
+        }
+        ids = ok;
+        preflight_failed = bad;
+    } else {
+        preflight_failed = Vec::new();
+    }
 
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
     let mut handles = Vec::new();
@@ -992,12 +1055,15 @@ async fn batch_start_profiles(Json(body): Json<BatchStartReq>) -> ApiResult {
     Ok(Json(json!({
         "started": started,
         "failed": failed,
+        "preflight_failed": preflight_failed,
         "started_count": started.len(),
         "failed_count": failed.len(),
-        "requested_count": started.len() + failed.len(),
+        "preflight_failed_count": preflight_failed.len(),
+        "requested_count": started.len() + failed.len() + preflight_failed.len(),
         "concurrency": concurrency,
         "stagger_ms": stagger_ms,
         "retries": retries,
+        "preflight": body.preflight,
     })))
 }
 
