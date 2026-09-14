@@ -5,7 +5,9 @@
   "windows": [
     "main",
     "sync-panel",
-    "helper-panel"
+    "helper-panel",
+    "agent-window",
+    "packets-window"
   ],
   "permissions": [
     "core:default",
@@ -20,12 +22,7 @@
       "identifier": "opener:allow-open-path",
       "allow": [
         { "path": "$HOME/**" },
-        { "path": "$APPCONFIG/**" },
-        { "path": "/Volumes/**" },
-        { "path": "/media/**" },
-        { "path": "/mnt/**" },
-        { "path": "?:/**" },
-        { "path": "?:\\**" }
+        { "path": "$APPCONFIG/**" }
       ]
     },
     "dialog:default"
