@@ -77,6 +77,8 @@ getrandom = "0.2"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",            # HLOCAL + LocalFree live here in 0.59
     "Win32_Security_Cryptography", # CryptProtectData / CryptUnprotectData
+    "Win32_System_Console",        # SetStdHandle: stderr -> logs/ (observability)
+    "Win32_Storage_FileSystem",    # CreateFileW: open the stderr redirect target
 ] }
 
 

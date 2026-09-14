@@ -43,6 +43,13 @@ pub struct Settings {
     #[serde(default)]
     pub data_root: Option<String>,
 
+    // ---- Data assets: backup / sync directory (P3) ----
+    /// Folder `.fxprofile` archives and one-file backups are written to and
+    /// imported from. None = feature disabled. Never auto-syncs in the
+    /// background - the operator (or an API call) triggers each transfer.
+    #[serde(default)]
+    pub sync_backup_dir: Option<String>,
+
     // ---- Local automation HTTP API (axum + JWT bearer) ----
     /// Whether the local API server listens on 127.0.0.1:`api_port`.
     #[serde(default = "default_api_enabled")]
@@ -54,6 +61,11 @@ pub struct Settings {
     /// (see `ensure_secret`); rotating it invalidates issued tokens.
     #[serde(default)]
     pub api_secret: String,
+    /// Lifetime (seconds) of bearer tokens minted by `api_info` /
+    /// `api_regenerate_token` / `mcp_install`. Default 30 days; changing it
+    /// only affects tokens minted afterwards.
+    #[serde(default = "default_api_token_ttl")]
+    pub api_token_ttl: u64,
 
     // ---- 养号 / observability ----
     /// Write every local API request as a JSONL line under <config_root>/api_logs.
@@ -63,6 +75,11 @@ pub struct Settings {
     /// profile window starts.
     #[serde(default = "default_true")]
     pub first_screen_enabled: bool,
+    /// Whether the three-step first-run onboarding has been completed.
+    /// New installs set this to false; existing settings files that predate
+    /// the field deserialize as true so long-time users are not interrupted.
+    #[serde(default = "default_true")]
+    pub onboarding_done: bool,
     /// Optional IPQualityScore key; when present, proxy tests enrich the geo
     /// result with fraud_score + vpn/tor/hosting flags.
     #[serde(default)]
@@ -442,6 +459,10 @@ fn default_api_port() -> u16 {
     40326
 }
 
+fn default_api_token_ttl() -> u64 {
+    30 * 24 * 60 * 60 // 30 days
+}
+
 pub fn load() -> Result<Settings> {
     let path = store::settings_path()?;
     if !path.exists() {
@@ -460,8 +481,10 @@ pub fn load() -> Result<Settings> {
             api_enabled: default_api_enabled(),
             api_port: default_api_port(),
             api_secret: String::new(),
+            api_token_ttl: default_api_token_ttl(),
             api_log_enabled: default_true(),
             first_screen_enabled: default_true(),
+            onboarding_done: false,
             ip_quality_key: String::new(),
             network_mode: default_network_mode(),
             network_proxy: None,
@@ -472,6 +495,7 @@ pub fn load() -> Result<Settings> {
             agent_prefs: None,
             report_schedule: None,
             sms_prefs: None,
+            sync_backup_dir: None,
         });
     }
     let body = vault::read_text(&path).or_else(|_| fs::read_to_string(&path)).unwrap_or_default();

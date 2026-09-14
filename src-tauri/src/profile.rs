@@ -282,7 +282,7 @@ fn fill_noise_seeds(config: &mut serde_json::Map<String, serde_json::Value>, id:
 /// Reset every noise seed back to the auto sentinel so the next `save_raw`
 /// re-derives them from a fresh id.  Used when cloning so the copy doesn't
 /// inherit the source's canvas/audio/WebGL fingerprint.
-fn clear_noise_seeds(config: &mut serde_json::Map<String, serde_json::Value>) {
+pub(crate) fn clear_noise_seeds(config: &mut serde_json::Map<String, serde_json::Value>) {
     let Some(noise) = config.get_mut("noise").and_then(|n| n.as_object_mut()) else {
         return;
     };

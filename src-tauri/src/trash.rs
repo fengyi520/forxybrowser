@@ -13,7 +13,7 @@ const RETENTION_SECS: u64 = RETENTION_DAYS * 24 * 60 * 60;
 
 /// Files and directories under the profile's user-data dir worth keeping: the
 /// session, the logins and the site storage. Everything else is cache.
-const KEEP: &[&str] = &[
+pub(crate) const KEEP: &[&str] = &[
     "Local State",
     "Default/Cookies",
     "Default/Login Data",
@@ -281,6 +281,9 @@ mod tests {
     /// a real profile still goes through the trash as before.
     #[test]
     fn already_gone_and_temporary_never_reach_trash() {
+        // `set_data_root` is process-global; hold the shared test lock so this
+        // test cannot repoint the store under a concurrently running test.
+        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap();
         let dir = temp_root("one");
         store::set_data_root(Some(dir.clone()));
 
@@ -314,4 +317,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
 

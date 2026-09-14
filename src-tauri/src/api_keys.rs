@@ -193,6 +193,10 @@ pub fn rotate(id: &str) -> Result<(ApiKey, String)> {
     keys[idx].key_hash = hash_key(&secret);
     keys[idx].key_prefix = secret.chars().take(8).collect();
     keys[idx].last_used_at = None;
+    // Rotation mints a fresh credential, so it also renews the key: an expiry
+    // inherited from the old secret would otherwise make the new one unusable
+    // the moment the rotation response is returned.
+    keys[idx].expires_at = None;
     let key = keys[idx].clone();
     save_raw(&keys)?;
     Ok((key, secret))
@@ -293,6 +297,10 @@ mod tests {
 
     /// Point config_root() at a fresh temp dir for the duration of `f`.
     fn isolated_store(f: impl FnOnce()) {
+        // `set_config_root_for_test` is process-global; share the store test
+        // lock so this cannot race a `set_data_root` test (or another
+        // config-root test) that is running in parallel.
+        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "forxy-api-keys-{}",
             uuid::Uuid::new_v4().simple()

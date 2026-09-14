@@ -19,7 +19,7 @@
 //! while this backend process is alive. One worker covers the first page
 //! target (same attach semantics as the rest of cdp_min).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
@@ -91,6 +91,28 @@ impl ResponseMod {
     }
 }
 
+/// Accept `block` as a CDP error-reason string or a boolean. `true` maps to
+/// the default CDP reason so the documented `"block": true` form keeps
+/// working, while `false`/`null`/absent all mean "no block".
+fn de_opt_block_reason<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let s = s.trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+        Some(Value::Bool(true)) => Ok(Some("BlockedByClient".to_string())),
+        Some(Value::Bool(false)) => Ok(None),
+        Some(other) => Err(D::Error::custom(format!(
+            "block must be a boolean or a CDP error-reason string, got {other}"
+        ))),
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NetRule {
     /// Stable unique id (upsert key).
@@ -100,10 +122,17 @@ pub struct NetRule {
     /// Optional method filter; case-insensitive. Empty/None = all methods.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
-    /// If set, the request is aborted. Value should be a CDP errorReason
-    /// (e.g. "BlockedByClient", "Failed", "Aborted"); anything unrecognised is
-    /// normalised to "BlockedByClient". Takes precedence over edits/mocks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// If set, the request is aborted. Accepts either a CDP errorReason
+    /// string (e.g. "BlockedByClient", "Failed", "Aborted"; anything
+    /// unrecognised is normalised to "BlockedByClient") or a boolean, so both
+    /// the UI's `"block": "BlockedByClient"` and the documented/tested
+    /// `"block": true` forms round-trip. `false`/`null` means "no block".
+    /// Takes precedence over edits/mocks.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_block_reason"
+    )]
     pub block: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<RequestMod>,
@@ -259,7 +288,8 @@ pub fn clear_rules(profile_id: &str) -> Result<Value> {
         let mut st = STATE.lock().unwrap();
         st.rules.remove(profile_id).map(|v| v.len()).unwrap_or(0)
     };
-    stop_worker(profile_id);
+    // Keep the worker alive: the global public-asset cache still needs it.
+    refresh_worker(profile_id);
     Ok(json!({ "ok": true, "removed": removed }))
 }
 
@@ -336,12 +366,12 @@ fn refresh_worker(profile_id: &str) {
     maybe_spawn_worker(profile_id);
 }
 
-/// Spawn a worker if this profile has rules and no worker exists yet.
+/// Spawn a worker if this profile has no worker yet.
 /// Safe to call on every launch: no-op when the worker is already alive.
 pub fn maybe_spawn_worker(profile_id: &str) {
-    if rules_snapshot(profile_id).is_empty() && save_data_mode(profile_id).is_none() {
-        return;
-    }
+    // The global public-asset cache (白名单静态资源跨项目共享) is always on
+    // for every running profile, so a worker is always spawned. Rules and the
+    // per-profile data-saver merely add interception on top of it.
     let mut st = STATE.lock().unwrap();
     if st.workers.contains_key(profile_id) {
         return;
@@ -511,6 +541,9 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
         profile_id: profile_id.to_string(),
     };
     let mut pending_resp: HashMap<String, ResponseMod> = HashMap::new();
+    // Requests we opted into the Response stage only to capture a global-cache
+    // entry (whitelisted public CDN static assets); no rule rewrite attached.
+    let mut pending_cache: HashSet<String> = HashSet::new();
 
     loop {
         tokio::select! {
@@ -518,7 +551,7 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
             ev = event_rx.recv() => {
                 let Some(ev) = ev else { return Err(anyhow!("event channel closed")) };
                 if ev.get("method").and_then(|m| m.as_str()) == Some("Fetch.requestPaused") {
-                    handle_paused(&mut worker, &mut pending_resp, ev).await;
+                    handle_paused(&mut worker, &mut pending_resp, &mut pending_cache, ev).await;
                 }
             }
         }
@@ -548,7 +581,12 @@ async fn recv_response(
 
 // ======================= pause handling =======================
 
-async fn handle_paused(w: &mut Worker, pending_resp: &mut HashMap<String, ResponseMod>, ev: Value) {
+async fn handle_paused(
+    w: &mut Worker,
+    pending_resp: &mut HashMap<String, ResponseMod>,
+    pending_cache: &mut HashSet<String>,
+    ev: Value,
+) {
     let Some(params) = ev.get("params") else { return };
     let Some(request_id) = params
         .get("requestId")
@@ -569,6 +607,10 @@ async fn handle_paused(w: &mut Worker, pending_resp: &mut HashMap<String, Respon
     if is_response_stage {
         if let Some(plan) = pending_resp.remove(&request_id) {
             apply_response_plan(w, &request_id, &plan, &params).await;
+        } else if pending_cache.remove(&request_id) {
+            // Global-cache write-back: capture the whitelisted static body so
+            // the next profile (any project) can serve it without a download.
+            capture_public_cache(w, &request_id, &params).await;
         } else {
             // No rewrite queued for this response — let it through untouched.
             let _ = w
@@ -613,9 +655,10 @@ async fn handle_paused(w: &mut Worker, pending_resp: &mut HashMap<String, Respon
     }
 
     let Some(rule) = match_rule(&w.profile_id, url, method) else {
-        let _ = w
-            .call("Fetch.continueRequest", json!({ "requestId": request_id }))
-            .await;
+        // No user rule: fall back to the global public-asset cache, which
+        // serves whitelisted static CDN resources from a cross-project shared
+        // disk cache, or captures them on first fetch for later reuse.
+        handle_public_cache(w, pending_cache, &request_id, &params, url, method).await;
         return;
     };
 
@@ -654,6 +697,157 @@ async fn handle_paused(w: &mut Worker, pending_resp: &mut HashMap<String, Respon
         params_cont["interceptResponse"] = json!(true);
     }
     let _ = w.call("Fetch.continueRequest", params_cont).await;
+}
+
+// ======================= global public-asset cache =======================
+
+/// Request-stage handling for the cross-project shared public-asset cache.
+/// Only whitelisted static GETs are eligible:
+///   - HIT  -> Fetch.fulfillRequest with the cached body (no server contact).
+///   - MISS -> continueRequest + interceptResponse:true, then capture the real
+///             body at the Response stage for the next profile to reuse.
+/// Anything outside the whitelist is continued untouched.
+async fn handle_public_cache(
+    w: &mut Worker,
+    pending_cache: &mut HashSet<String>,
+    request_id: &str,
+    params: &Value,
+    url: &str,
+    method: &str,
+) {
+    let rt = params.get("resourceType").and_then(|v| v.as_str()).unwrap_or("");
+    if !crate::public_cache::eligible(url, method, rt) {
+        let _ = w
+            .call("Fetch.continueRequest", json!({ "requestId": request_id }))
+            .await;
+        return;
+    }
+    match crate::public_cache::lookup(url) {
+        Some(resp) => {
+            crate::public_cache::bump_hit(resp.body.len() as u64);
+            fulfill_from_cache(w, request_id, &resp).await;
+        }
+        None => {
+            crate::public_cache::bump_miss();
+            if pending_cache.len() > 1024 {
+                pending_cache.clear();
+            }
+            pending_cache.insert(request_id.to_string());
+            let _ = w
+                .call(
+                    "Fetch.continueRequest",
+                    json!({
+                        "requestId": request_id,
+                        "interceptResponse": true,
+                    }),
+                )
+                .await;
+        }
+    }
+}
+
+/// Serve a cached response without contacting the server. Whitelisted headers
+/// are replayed; CORS + a cache marker are added so the page keeps working.
+async fn fulfill_from_cache(
+    w: &mut Worker,
+    request_id: &str,
+    resp: &crate::public_cache::CachedResponse,
+) {
+    let mut headers: Vec<Value> = resp
+        .entry
+        .headers
+        .iter()
+        .map(|[n, v]| json!({ "name": n, "value": v }))
+        .collect();
+    if !headers.iter().any(|h| {
+        h.get("name")
+            .and_then(|n| n.as_str())
+            .map(|n| n.eq_ignore_ascii_case("access-control-allow-origin"))
+            .unwrap_or(false)
+    }) {
+        headers.push(json!({ "name": "Access-Control-Allow-Origin", "value": "*" }));
+    }
+    headers.push(json!({ "name": "X-Forxy-Cache", "value": "HIT" }));
+    let body_b64 = base64::engine::general_purpose::STANDARD.encode(&resp.body);
+    let _ = w
+        .call(
+            "Fetch.fulfillRequest",
+            json!({
+                "requestId": request_id,
+                "responseCode": resp.entry.status,
+                "responseHeaders": headers,
+                "body": body_b64,
+            }),
+        )
+        .await;
+}
+
+/// Response-stage write-back: fetch the real body of a whitelisted static
+/// request and store it in the global cache. Every failure falls back to
+/// continueResponse so the page never hangs.
+async fn capture_public_cache(w: &mut Worker, request_id: &str, params: &Value) {
+    let url = params
+        .pointer("/request/url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let status = params
+        .get("responseStatusCode")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u16;
+    let rt = params.get("resourceType").and_then(|v| v.as_str()).unwrap_or("");
+    // Only 200 static GETs from the whitelist are cachable; re-validate at the
+    // Response stage with the real response in hand.
+    if status != 200 || !crate::public_cache::eligible(url, "GET", rt) {
+        let _ = w
+            .call("Fetch.continueResponse", json!({ "requestId": request_id }))
+            .await;
+        return;
+    }
+    let headers = params
+        .get("responseHeaders")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    // Skip responses that set cookies before paying for getResponseBody.
+    if headers.iter().any(|h| {
+        h.get("name")
+            .and_then(|n| n.as_str())
+            .map(|n| n.eq_ignore_ascii_case("set-cookie"))
+            .unwrap_or(false)
+    }) {
+        let _ = w
+            .call("Fetch.continueResponse", json!({ "requestId": request_id }))
+            .await;
+        return;
+    }
+    let body = match w
+        .call("Fetch.getResponseBody", json!({ "requestId": request_id }))
+        .await
+    {
+        Ok(v) => {
+            let raw = v.get("body").and_then(|b| b.as_str()).unwrap_or("");
+            let is_b64 = v
+                .get("base64Encoded")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            if is_b64 {
+                base64::engine::general_purpose::STANDARD
+                    .decode(raw)
+                    .unwrap_or_default()
+            } else {
+                raw.as_bytes().to_vec()
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+    if !body.is_empty() {
+        if crate::public_cache::store(url, status, &headers, &body).unwrap_or(false) {
+            crate::public_cache::bump_stored();
+        }
+    }
+    let _ = w
+        .call("Fetch.continueResponse", json!({ "requestId": request_id }))
+        .await;
 }
 
 /// Map any user-supplied block value onto the CDP errorReason enum so
@@ -914,6 +1108,33 @@ mod tests {
         let rule: NetRule = serde_json::from_value(raw).unwrap();
         let resp = rule.response.unwrap();
         assert!(!resp.needs_response_stage());
+    }
+
+    #[test]
+    fn block_accepts_bool_and_string() {
+        let as_bool: NetRule = serde_json::from_value(serde_json::json!({
+            "id": "b-true",
+            "url": "https://x.com/*",
+            "block": true
+        }))
+        .unwrap();
+        assert_eq!(as_bool.block.as_deref(), Some("BlockedByClient"));
+
+        let as_false: NetRule = serde_json::from_value(serde_json::json!({
+            "id": "b-false",
+            "url": "https://x.com/*",
+            "block": false
+        }))
+        .unwrap();
+        assert!(as_false.block.is_none());
+
+        let as_string: NetRule = serde_json::from_value(serde_json::json!({
+            "id": "b-str",
+            "url": "https://x.com/*",
+            "block": "Aborted"
+        }))
+        .unwrap();
+        assert_eq!(as_string.block.as_deref(), Some("Aborted"));
     }
 
     #[test]

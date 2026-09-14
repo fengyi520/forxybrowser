@@ -6,16 +6,36 @@ ui-kit/dist/
 ui-kit/node_modules/
 /src-tauri/target
 
+# 打包时被挪开的旧产物 / vite 配置快照（都是构建副产物）
+dist.stale-*/
+ui-kit/dist.stale-*/
+vite.config.ts.timestamp-*.mjs
+
+# 编译/构建日志与类型检查输出
+_build.log
+tsc-out.txt
+
 # 品牌图标备份（回滚用，不入库）
 src-tauri/icons-backup-shardx/
 
-# 引擎本地缓存（离线/预置引擎包，不入库）
-engine-cache/
+# 品牌素材临时件（大图、预览图、切图脚本，一次性）
+_logo_mark_1024.png
+_v_*.png
+_shot_logo.py
 
 # 本地开发临时脚本/产物（一次性 patch/probe，不入库）
 /temp/
 /temp_*.py
 /temp_*.bak
+_fix/
+_newlogos/
+_*.txt
+
+# WorkBuddy 本地工作区（记忆、任务、技能缓存，不入库）
+.workbuddy/
+
+# 引擎本地缓存（离线/预置引擎包，不入库）
+engine-cache/
 
 # Python 缓存
 __pycache__/

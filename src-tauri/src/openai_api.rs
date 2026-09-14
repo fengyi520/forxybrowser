@@ -776,6 +776,83 @@ fn tools() -> Value {
                 "vars": { "type": "object", "description": "Variables for {{placeholder}} resolution / JS params." },
                 "timeout_ms": { "type": "number", "description": "Request timeout, default 30000." }
             }, "required": ["profile_id"] }
+        }},
+        { "type": "function", "function": {
+            "name": "profile_export",
+            "description": "Export one profile as a portable .fxprofile archive (fingerprint config + kept user-data files + decrypted cookies so it restores on another Windows machine). Use for moving or backing up a single account. Returns the archive manifest {path, profile_id, file_count, cookie_count, bytes}.",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" },
+                "path": { "type": "string", "description": "Destination .fxprofile file path. Parent folders are created automatically." }
+            }, "required": ["profile_id", "path"] }
+        }},
+        { "type": "function", "function": {
+            "name": "profile_import",
+            "description": "Import one or more .fxprofile archives. A source id that already exists locally is imported as a fresh copy (new id, re-derived fingerprint noise); the original is never overwritten. Returns {imported[], errors[], count}.",
+            "parameters": { "type": "object", "properties": {
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "One or more .fxprofile file paths." },
+                "name_hint": { "type": "string", "description": "Optional base name for the imported profile(s)." }
+            }, "required": ["paths"] }
+        }},
+        { "type": "function", "function": {
+            "name": "backup_create",
+            "description": "Create one whole-data backup file (.forxybackup): every profile, kept user-data, the fingerprint template library and launcher config, with DPAPI-protected secrets carried as portable plaintext. Returns the backup manifest.",
+            "parameters": { "type": "object", "properties": {
+                "path": { "type": "string", "description": "Destination .forxybackup file path." }
+            }, "required": ["path"] }
+        }},
+        { "type": "function", "function": {
+            "name": "backup_restore",
+            "description": "Restore from a whole-data backup. Safe by design: profiles are restored only when their id is free locally, and config files only when absent, so a running/newer local state is never clobbered. Returns a RestoreReport.",
+            "parameters": { "type": "object", "properties": {
+                "path": { "type": "string", "description": "Existing .forxybackup file path." }
+            }, "required": ["path"] }
+        }},
+        { "type": "function", "function": {
+            "name": "cookies_export_standard",
+            "description": "Export one profile cookies in a standard interop format so another product can import them. format: netscape (cookies.txt) or json (EditThisCookie-style jar). Returns {exported, path, format}.",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" },
+                "path": { "type": "string" },
+                "format": { "type": "string", "enum": ["netscape", "json"], "description": "Default json." }
+            }, "required": ["profile_id", "path"] }
+        }},
+        { "type": "function", "function": {
+            "name": "cookies_import_standard",
+            "description": "Import cookies into one profile from a standard netscape or json cookie file. The profile must be stopped first, otherwise the call fails. Returns {imported, format}.",
+            "parameters": { "type": "object", "properties": {
+                "profile_id": { "type": "string" },
+                "path": { "type": "string" },
+                "format": { "type": "string", "enum": ["netscape", "json"], "description": "Default json." }
+            }, "required": ["profile_id", "path"] }
+        }},
+        { "type": "function", "function": {
+            "name": "sync_dir_get",
+            "description": "Read the configured backup / sync directory (null = disabled). Point several machines at the same folder to move profiles between them.",
+            "parameters": { "type": "object", "properties": {} }
+        }},
+        { "type": "function", "function": {
+            "name": "sync_dir_set",
+            "description": "Set (or clear, by passing null / omitting path) the backup sync directory used by the sync_dir_* tools.",
+            "parameters": { "type": "object", "properties": {
+                "path": { "type": "string", "description": "Absolute folder path, or null to disable." }
+            } }
+        }},
+        { "type": "function", "function": {
+            "name": "sync_dir_scan",
+            "description": "List the .fxprofile archives waiting in the sync directory, with path, size and modified time.",
+            "parameters": { "type": "object", "properties": {} }
+        }},
+        { "type": "function", "function": {
+            "name": "sync_dir_export",
+            "description": "Export profiles into the sync directory (profile_ids empty or omitted = every profile). Each archive plugs into another machine via sync_dir_scan + sync_dir_import.",
+            "parameters": { "type": "object", "properties": {
+                "profile_ids": { "type": "array", "items": { "type": "string" }, "description": "Empty or omitted = every profile." }
+            } }
+        }},
+        { "type": "function", "function": {
+            "name": "sync_dir_import",
+            "description": "Import every .fxprofile archive currently in the sync directory. Returns {imported[], errors[], count}.",
+            "parameters": { "type": "object", "properties": {} }
         }}
     ])
 }
@@ -842,6 +919,16 @@ Common workflows:\
   public JS/CSS) and, when the project is bound to a fingerprint template, the same \
   platform+version+timezone fingerprint. Cookies, logins and localStorage stay \
   per-profile and are never shared.\
+- data assets / backup -> profile_export writes ONE profile to a portable .fxprofile \
+  (fingerprint + kept user-data + decrypted cookies) for moving it to another Windows \
+  machine; profile_import brings archives back (an id collision becomes a fresh copy). \
+  backup_create writes ONE .forxybackup with every profile, user-data, the fingerprint \
+  template library and config; backup_restore only fills gaps and never clobbers local \
+  state. cookies_export_standard / cookies_import_standard exchange cookies.txt \
+  (netscape) or EditThisCookie JSON with other browsers - stop the profile before \
+  importing. sync_dir_get / sync_dir_set point at a shared folder, then \
+  sync_dir_scan / sync_dir_export / sync_dir_import move profiles through it. Write \
+  tools park on a confirmation dialog first, same as the other state-changing tools.\
 - troubleshooting: before guessing at a fix, call docs_search with the error \
   text / feature name to pull the exact remedy from the documentation index.\
 Report results concisely as plain text; state clearly when a profile is not \
@@ -874,7 +961,7 @@ fn system_prompt(prefs: &settings::AgentPrefs) -> String {
     }
     if prefs.confirm_before_action {
         prompt.push_str(
-            "\nState-changing tools (stop_profile, batch_start, create_schedule, delete_schedule, run_script, batch_stop, stop_all) park a confirmation dialog in the app before running. Tell the user to confirm there, then re-check state. Never claim an action was done until you verified it.",
+            "\nState-changing tools (stop_profile, batch_start, create_schedule, delete_schedule, run_script, batch_stop, stop_all, profile_import, backup_restore, cookies_import_standard, sync_dir_set, sync_dir_import) park a confirmation dialog in the app before running. Tell the user to confirm there, then re-check state. Never claim an action was done until you verified it.",
         );
     } else {
         prompt.push_str(
@@ -2358,6 +2445,220 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
                     .await
                     .map_err(|e| e.to_string())
             }
+        }
+        // ---- data assets: profile packages, full backup, sync dir ----
+        "profile_export" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() || path.is_empty() {
+                return Err("profile_id and path are required".into());
+            }
+            let m = crate::profile_pack::export_profile(id, std::path::Path::new(path))
+                .map_err(|e| format!("{e:#}"))?;
+            serde_json::to_value(m).map_err(|e| e.to_string())
+        }
+        "profile_import" => {
+            if settings::AgentPrefs::current().confirm_before_action && !confirmed {
+                return Ok(request_confirm("profile_import", args, "确认导入这些 profile 归档吗？"));
+            }
+            let paths = string_array(args, "paths")?;
+            if paths.is_empty() {
+                return Err("paths is required".into());
+            }
+            let name_hint = args
+                .get("name_hint")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let mut imported = Vec::new();
+            let mut errors = Vec::new();
+            for p in &paths {
+                match crate::profile_pack::import_profile(std::path::Path::new(p), name_hint) {
+                    Ok(r) => imported.push(serde_json::to_value(r).map_err(|e| e.to_string())?),
+                    Err(e) => errors.push(format!("{p}: {e:#}")),
+                }
+            }
+            if imported.is_empty() && !errors.is_empty() {
+                return Err(errors.join("; "));
+            }
+            crate::notify_store_changed("profiles");
+            Ok(json!({ "imported": imported, "errors": errors, "count": imported.len() }))
+        }
+        "backup_create" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+            if path.is_empty() {
+                return Err("path is required".into());
+            }
+            let m = crate::backup::backup_all(std::path::Path::new(path))
+                .map_err(|e| format!("{e:#}"))?;
+            serde_json::to_value(m).map_err(|e| e.to_string())
+        }
+        "backup_restore" => {
+            if settings::AgentPrefs::current().confirm_before_action && !confirmed {
+                return Ok(request_confirm(
+                    "backup_restore",
+                    args,
+                    "确认从该备份恢复数据吗？已有同名数据不会被覆盖。",
+                ));
+            }
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+            if path.is_empty() {
+                return Err("path is required".into());
+            }
+            let r = crate::backup::restore_backup(std::path::Path::new(path))
+                .map_err(|e| format!("{e:#}"))?;
+            crate::notify_store_changed("profiles");
+            serde_json::to_value(r).map_err(|e| e.to_string())
+        }
+        "cookies_export_standard" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() || path.is_empty() {
+                return Err("profile_id and path are required".into());
+            }
+            let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("json").to_ascii_lowercase();
+            let cookies = crate::cookies::export(id).map_err(|e| e.to_string())?;
+            let text = match format.as_str() {
+                "netscape" => crate::cookie_formats::to_netscape(&cookies),
+                "json" | "jar" => crate::cookie_formats::to_json_jar(&cookies),
+                other => return Err(format!("unknown format `{other}` (use netscape|json)")),
+            };
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            std::fs::write(path, text).map_err(|e| e.to_string())?;
+            Ok(json!({ "exported": cookies.len(), "path": path, "format": format }))
+        }
+        "cookies_import_standard" => {
+            if settings::AgentPrefs::current().confirm_before_action && !confirmed {
+                return Ok(request_confirm(
+                    "cookies_import_standard",
+                    args,
+                    "确认把这些 Cookie 导入该 profile 吗？",
+                ));
+            }
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() || path.is_empty() {
+                return Err("profile_id and path are required".into());
+            }
+            if crate::is_profile_running(id) {
+                return Err("stop the profile before importing cookies".into());
+            }
+            let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("json").to_ascii_lowercase();
+            let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let cookies = match format.as_str() {
+                "netscape" => crate::cookie_formats::from_netscape(&raw),
+                "json" | "jar" => crate::cookie_formats::from_json_jar(&raw).map_err(|e| e.to_string())?,
+                other => return Err(format!("unknown format `{other}` (use netscape|json)")),
+            };
+            let n = crate::cookies::import(id, &cookies).map_err(|e| e.to_string())?;
+            let _ = crate::cookies::account_save(id, &cookies);
+            crate::notify_store_changed("profiles");
+            Ok(json!({ "profile_id": id, "imported": n, "format": format }))
+        }
+        "sync_dir_get" => {
+            let s = crate::settings::load().map_err(|e| e.to_string())?;
+            Ok(json!({ "path": s.sync_backup_dir }))
+        }
+        "sync_dir_set" => {
+            if settings::AgentPrefs::current().confirm_before_action && !confirmed {
+                return Ok(request_confirm("sync_dir_set", args, "确认修改备份/同步目录吗？"));
+            }
+            let path = args.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let mut s = crate::settings::load().map_err(|e| e.to_string())?;
+            s.sync_backup_dir = path.clone();
+            crate::settings::save(&s).map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true, "path": path }))
+        }
+        "sync_dir_scan" => {
+            let s = crate::settings::load().map_err(|e| e.to_string())?;
+            let Some(dir) = s.sync_backup_dir else {
+                return Ok(json!({ "path": null, "archives": [] }));
+            };
+            let mut out = Vec::new();
+            for p in crate::profile_pack::list_archives(std::path::Path::new(&dir))
+                .map_err(|e| e.to_string())?
+            {
+                let md = std::fs::metadata(&p).map_err(|e| e.to_string())?;
+                let modified_ms = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                out.push(json!({
+                    "name": p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    "path": p.display().to_string(),
+                    "size_bytes": md.len(),
+                    "modified_ms": modified_ms,
+                }));
+            }
+            Ok(json!({ "path": dir, "archives": out }))
+        }
+        "sync_dir_export" => {
+            let s = crate::settings::load().map_err(|e| e.to_string())?;
+            let dir = s
+                .sync_backup_dir
+                .ok_or_else(|| "no sync directory configured".to_string())?;
+            let dir = std::path::PathBuf::from(&dir);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let ids: Vec<String> = if let Some(v) = args.get("profile_ids").and_then(|v| v.as_array()) {
+                v.iter().filter_map(|x| x.as_str().map(String::from)).collect()
+            } else {
+                Vec::new()
+            };
+            let ids: Vec<String> = if ids.is_empty() {
+                crate::profile::list_all()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|p| p.id)
+                    .collect()
+            } else {
+                ids
+            };
+            let mut out = Vec::new();
+            for id in ids {
+                let name = crate::profile::load_raw(&id)
+                    .ok()
+                    .and_then(|p| p.config.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_else(|| id.clone());
+                let safe_name: String = name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect();
+                let dest = dir.join(format!("{safe_name}-{id}.{}", crate::profile_pack::PACKAGE_EXT));
+                let m = crate::profile_pack::export_profile(&id, &dest)
+                    .map_err(|e| format!("{id}: {e:#}"))?;
+                out.push(serde_json::to_value(m).map_err(|e| e.to_string())?);
+            }
+            Ok(json!({ "exported": out, "count": out.len() }))
+        }
+        "sync_dir_import" => {
+            if settings::AgentPrefs::current().confirm_before_action && !confirmed {
+                return Ok(request_confirm(
+                    "sync_dir_import",
+                    args,
+                    "确认导入同步目录中的全部 profile 归档吗？",
+                ));
+            }
+            let s = crate::settings::load().map_err(|e| e.to_string())?;
+            let dir = s
+                .sync_backup_dir
+                .ok_or_else(|| "no sync directory configured".to_string())?;
+            let paths = crate::profile_pack::list_archives(std::path::Path::new(&dir))
+                .map_err(|e| e.to_string())?;
+            let mut imported = Vec::new();
+            let mut errors = Vec::new();
+            for p in paths {
+                match crate::profile_pack::import_profile(&p, None) {
+                    Ok(r) => imported.push(serde_json::to_value(r).map_err(|e| e.to_string())?),
+                    Err(e) => errors.push(format!("{}: {e:#}", p.display())),
+                }
+            }
+            crate::notify_store_changed("profiles");
+            Ok(json!({ "imported": imported, "errors": errors, "count": imported.len() }))
         }
         other => Err(format!("unknown tool: {other}")),
     }

@@ -8,7 +8,7 @@ use std::sync::{OnceLock, RwLock};
 
 use axum::{
     extract::{Path, Query, Request},
-    http::{header::AUTHORIZATION, StatusCode},
+    http::{header::{AUTHORIZATION, HOST}, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
@@ -122,6 +122,90 @@ async fn request_logger(req: Request, next: Next) -> Response {
     resp
 }
 
+// ---- host allow-list + brute-force protection ----
+
+/// Reject requests whose `Host` header is not loopback (DNS-rebinding / forged
+/// cross-origin requests cannot reach the API through a browser). A missing
+/// Host header (plain HTTP/1.0 clients, in-process tests) is allowed through.
+async fn host_guard(req: Request, next: Next) -> Response {
+    let allowed = match req.headers().get(HOST) {
+        Some(h) => h.to_str().map(is_loopback_host).unwrap_or(false),
+        None => true,
+    };
+    if allowed {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "forbidden host").into_response()
+    }
+}
+
+fn is_loopback_host(host_header: &str) -> bool {
+    let h = host_header.trim().to_ascii_lowercase();
+    let host = if let Some(rest) = h.strip_prefix('[') {
+        // Bracket-wrapped IPv6, e.g. "[::1]:40326".
+        rest.split(']').next().unwrap_or("")
+    } else if h.matches(':').count() > 1 {
+        // Unbracketed IPv6 literal (no port suffix).
+        h.as_str()
+    } else {
+        // Hostname or IPv4, with an optional ":port" suffix.
+        h.split(':').next().unwrap_or("")
+    };
+    host == "127.0.0.1" || host == "::1" || host == "localhost"
+}
+
+/// Windowed failed-auth counter: after `AUTH_FAIL_MAX` rejected credentials
+/// within one window, protected routes return 429 until the window rolls
+/// over. The API only binds loopback, so a single global bucket is correct.
+const AUTH_FAIL_MAX: u32 = 10;
+const AUTH_FAIL_WINDOW_SECS: u64 = 60;
+
+struct AuthFailWindow {
+    count: u32,
+    window_start: std::time::Instant,
+}
+
+fn auth_fail_cell() -> &'static std::sync::Mutex<AuthFailWindow> {
+    static FAILS: std::sync::OnceLock<std::sync::Mutex<AuthFailWindow>> =
+        std::sync::OnceLock::new();
+    FAILS.get_or_init(|| {
+        std::sync::Mutex::new(AuthFailWindow {
+            count: 0,
+            window_start: std::time::Instant::now(),
+        })
+    })
+}
+
+fn auth_window_rolled(start: std::time::Instant) -> bool {
+    start.elapsed().as_secs() >= AUTH_FAIL_WINDOW_SECS
+}
+
+fn auth_lockout_active() -> bool {
+    if let Ok(mut g) = auth_fail_cell().lock() {
+        if auth_window_rolled(g.window_start) {
+            *g = AuthFailWindow {
+                count: 0,
+                window_start: std::time::Instant::now(),
+            };
+        }
+        g.count >= AUTH_FAIL_MAX
+    } else {
+        false
+    }
+}
+
+fn note_auth_failure() {
+    if let Ok(mut g) = auth_fail_cell().lock() {
+        if auth_window_rolled(g.window_start) {
+            *g = AuthFailWindow {
+                count: 0,
+                window_start: std::time::Instant::now(),
+            };
+        }
+        g.count += 1;
+    }
+}
+
 // ---- JWT ----
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -164,9 +248,10 @@ fn verify(secret: &str, token: &str) -> bool {
     .is_ok()
 }
 
-/// 10-year token shown in Settings UI.
-pub fn long_lived_token(secret: &str) -> Result<String, String> {
-    mint(secret, 60 * 60 * 24 * 365 * 10)
+/// Mint a bearer token with an explicit lifetime (seconds). Callers read the
+/// TTL from settings (`api_token_ttl`); default 30 days.
+pub fn long_lived_token(secret: &str, ttl_secs: u64) -> Result<String, String> {
+    mint(secret, ttl_secs)
 }
 
 // ---- error type ----
@@ -204,6 +289,9 @@ enum AuthCtx {
 /// Authentication: accepts either the master JWT (HS256, full access) or a
 /// valid API key (hashed lookup + enabled + expiry). Failed identity -> 401.
 async fn auth(mut req: Request, next: Next) -> Result<Response, StatusCode> {
+    if auth_lockout_active() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
     let secret = read_secret();
     let token = req
         .headers()
@@ -215,6 +303,7 @@ async fn auth(mut req: Request, next: Next) -> Result<Response, StatusCode> {
         })
         .map(|t| t.trim().to_string());
     let Some(token) = token else {
+        note_auth_failure();
         return Err(StatusCode::UNAUTHORIZED);
     };
     if verify(&secret, &token) {
@@ -224,6 +313,7 @@ async fn auth(mut req: Request, next: Next) -> Result<Response, StatusCode> {
         req.extensions_mut().insert(AuthCtx::Key(key));
         Ok(next.run(req).await)
     } else {
+        note_auth_failure();
         Err(StatusCode::UNAUTHORIZED)
     }
 }
@@ -300,6 +390,7 @@ async fn list_profiles() -> ApiResult {
                 "folder": m.folder,
                 "color": m.color,
                 "extensions": m.extensions,
+                "project_id": m.project_id,
                 "running": r.is_some(),
                 "pid": r.map(|x| x.pid),
                 "cdp": r.and_then(|x| x.cdp.clone()),
@@ -2970,6 +3061,258 @@ async fn clear_profile_project_ep(Path(id): Path<String>) -> ApiResult {
     Ok(Json(json!({ "ok": true })))
 }
 
+
+// ---- data assets: profile export/import, one-file backup, sync dir ----
+
+#[derive(Deserialize)]
+struct ProfileExportReq {
+    profile_id: String,
+    path: String,
+}
+
+/// POST /profiles/export — pack one profile into a portable `.fxprofile` archive.
+async fn profile_export_ep(Json(body): Json<ProfileExportReq>) -> ApiResult {
+    let m = crate::profile_pack::export_profile(&body.profile_id, std::path::Path::new(&body.path))
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!(m)))
+}
+
+#[derive(Deserialize)]
+struct ProfileImportReq {
+    paths: Vec<String>,
+    #[serde(default)]
+    name_hint: Option<String>,
+}
+
+/// POST /profiles/import — import one or more `.fxprofile` archives. Returns a
+/// result per archive; failures are reported in `errors` and do not abort the rest.
+async fn profile_import_ep(Json(body): Json<ProfileImportReq>) -> ApiResult {
+    let mut out = Vec::new();
+    let mut errs = Vec::new();
+    for p in &body.paths {
+        match crate::profile_pack::import_profile(std::path::Path::new(p), body.name_hint.as_deref()) {
+            Ok(r) => out.push(json!(r)),
+            Err(e) => errs.push(format!("{p}: {e:#}")),
+        }
+    }
+    if out.is_empty() && !errs.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, errs.join("; ")));
+    }
+    crate::notify_store_changed("profiles");
+    Ok(Json(json!({ "imported": out, "errors": errs, "count": out.len() })))
+}
+
+#[derive(Deserialize)]
+struct BackupPathReq {
+    path: String,
+}
+
+/// POST /backup — one-file whole-data backup (profiles + user-data + config).
+async fn backup_create_ep(Json(body): Json<BackupPathReq>) -> ApiResult {
+    let m = crate::backup::backup_all(std::path::Path::new(&body.path))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(json!(m)))
+}
+
+/// POST /backup/restore — restore from a one-file backup (never clobbers local state).
+async fn backup_restore_ep(Json(body): Json<BackupPathReq>) -> ApiResult {
+    let r = crate::backup::restore_backup(std::path::Path::new(&body.path))
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    crate::notify_store_changed("profiles");
+    Ok(Json(json!(r)))
+}
+
+fn default_cookie_format() -> String {
+    "json".into()
+}
+
+#[derive(Deserialize)]
+struct CookieStdExportReq {
+    path: String,
+    #[serde(default = "default_cookie_format")]
+    format: String,
+}
+
+/// POST /profiles/:id/cookies/export — standard cookie file ("netscape" | "json").
+async fn cookies_export_standard_ep(Path(id): Path<String>, Json(body): Json<CookieStdExportReq>) -> ApiResult {
+    let cookies = crate::cookies::export(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let body_text = match body.format.to_ascii_lowercase().as_str() {
+        "netscape" => crate::cookie_formats::to_netscape(&cookies),
+        "json" | "jar" => crate::cookie_formats::to_json_jar(&cookies),
+        other => return Err(err(StatusCode::BAD_REQUEST, format!("unknown format `{other}` (use netscape|json)"))),
+    };
+    if let Some(parent) = std::path::Path::new(&body.path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    std::fs::write(&body.path, body_text).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "exported": cookies.len(), "path": body.path, "format": body.format.to_ascii_lowercase() })))
+}
+
+/// POST /profiles/:id/cookies/import — read a standard cookie file into the profile.
+async fn cookies_import_standard_ep(Path(id): Path<String>, Json(body): Json<CookieStdExportReq>) -> ApiResult {
+    if crate::is_profile_running(&id) {
+        return Err(err(StatusCode::CONFLICT, "stop the profile before importing cookies"));
+    }
+    let raw = std::fs::read_to_string(&body.path).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let cookies = match body.format.to_ascii_lowercase().as_str() {
+        "netscape" => crate::cookie_formats::from_netscape(&raw),
+        "json" | "jar" => crate::cookie_formats::from_json_jar(&raw).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?,
+        other => return Err(err(StatusCode::BAD_REQUEST, format!("unknown format `{other}` (use netscape|json)"))),
+    };
+    let n = crate::cookies::import(&id, &cookies).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = crate::cookies::account_save(&id, &cookies);
+    Ok(Json(json!({ "imported": n, "format": body.format.to_ascii_lowercase() })))
+}
+
+/// GET /backup/sync-dir — the configured backup / sync directory (null = disabled).
+async fn sync_dir_get_ep() -> ApiResult {
+    let s = crate::settings::load().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "path": s.sync_backup_dir })))
+}
+
+#[derive(Deserialize)]
+struct SyncDirSetReq {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// PUT /backup/sync-dir — set (or clear, when `path` is null) the sync directory.
+async fn sync_dir_set_ep(Json(body): Json<SyncDirSetReq>) -> ApiResult {
+    let mut s = crate::settings::load().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    s.sync_backup_dir = body.path;
+    crate::settings::save(&s).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// GET /backup/sync-dir/scan — list `.fxprofile` archives waiting in the sync dir.
+async fn sync_dir_scan_ep() -> ApiResult {
+    let s = crate::settings::load().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let Some(dir) = s.sync_backup_dir else {
+        return Ok(Json(json!({ "path": null, "archives": [] })));
+    };
+    let mut out = Vec::new();
+    for p in crate::profile_pack::list_archives(std::path::Path::new(&dir))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        let md = std::fs::metadata(&p).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let modified_ms = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        out.push(json!({
+            "name": p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            "path": p.display().to_string(),
+            "size_bytes": md.len(),
+            "modified_ms": modified_ms,
+        }));
+    }
+    Ok(Json(json!({ "path": dir, "archives": out })))
+}
+
+#[derive(Deserialize)]
+struct SyncDirExportReq {
+    #[serde(default)]
+    profile_ids: Vec<String>,
+}
+
+/// POST /backup/sync-dir/export — export profiles (empty list = all) into the sync dir.
+async fn sync_dir_export_ep(Json(body): Json<SyncDirExportReq>) -> ApiResult {
+    let s = crate::settings::load().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let dir = s
+        .sync_backup_dir
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "no sync directory configured"))?;
+    let dir = std::path::PathBuf::from(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let ids: Vec<String> = if body.profile_ids.is_empty() {
+        crate::profile::list_all()
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .into_iter()
+            .map(|p| p.id)
+            .collect()
+    } else {
+        body.profile_ids
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        let name = crate::profile::load_raw(&id)
+            .ok()
+            .and_then(|p| p.config.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| id.clone());
+        let safe_name: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let dest = dir.join(format!("{safe_name}-{id}.{}", crate::profile_pack::PACKAGE_EXT));
+        let m = crate::profile_pack::export_profile(&id, &dest)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{id}: {e:#}")))?;
+        out.push(json!(m));
+    }
+    Ok(Json(json!({ "exported": out, "count": out.len() })))
+}
+
+/// POST /backup/sync-dir/import — import every archive currently in the sync dir.
+async fn sync_dir_import_ep() -> ApiResult {
+    let s = crate::settings::load().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let dir = s
+        .sync_backup_dir
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "no sync directory configured"))?;
+    let paths = crate::profile_pack::list_archives(std::path::Path::new(&dir))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut out = Vec::new();
+    let mut errs = Vec::new();
+    for p in paths {
+        match crate::profile_pack::import_profile(&p, None) {
+            Ok(r) => out.push(json!(r)),
+            Err(e) => errs.push(format!("{}: {e:#}", p.display())),
+        }
+    }
+    crate::notify_store_changed("profiles");
+    Ok(Json(json!({ "imported": out, "errors": errs, "count": out.len() })))
+}
+
+// ---- Captcha pipeline (验证码闭环 · 打码平台) ----
+
+/// GET /captcha/providers — provider catalog incl. masked keys.
+async fn captcha_providers_ep() -> ApiResult {
+    Ok(Json(json!(crate::captcha::provider_infos())))
+}
+
+/// GET /captcha/prefs — masked prefs (keys never leave the app in full).
+async fn captcha_prefs_get_ep() -> ApiResult {
+    let prefs = crate::captcha::prefs_view()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(prefs)))
+}
+
+/// PUT /captcha/prefs — persist keys / timeout; empty & "masked:" keys ignored.
+async fn captcha_prefs_set_ep(Json(body): Json<crate::captcha::CaptchaPrefsInput>) -> ApiResult {
+    let prefs = crate::captcha::update_prefs(body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!(prefs)))
+}
+
+/// POST /captcha/solve — solve through the configured pipeline.
+async fn captcha_solve_ep(Json(body): Json<crate::captcha::CaptchaTask>) -> ApiResult {
+    let out = crate::captcha::solve(&body)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
+/// POST /captcha/test/:provider — solve with one explicit provider.
+async fn captcha_test_ep(
+    Path(provider): Path<String>,
+    Json(body): Json<crate::captcha::CaptchaTask>,
+) -> ApiResult {
+    let out = crate::captcha::test(&provider, &body)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
 // ---- server ----
 
 fn api_router() -> Router {
@@ -3047,7 +3390,18 @@ fn api_router() -> Router {
         .route("/projects/:id/profiles", post(create_project_profiles_ep))
         .route("/projects/:id/clone", post(clone_project_ep))
         .route("/projects/:id/health", get(project_health_ep))
+
         .route("/projects/:id/health/check", post(project_health_check_ep))
+        .route("/profiles/export", post(profile_export_ep))
+        .route("/profiles/import", post(profile_import_ep))
+        .route("/backup", post(backup_create_ep))
+        .route("/backup/restore", post(backup_restore_ep))
+        .route("/profiles/:id/cookies/export", post(cookies_export_standard_ep))
+        .route("/profiles/:id/cookies/import", post(cookies_import_standard_ep))
+        .route("/backup/sync-dir", get(sync_dir_get_ep).put(sync_dir_set_ep))
+        .route("/backup/sync-dir/scan", get(sync_dir_scan_ep))
+        .route("/backup/sync-dir/export", post(sync_dir_export_ep))
+        .route("/backup/sync-dir/import", post(sync_dir_import_ep))
     .route("/ui-replays", get(ui_replays_list_ep).post(ui_replays_create_ep))
     .route("/ui-replays/:id", get(get_ui_replay_ep).patch(update_ui_replay_ep).delete(delete_ui_replay_ep))
     .route("/ui-replays/record/start", post(ui_replay_record_start_ep))
@@ -3076,10 +3430,14 @@ fn api_router() -> Router {
         .route("/sms/orders/:id/check", post(sms_check_ep))
         .route("/sms/orders/:id/finish", post(sms_finish_ep))
         .route("/sms/orders/:id/cancel", post(sms_cancel_ep))
+        .route("/captcha/providers", get(captcha_providers_ep))
+        .route("/captcha/prefs", get(captcha_prefs_get_ep).put(captcha_prefs_set_ep))
+        .route("/captcha/solve", post(captcha_solve_ep))
+        .route("/captcha/test/:provider", post(captcha_test_ep))
         .nest("/v1", crate::openai_api::router())
         // auth (identity) runs first, then authorize (scoped API-key rules).
-        .route_layer(middleware::from_fn(auth))
         .route_layer(middleware::from_fn(authorize))
+        .route_layer(middleware::from_fn(auth))
 }
 
 pub async fn serve(secret: String, port: u16) {
@@ -3093,6 +3451,7 @@ pub async fn serve(secret: String, port: u16) {
     let app = Router::new()
         .route("/health", get(health))
         .merge(protected)
+        .layer(middleware::from_fn(host_guard))
         .layer(middleware::from_fn(request_logger));
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -3245,6 +3604,17 @@ mod tests {
     async fn agent_docs_crud_and_search() {
         set_secret("t");
         let tok = bearer("t");
+        // `/agents/docs` persists under `config_root()`, which is a
+        // process-global test override. Hold the shared store lock and point
+        // it at a private temp dir so this test cannot race (or be clobbered
+        // by) `agent_docs::tests` / other config-root tests.
+        let _serial = crate::store::DATA_ROOT_TEST_SERIAL.lock().unwrap();
+        let docs_dir = std::env::temp_dir().join(format!(
+            "forxy-api-docs-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        crate::store::set_config_root_for_test(Some(docs_dir.clone()));
 
         // create a doc -> 200, source user, has id
         let res = app()
@@ -3315,6 +3685,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        crate::store::set_config_root_for_test(None);
+        let _ = std::fs::remove_dir_all(&docs_dir);
     }
     #[tokio::test]
     async fn init_scripts_list_empty_for_unknown_profile() {

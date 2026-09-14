@@ -54,6 +54,12 @@ pub struct ReplayTemplate {
     /// Optional JS (page context) evaluated before each replay; the returned
     /// object is merged into the variable pool. Use for sign/timestamp/加密参数.
     pub params_js: String,
+    /// Built-in captcha pipeline (M0 打码平台层): when `captcha_kind` is a
+    /// non-empty token kind, the pipeline solves it before `captcha_js` runs
+    /// (so captcha_js can override the token with its own value).
+    pub captcha_kind: String,
+    pub captcha_site_key: String,
+    pub captcha_page_url: String,
     /// Optional captcha/打码平台 integration: JS returning tokens merged into
     /// vars as `captcha` + extra keys. Leave empty to skip.
     pub captcha_js: String,
@@ -88,6 +94,9 @@ impl Default for ReplayTemplate {
             body: String::new(),
             vars: BTreeMap::new(),
             params_js: String::new(),
+            captcha_kind: String::new(),
+            captcha_site_key: String::new(),
+            captcha_page_url: String::new(),
             captcha_js: String::new(),
             expect_status: Vec::new(),
             expect_contains: String::new(),
@@ -118,6 +127,9 @@ pub struct ReplayTemplateInput {
     pub body: String,
     pub vars: BTreeMap<String, Value>,
     pub params_js: String,
+    pub captcha_kind: String,
+    pub captcha_site_key: String,
+    pub captcha_page_url: String,
     pub captcha_js: String,
     pub expect_status: Vec<u16>,
     pub expect_contains: String,
@@ -207,6 +219,9 @@ pub fn save_entry(input: ReplayTemplateInput) -> Result<ReplayTemplate> {
             body: input.body,
             vars: input.vars,
             params_js: input.params_js,
+            captcha_kind: input.captcha_kind,
+            captcha_site_key: input.captcha_site_key,
+            captcha_page_url: input.captcha_page_url,
             captcha_js: input.captcha_js,
             expect_status: input.expect_status,
             expect_contains: input.expect_contains,
@@ -232,6 +247,9 @@ pub fn save_entry(input: ReplayTemplateInput) -> Result<ReplayTemplate> {
         tpl.body = input.body;
         tpl.vars = input.vars;
         tpl.params_js = input.params_js;
+        tpl.captcha_kind = input.captcha_kind;
+        tpl.captcha_site_key = input.captcha_site_key;
+        tpl.captcha_page_url = input.captcha_page_url;
         tpl.captcha_js = input.captcha_js;
         tpl.expect_status = input.expect_status;
         tpl.expect_contains = input.expect_contains;
@@ -509,6 +527,24 @@ async fn run_template(
         for (k, v) in vars_from_json(got) {
             vars.insert(k, v);
         }
+    }
+    // Built-in captcha pipeline (M0 打码平台层): token kinds are solved here,
+    // before captcha_js/params_js so user JS may override the value. Bad
+    // kinds (text/滑块/点选) surface as an explicit error instead of silently
+    // replaying an unauthenticated request.
+    if !tpl.captcha_kind.trim().is_empty()
+        && tpl.captcha_kind.trim() != "none"
+    {
+        let task = crate::captcha::task_from_template(
+            &tpl.captcha_kind,
+            &tpl.captcha_site_key,
+            &tpl.captcha_page_url,
+        )?;
+        let res = crate::captcha::solve(&task).await?;
+        vars.insert("captcha".to_string(), json!(res.value));
+        vars.insert("captcha_value".to_string(), json!(res.value));
+        vars.insert("captcha_source".to_string(), json!(res.source));
+        vars.insert("captcha_record_id".to_string(), json!(res.record_id));
     }
     if !tpl.params_js.trim().is_empty() {
         let got = eval_variables(profile_id, &tpl.params_js).await?;

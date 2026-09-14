@@ -898,15 +898,10 @@ fn is_sensitive_header(name: &str) -> bool {
     SENSITIVE_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h))
 }
 
-/// Keep the first/last 4 chars as a hint, mask the middle.
-fn mask_secret(v: &str) -> String {
-    let chars: Vec<char> = v.chars().collect();
-    if chars.len() <= 8 {
-        return "****".to_string();
-    }
-    let head: String = chars.iter().take(4).collect();
-    let tail: String = chars.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-    format!("{head}****{tail}")
+/// Redaction replacement for sensitive values: fully masked, no partial
+/// hints survive into a stored or exported record.
+fn mask_secret(_v: &str) -> String {
+    "********".to_string()
 }
 
 fn redact_headers(headers: &Value) -> Value {
@@ -922,10 +917,171 @@ fn redact_headers(headers: &Value) -> Value {
     Value::Object(out)
 }
 
+// ---- export-time secret masking (query params / bodies, HAR export) ----
+
+/// Parameter names treated as secrets regardless of case: exact matches.
+const SENSITIVE_PARAM_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "auth-token",
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "secret",
+    "api_key",
+    "apikey",
+    "api-key",
+    "x-api-key",
+    "authorization",
+    "session",
+    "session_id",
+    "sessionid",
+    "sid",
+    "sign",
+    "signature",
+    "code",
+    "sms",
+    "sms_code",
+    "otp",
+    "captcha",
+    "verification_code",
+    "card",
+    "cvv",
+];
+
+/// Substring patterns that also mark a parameter as secret (lowercased), so
+/// compound names such as `accessToken`, `client_secret`, `publishable_key`
+/// are caught even when they are not in the exact list.
+const SENSITIVE_PARAM_SUBSTRINGS: &[&str] =
+    &["token", "password", "passwd", "secret", "key"];
+
+fn is_sensitive_param(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    SENSITIVE_PARAM_KEYS.iter().any(|k| n == *k)
+        || SENSITIVE_PARAM_SUBSTRINGS.iter().any(|k| n.contains(k))
+}
+
+/// Recursively mask object values whose keys look sensitive (JSON-aware).
+fn mask_json_secrets(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                if is_sensitive_param(k) {
+                    out.insert(k.clone(), json!("********"));
+                } else {
+                    out.insert(k.clone(), mask_json_secrets(val));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(mask_json_secrets).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Mask sensitive values in `k=v&...` form-encoded strings (query strings and
+/// urlencoded request bodies). Pairs that carry no `=` are left untouched.
+fn mask_form_fields(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for (i, pair) in body.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        let mut it = pair.splitn(2, '=');
+        let key = it.next().unwrap_or("");
+        let val = it.next();
+        if is_sensitive_param(key) {
+            out.push_str(key);
+            if val.is_some() {
+                out.push('=');
+                out.push_str("********");
+            }
+        } else {
+            out.push_str(pair);
+        }
+    }
+    out
+}
+
+/// Mask sensitive keys in a JSON text body; non-JSON text passes through.
+fn mask_text_body(mime: &str, body: &str) -> String {
+    if mime.to_ascii_lowercase().contains("json") {
+        match serde_json::from_str::<Value>(body) {
+            Ok(v) => serde_json::to_string(&mask_json_secrets(&v))
+                .unwrap_or_else(|_| body.to_string()),
+            Err(_) => body.to_string(),
+        }
+    } else {
+        body.to_string()
+    }
+}
+
+/// Mask sensitive fields in a request body: JSON objects or urlencoded forms.
+fn mask_post_body(mime: &str, body: &str) -> String {
+    let mt = mime.to_ascii_lowercase();
+    if mt.contains("json") {
+        match serde_json::from_str::<Value>(body) {
+            Ok(v) => serde_json::to_string(&mask_json_secrets(&v))
+                .unwrap_or_else(|_| body.to_string()),
+            Err(_) => mask_form_fields(body),
+        }
+    } else if mt.contains("x-www-form-urlencoded") {
+        mask_form_fields(body)
+    } else {
+        body.to_string()
+    }
+}
+
+/// Mask sensitive keys of a base64-encoded JSON response body, re-encoding the
+/// result. Non-JSON payloads (images etc.) are kept unchanged.
+fn mask_b64_body(b64: &str) -> String {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    let bytes = match B64.decode(b64) {
+        Ok(b) => b,
+        Err(_) => return b64.to_string(),
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(v) => match serde_json::to_vec(&mask_json_secrets(&v)) {
+            Ok(out) => B64.encode(out),
+            Err(_) => b64.to_string(),
+        },
+        Err(_) => b64.to_string(),
+    }
+}
+
+/// Redact sensitive query values from a raw URL, preserving the original text
+/// except for the masked pairs.
+fn redact_url_query(raw: &str) -> String {
+    let Some(qpos) = raw.find('?') else {
+        return raw.to_string();
+    };
+    let frag = raw.find('#').unwrap_or(raw.len());
+    let q = &raw[qpos + 1..frag];
+    let mq = mask_form_fields(q);
+    if mq == q {
+        raw.to_string()
+    } else {
+        format!("{}?{}{}", &raw[..qpos], mq, &raw[frag..])
+    }
+}
+
 // ======================= HAR export =======================
 
-/// Export captured packets as an HTTP Archive (HAR 1.2) document. Sensitive
-/// headers are already masked at capture time when `redact_sensitive` is on.
+/// Export captured packets as an HTTP Archive (HAR 1.2) document.
+///
+/// Export is always sanitised, so a shared `.har` cannot leak session
+/// cookies, Bearer tokens or credential fields:
+/// - sensitive headers are fully masked regardless of the capture-time
+///   `redact_sensitive` toggle,
+/// - secret-bearing query parameters and urlencoded form fields become
+///   `********`,
+/// - JSON request/response bodies have sensitive keys masked recursively, and
+///   base64-encoded JSON response bodies are decoded, masked, re-encoded.
 pub fn export_har(profile_id: &str) -> Result<Value> {
     let st = STATE.lock().unwrap();
     let cap = st
@@ -944,7 +1100,10 @@ pub fn export_har(profile_id: &str) -> Result<Value> {
 }
 
 fn har_headers(headers: &Value) -> Vec<Value> {
-    let Some(map) = headers.as_object() else { return vec![] };
+    // Always mask sensitive headers at export time, independent of the
+    // capture-time `redact_sensitive` toggle.
+    let redacted = redact_headers(headers);
+    let Some(map) = redacted.as_object() else { return vec![] };
     map.iter()
         .map(|(k, v)| json!({ "name": k, "value": v.as_str().unwrap_or("") }))
         .collect()
@@ -954,10 +1113,19 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
     let query: Vec<Value> = match url::Url::parse(&r.url) {
         Ok(u) => u
             .query_pairs()
-            .map(|(k, v)| json!({ "name": k, "value": v }))
+            .map(|(k, v)| {
+                let name = k.to_string();
+                let value = if is_sensitive_param(&name) {
+                    "********".to_string()
+                } else {
+                    v.to_string()
+                };
+                json!({ "name": name, "value": value })
+            })
             .collect(),
         Err(_) => vec![],
     };
+    let url = redact_url_query(&r.url);
     let post_size = r.post_data.as_ref().map(|s| s.len() as i64).unwrap_or(0);
     let resp_size = r
         .encoded_data_length
@@ -974,9 +1142,12 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
         "mimeType": r.mime_type.clone().unwrap_or_else(|| "text/plain".to_string()),
     });
     if let Some(t) = &r.body_text {
-        content["text"] = json!(t);
+        content["text"] = json!(mask_text_body(
+            r.mime_type.as_deref().unwrap_or("text/plain"),
+            t,
+        ));
     } else if let Some(b) = &r.response_body_b64 {
-        content["text"] = json!(b);
+        content["text"] = json!(mask_b64_body(b));
         content["encoding"] = json!("base64");
     }
     if r.body_truncated {
@@ -988,7 +1159,7 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
         "time": -1,
         "request": {
             "method": r.method,
-            "url": r.url,
+            "url": url,
             "httpVersion": "HTTP/1.1",
             "headers": har_headers(&r.request_headers),
             "queryString": query,
@@ -1017,7 +1188,8 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
             .and_then(|v| v.as_str())
             .unwrap_or("application/x-www-form-urlencoded")
             .to_string();
-        entry["request"]["postData"] = json!({ "mimeType": mime, "text": pd });
+        entry["request"]["postData"] =
+            json!({ "mimeType": mime, "text": mask_post_body(&mime, pd) });
     }
     if let Some(tid) = &r.target_id {
         entry["_targetId"] = json!(tid);

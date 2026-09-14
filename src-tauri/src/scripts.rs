@@ -658,6 +658,9 @@ pub struct RecordingInfo {
     pub profile_id: String,
     pub recording: bool,
     pub step_count: usize,
+    /// Human-readable preview of the steps captured so far (newest last) —
+    /// lets the UI show a live list while recording.
+    pub steps: Vec<String>,
     pub started_at: String,
 }
 
@@ -687,6 +690,7 @@ pub fn record_status(profile_id: &str) -> Option<RecordingInfo> {
         profile_id: profile_id.to_string(),
         recording: true,
         step_count: rec.steps.len(),
+        steps: rec.steps.iter().map(|s| s.describe()).collect(),
         started_at: rec.started_at.clone(),
     })
 }

@@ -577,6 +577,8 @@ async fn launch_profile_synced_inner(
         match read_devtools_endpoint(&udd).await {
             Some(c) => {
                 eprintln!("[launcher] CDP ready for {profile_id}: {}", c.web_socket_debugger_url);
+                // Engine launch success telemetry (C4), paired with engine_exit.
+                crate::log::engine_launched(&profile_id);
                 Tracker::shared().set_cdp(profile_id, c.clone());
                 // Replay engine-level init scripts the agent installed for this
                 // profile: they live in backend memory, so every fresh launch must

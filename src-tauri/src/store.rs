@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// Test-only replacement for `config_root`; lets unit tests write into a
 /// temp dir instead of the real `%APPDATA%/forxybrowser`. The override is
@@ -15,6 +15,11 @@ fn config_root_cell() -> &'static RwLock<Option<PathBuf>> {
     static CELL: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
     CELL.get_or_init(|| RwLock::new(None))
 }
+
+#[cfg(test)]
+/// Serializes unit tests that temporarily repoint `data_root()` so parallel
+/// tests cannot clobber each other's global store location.
+pub static DATA_ROOT_TEST_SERIAL: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 pub fn set_config_root_for_test(root: Option<PathBuf>) {

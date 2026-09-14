@@ -52,9 +52,15 @@ impl Tracker {
         // Graceful path flushes session state so next launch skips the restore prompt.
         let started_at = Instant::now();
         tokio::spawn(async move {
+            // Engine lifecycle telemetry (C4): capture why/how the child exited.
+            let mut exit_status: Option<std::process::ExitStatus> = None;
+            let mut reason: &'static str = "normal";
             tokio::select! {
-                _ = child.wait() => {}
+                res = child.wait() => {
+                    exit_status = res.ok();
+                }
                 _ = rx.recv() => {
+                    reason = "graceful-killed";
                     #[cfg(unix)]
                     {
                         if let Some(p) = child.id() {
@@ -80,12 +86,24 @@ impl Tracker {
                         std::time::Duration::from_secs(5),
                         child.wait(),
                     ).await;
-                    if graceful.is_err() {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
+                    match graceful {
+                        Ok(res) => { exit_status = res.ok(); }
+                        Err(_) => {
+                            reason = "hard-killed";
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                        }
                     }
                 }
             }
+            // Engine exit telemetry, paired with engine_launched (CDP ready)
+            // to compute launch success / crash rate from the JSONL logs.
+            crate::log::engine_exit(
+                &profile_id,
+                exit_status.and_then(|s| s.code()),
+                started_at.elapsed().as_millis() as u64,
+                reason,
+            );
             if let Ok(mut g) = Self::shared().inner.lock() {
                 g.remove(&profile_id);
             }
