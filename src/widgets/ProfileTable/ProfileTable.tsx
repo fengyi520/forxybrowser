@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Checkbox, Pagination } from "@proxyshard/shardx-ui-kit";
-import { ShardLogo } from "../../shared/icons";
 import { useContextMenu } from "../../shared/hooks/useContextMenu";
+import { Button, EmptyState, LoadError } from "../../shared/ui";
 import { useT } from "../../shared/i18n";
 import {
   useProfile,
@@ -26,6 +26,13 @@ export function ProfileTable() {
   const folder = useProfile((s) => s.folder);
   const search = useProfile((s) => s.search);
   const running = useProfile((s) => s.running);
+  const profileCount = useProfile((s) => s.profiles.length);
+  const setSearch = useProfile((s) => s.setSearch);
+  const setFolder = useProfile((s) => s.setFolder);
+  const clearFilters = useProfile((s) => s.clearFilters);
+  const status = useProfile((s) => s.status);
+  const error = useProfile((s) => s.error);
+  const init = useProfile((s) => s.init);
 
   const visible = useVisibleProfiles();
   const proxyMap = useProxyMap();
@@ -88,6 +95,10 @@ export function ProfileTable() {
 
   return (
     <>
+
+      {status === "error" && error && (
+        <LoadError className="mb-3" message={error} onRetry={() => void init()} />
+      )}
       <div className="overflow-hidden rounded-lg bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
         <div className="t-cols border-b border-stroke-soft-200 bg-bg-weak-50 text-subheading-2xs text-text-soft-400">
           <div></div>
@@ -117,20 +128,41 @@ export function ProfileTable() {
             onMenu={ctx.open}
           />
         ))}
-        {visible.length === 0 && !expanded && (
-          <div className="flex flex-col items-center gap-2.5 px-6 py-14 text-center">
-            <div className="grid size-14 place-items-center rounded-[14px] bg-primary-alpha-10 text-primary-base ring-1 ring-inset ring-primary-alpha-24">
-              <ShardLogo />
-            </div>
-            <h3 className="m-0 text-label-sm text-text-strong-950">{t("No profiles yet")}</h3>
-            <p className="m-0 max-w-[420px] text-paragraph-sm text-text-sub-600">
-              {t("Pick a fingerprint template to start from a curated real-Chrome snapshot, or build one from scratch.")}
-            </p>
-            <div className="mt-2 flex gap-2">
-              <FromTemplateButton />
-              <NewProfileButton />
-            </div>
-          </div>
+        {visible.length === 0 && !expanded && profileCount === 0 && (
+          <EmptyState
+            icon={
+              <img
+                src="/logo-mark.png"
+                alt=""
+                aria-hidden="true"
+                className="size-8 object-contain opacity-80"
+              />
+            }
+            title={t("No profiles yet")}
+            description={t("Pick a fingerprint template to start from a curated real-Chrome snapshot, or build one from scratch.")}
+            action={
+              <>
+                <FromTemplateButton />
+                <NewProfileButton />
+              </>
+            }
+          />
+        )}
+        {visible.length === 0 && !expanded && profileCount > 0 && (
+          <EmptyState
+            title={t("No matching profiles")}
+            description={t("Try a different name, folder, note or filter.")}
+            action={
+              <Button
+                variant="neutral"
+                mode="stroke"
+                size="small"
+                onClick={() => { setSearch(""); setFolder("all"); clearFilters(); }}
+              >
+                {t("Clear filters")}
+              </Button>
+            }
+          />
         )}
       </div>
       {pageCount > 1 && (

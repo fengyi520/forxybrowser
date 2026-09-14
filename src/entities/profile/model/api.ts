@@ -11,7 +11,17 @@ export const profileSetFolder = (id: string, folder: string) => invoke("profile_
 export const profileBindProxy = (profileId: string, proxyId: string | null) => invoke("profile_bind_proxy", { profileId, proxyId });
 export const profileImport = (payloads: any[]) => invoke<number>("profile_import", { payloads });
 export const profileCreateFromTemplate = (templateId: string) => invoke<ProfileMeta>("profile_create_from_template", { templateId });
-export const processList = () => invoke<{ profile_id: string; pid: number; uptime_ms: number }[]>("process_list");
+export type RunningProfile = {
+  profile_id: string;
+  pid: number;
+  uptime_ms: number;
+  cdp?: {
+    port: number;
+    http_url: string;
+    web_socket_debugger_url: string;
+  } | null;
+};
+export const processList = () => invoke<RunningProfile[]>("process_list");
 export const processKill = (profileId: string) => invoke<boolean>("process_kill", { profileId });
 export const launch = (profileId: string) => invoke<number>("launch", { profileId });
 
@@ -99,6 +109,24 @@ export const helperClose = () => invoke<void>("helper_close");
 /** The operator closed the panel — a refusal about this page only. */
 export const helperDismiss = (profile: string) => invoke<void>("helper_dismiss", { profile });
 export const folderDelete = (folder: string, deleteProfiles: boolean) => invoke<number>("folder_delete", { folder, deleteProfiles });
+
+// ---- Data assets: portable .fxprofile archive + standard cookie files ----
+
+export type ExportManifest = import("../../settings").ExportManifest;
+export type ImportResultItem = import("../../settings").ImportResultItem;
+
+/** Pack one profile (+ user-data + decrypted cookies) into a `.fxprofile` archive. */
+export const profileExport = (profileId: string, path: string) =>
+  invoke<ExportManifest>("profile_export", { profileId, path });
+/** Import `.fxprofile` archives (multi-select); returns one result per archive. */
+export const profileImportFile = (paths: string[], nameHint?: string) =>
+  invoke<ImportResultItem[]>("profile_import_file", { paths, nameHint });
+/** Standard cookie file: format = "netscape" | "json". */
+export const cookiesExportStandard = (profileId: string, path: string, format: string) =>
+  invoke<number>("cookies_export_standard", { profileId, path, format });
+export const cookiesImportStandard = (profileId: string, path: string, format: string) =>
+  invoke<number>("cookies_import_standard", { profileId, path, format });
+
 export const cookiesExportToFile = (profileId: string, path: string) => invoke<number>("cookies_export_to_file", { profileId, path });
 export const cookiesImport = (profileId: string, cookies: any[]) => invoke<number>("cookies_import", { profileId, cookies });
 

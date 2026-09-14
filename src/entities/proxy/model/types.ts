@@ -36,6 +36,14 @@ export type ProxyTestSnapshot = {
   udp_ms: number | null;
   udp_error: string | null;
   provider: string;
+  // ---- IP purity / fraud risk (Rust proxy::TestSnapshot) ----
+  proxy_type?: string | null;
+  is_vpn?: boolean | null;
+  is_tor?: boolean | null;
+  is_hosting?: boolean | null;
+  fraud_score?: number | null;
+  /** "low" | "medium" | "high" | "unknown". */
+  risk?: string;
 };
 
 export type BulkRowState = {

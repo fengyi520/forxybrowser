@@ -60,7 +60,7 @@ export function FingerprintTemplatesPage() {
 
   return (
     <section className="flex flex-col">
-      <Topbar crumbs={["Library", "Templates"]} search="" onSearch={() => {}} />
+      <Topbar crumbs={["Library", "Templates"]} />
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Fingerprint templates")}</h1>
         <Button variant="primary" mode="filled" size="small" leftIcon={<AddIcon className="size-4" />} onClick={() => setSaveOpen(true)}>

@@ -12,6 +12,10 @@ export type ReplayTemplate = {
   vars: Record<string, unknown>;
   /** Page-context JS evaluated before replay; returned object merges into vars (签名参数计算). */
   params_js: string;
+  /** Built-in captcha pipeline (打码平台): solved before captcha_js (captcha_js may override). */
+  captcha_kind: string;
+  captcha_site_key: string;
+  captcha_page_url: string;
   /** Page-context JS captcha/打码 integration; returned object merges into vars. */
   captcha_js: string;
   /** HTTP statuses treated as success. Empty = any 2xx/3xx. */
@@ -39,6 +43,9 @@ export type ReplayTemplateInput = {
   body: string;
   vars: Record<string, unknown>;
   params_js: string;
+  captcha_kind: string;
+  captcha_site_key: string;
+  captcha_page_url: string;
   captcha_js: string;
   expect_status: number[];
   expect_contains: string;
@@ -98,6 +105,9 @@ export function emptyReplayInput(): ReplayTemplateInput {
     body: "",
     vars: {},
     params_js: "",
+    captcha_kind: "",
+    captcha_site_key: "",
+    captcha_page_url: "",
     captcha_js: "",
     expect_status: [],
     expect_contains: "",

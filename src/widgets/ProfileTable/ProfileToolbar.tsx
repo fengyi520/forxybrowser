@@ -1,6 +1,7 @@
 import {
   BulkActionsBar,
   ImportProfilesButton,
+  ImportFxProfilesButton,
   FromTemplateButton,
   NewProfileButton,
   ProfileFilterBar,
@@ -12,6 +13,7 @@ export function ProfileToolbar() {
       <BulkActionsBar />
       <ProfileFilterBar />
       <ImportProfilesButton />
+      <ImportFxProfilesButton />
       <FromTemplateButton />
       <NewProfileButton />
     </div>

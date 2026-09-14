@@ -6,6 +6,7 @@ import {
   UploadIcon,
   DeleteIcon,
   SyncIcon,
+  DownloadIcon,
 } from "../../../shared/icons";
 import { useProfile } from "../../../entities/profile";
 import { useT } from "../../../shared/i18n";
@@ -19,6 +20,7 @@ export function BulkActionsBar() {
   const bulkLaunchSynced = useProfile((s) => s.bulkLaunchSynced);
   const bulkStop = useProfile((s) => s.bulkStop);
   const bulkExport = useProfile((s) => s.bulkExport);
+  const exportFxProfiles = useProfile((s) => s.exportFxProfiles);
   const bulkDelete = useProfile((s) => s.bulkDelete);
   const clearSelected = useProfile((s) => s.clearSelected);
 
@@ -54,6 +56,7 @@ export function BulkActionsBar() {
       )}
       <Button variant="neutral" mode="stroke" className="pr-2" size="2xsmall" leftIcon={<StopIcon className="size-3.5" />} onClick={bulkStop}>{t("Stop")}</Button>
       <Button variant="neutral" mode="stroke" className="pl-2" size="2xsmall" leftIcon={<UploadIcon className="size-3.5" />} onClick={bulkExport}>{t("Export")}</Button>
+      <Button variant="neutral" mode="stroke" className="pl-2" size="2xsmall" leftIcon={<DownloadIcon className="size-3.5" />} onClick={exportFxProfiles} title={t("Export as portable .fxprofile archives (config + user-data + cookies)")}>{t("Backup .fx")}</Button>
       <Button variant="error" mode="stroke" className="pr-2" size="2xsmall" leftIcon={<DeleteIcon className="size-3.5" />} onClick={bulkDelete}>{t("Delete")}</Button>
       <Button variant="neutral" mode="ghost" className="pr-2" size="2xsmall" onClick={clearSelected}>{t("Clear")}</Button>
     </div>

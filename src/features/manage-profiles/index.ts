@@ -16,6 +16,8 @@ export { BulkActionsBar } from "./ui/BulkActionsBar";
 export { NewProfileButton } from "./ui/NewProfileButton";
 export { NewProfileDialog } from "./ui/NewProfileDialog";
 export { ImportProfilesButton } from "./ui/ImportProfilesButton";
+export { ImportProfilesDialog } from "./ui/ImportProfilesDialog";
+export { ImportFxProfilesButton } from "./ui/ImportFxProfilesButton";
 export { FromTemplateButton } from "./ui/FromTemplateButton";
 export { ExtensionPicker } from "./ui/ExtensionPicker";
 export { ProxySelect } from "./ui/ProxySelect";

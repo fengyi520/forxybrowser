@@ -455,7 +455,7 @@ export function NetworkHooksPage() {
 
   return (
     <div>
-      <Topbar crumbs={["Workspace", "Network hooks"]} search="" onSearch={() => {}} />
+      <Topbar crumbs={["Workspace", "Network hooks"]} />
 
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <div>

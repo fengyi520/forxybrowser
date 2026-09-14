@@ -16,6 +16,20 @@ export const mcpDownload = (dir: string) => invoke<string>("mcp_download", { dir
 /** Install the MCP server shipped inside the app; returns its path + a client config. */
 export const mcpInstall = () => invoke<McpInstall>("mcp_install");
 
+
+// ---- Data assets: one-file backup + backup/sync directory ----
+
+export const backupCreate = (path: string) =>
+  invoke<import("./types").BackupManifest>("backup_create", { path });
+export const backupRestore = (path: string) =>
+  invoke<import("./types").RestoreReport>("backup_restore", { path });
+export const syncDirGet = () => invoke<string | null>("sync_dir_get");
+export const syncDirSet = (path: string | null) => invoke<void>("sync_dir_set", { path });
+export const syncDirScan = () => invoke<import("./types").SyncArchiveInfo[]>("sync_dir_scan");
+export const syncDirImport = () => invoke<import("./types").ImportResultItem[]>("sync_dir_import");
+export const backupToSyncDir = (profileIds: string[]) =>
+  invoke<import("./types").ExportManifest[]>("backup_to_sync_dir", { profileIds });
+
 export const dataRootGet = () => invoke<DataRootInfo>("data_root_get");
 export const docsList = () => invoke<AgentDocList>("docs_list");
 /** Create or update an imported document (id omitted/empty = create). */

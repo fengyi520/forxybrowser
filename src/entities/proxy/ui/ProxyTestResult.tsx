@@ -40,6 +40,43 @@ export function ProxyTestResult({ snap, kind, busy }: {
           title="No UDP support — QUIC/HTTP-3 disabled at launch."
         >UDP</Badge>
       )}
+
+      {/* IP purity / fraud risk (F2: 代理质量体检) — fed by ipwho.is security
+          block and optionally IPQualityScore when a key is set in Settings. */}
+      {snap.risk && snap.risk !== "unknown" && snap.risk !== "" && (
+        <Badge
+          color={snap.risk === "high" ? "error" : snap.risk === "medium" ? "warning" : "success"}
+          variant="filled"
+          size="small"
+          title={`IP 风险等级: ${snap.risk}`}
+        >
+          Risk {snap.risk}
+        </Badge>
+      )}
+      {snap.fraud_score != null && (
+        <Badge
+          color={snap.fraud_score >= 75 ? "error" : snap.fraud_score >= 40 ? "warning" : "success"}
+          variant="light"
+          size="small"
+          title={`欺诈分 0-100（IPQualityScore）: ${snap.fraud_score}`}
+        >
+          Fraud {snap.fraud_score}
+        </Badge>
+      )}
+      {snap.is_vpn === true && (
+        <Badge color="warning" variant="light" size="small" title="被标记为 VPN/代理">VPN</Badge>
+      )}
+      {snap.is_tor === true && (
+        <Badge color="error" variant="light" size="small" title="被标记为 TOR 出口">TOR</Badge>
+      )}
+      {snap.is_hosting === true && (
+        <Badge color="warning" variant="light" size="small" title="数据中心/托管 IP">Hosting</Badge>
+      )}
+      {snap.proxy_type && (
+        <Badge color="information" variant="light" size="small" title={`代理类型: ${snap.proxy_type}`}>
+          {snap.proxy_type}
+        </Badge>
+      )}
       {snap.tcp_ms != null && snap.ip && (
         <span
           className="mono max-w-[15ch] overflow-hidden text-ellipsis whitespace-nowrap rounded-4 bg-primary-alpha-10 px-1.5 py-px text-[11.5px] text-primary-base"

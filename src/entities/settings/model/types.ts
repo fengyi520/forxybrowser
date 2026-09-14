@@ -4,9 +4,13 @@ export type Settings = {
   /** UI language: "en" (default) or "zh". */
   language?: string;
   geo_checker?: string | null;
+  /** Optional IPQualityScore key; when present, proxy tests enrich the geo result with fraud_score + vpn/tor/hosting flags. */
+  ip_quality_key?: string | null;
   screen_resolution_mode?: string | null;
   api_enabled?: boolean;
   api_port?: number;
+  /** Lifetime (seconds) of bearer tokens minted by api_info / api_regenerate_token / mcp_install. */
+  api_token_ttl?: number;
   api_secret?: string;
   /** Shard Helper: offer to fill forms a generated identity fits. */
   helper_enabled?: boolean;
@@ -32,6 +36,8 @@ export type Settings = {
   api_log_enabled?: boolean;
   /** Show the environment dashboard (network/system/accounts/IP) as the first tab. */
   first_screen_enabled?: boolean;
+  /** Whether the three-step first-run onboarding has been completed. */
+  onboarding_done?: boolean;
   /** OpenAI-compatible gateway: upstream LLM + master switch. */
   ai_gateway?: {
     enabled: boolean;
@@ -43,6 +49,8 @@ export type Settings = {
   agent_prefs?: AgentPrefs | null;
   /** Webhook event notification for automation dashboards. */
   webhook?: WebhookSettings | null;
+  /** Backup / sync directory where .fxprofile archives are exported on demand. */
+  sync_backup_dir?: string | null;
   /** Autonomous weekly report schedule (Proactive reports). */
   report_schedule?: ReportSchedule | null;
   /** SMS verification-code center (接码中心) provider connection. */
@@ -184,6 +192,8 @@ export type ApiInfo = {
   port: number;
   base_url: string;
   token: string;
+  /** Token lifetime in days, as configured via api_token_ttl. */
+  ttl_days: number;
 };
 
 /** Where the bundled MCP server landed, and a config to paste into a client. */
@@ -264,3 +274,65 @@ export const API_KEY_LIFETIMES: { value: number | null; label: string }[] = [
   { value: 2_592_000, label: "30 days" },
   { value: 31_536_000, label: "1 year" },
 ];
+
+
+// ---- Data assets: portable profile archives, one-file backup, sync dir ---- 
+
+/** What an exported `.fxprofile` archive contains (mirrors Rust profile_pack::ExportManifest). */
+export type ExportManifest = {
+  package: string;
+  version: number;
+  /** `@<unix_secs>` export time (project convention). */
+  exported_at: string;
+  /** The profile id the archive was made from. */
+  source_id: string;
+  name: string;
+  folder: string;
+  cookie_count: number;
+  file_count: number;
+  size_bytes: number;
+};
+
+/** Result of importing one `.fxprofile` archive. */
+export type ImportResultItem = {
+  profile: {
+    id: string;
+    name: string;
+    folder: string;
+  };
+  /** True when the source id was already taken and a fresh copy was created. */
+  re_ided: boolean;
+  cookie_count: number;
+  file_count: number;
+};
+
+/** What a one-file whole-data backup contains (mirrors Rust backup::BackupManifest). */
+export type BackupManifest = {
+  package: string;
+  version: number;
+  created_at: string;
+  profile_count: number;
+  cookie_count: number;
+  fingerprint_count: number;
+  config_files: string[];
+  size_bytes: number;
+};
+
+/** Safe restore outcome — local state is never overwritten. */
+export type RestoreReport = {
+  restored_profiles: number;
+  restored_userdata_files: number;
+  restored_cookies: number;
+  restored_fingerprints: number;
+  restored_config: string[];
+  skipped_profiles: string[];
+  skipped_config: string[];
+};
+
+/** One `.fxprofile` archive waiting in the sync directory. */
+export type SyncArchiveInfo = {
+  name: string;
+  path: string;
+  size_bytes: number;
+  modified_ms: number;
+};

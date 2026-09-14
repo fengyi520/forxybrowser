@@ -15,6 +15,7 @@ import {
   settingsSave,
 } from "../../entities/settings";
 import { ApiDocs } from "./ApiDocs";
+import { ApiKeysCard } from "../../features/api-keys";
 
 /// Everything a script — or an AI client — needs to drive this launcher:
 /// the local HTTP API, the MCP server, and the reference for both.
@@ -33,7 +34,7 @@ export function ApiPage() {
   // at the launcher without hunting for a Save button.
   const loaded = useRef(false);
   const timer = useRef<number | undefined>(undefined);
-  const sig = JSON.stringify([s?.api_enabled, s?.api_port]);
+  const sig = JSON.stringify([s?.api_enabled, s?.api_port, s?.api_token_ttl]);
   useEffect(() => {
     settingsGet().then((v) => {
       setS(v);
@@ -46,7 +47,12 @@ export function ApiPage() {
     setSaving(true);
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
-      settingsSave(s).then(() => setSaving(false)).catch(() => setSaving(false));
+      settingsSave(s)
+        .then(() => {
+          setSaving(false);
+          refreshApi();
+        })
+        .catch(() => setSaving(false));
     }, 400);
     return () => window.clearTimeout(timer.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -70,7 +76,7 @@ export function ApiPage() {
 
   return (
     <section className="flex flex-col">
-      <Topbar crumbs={["System", "API"]} search="" onSearch={() => {}} />
+      <Topbar crumbs={["System", "API"]} />
 
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <h1 className="m-0 text-title-h5 text-text-strong-950">{t("API")}</h1>
@@ -100,8 +106,8 @@ export function ApiPage() {
               label={t("Port")}
               inputSize="small"
               type="number"
-              value={s.api_port ?? 40325}
-              onChange={(e) => setS({ ...s, api_port: Number(e.target.value) || 40325 })}
+              value={s.api_port ?? 40326}
+              onChange={(e) => setS({ ...s, api_port: Number(e.target.value) || 40326 })}
             />
             {api && (
               <>
@@ -127,6 +133,23 @@ export function ApiPage() {
                     {t("Invalidates the current token immediately.")}
                   </span>
                 </div>
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-label-xs text-text-sub-600">{t("Token lifetime (days)")}</span>
+                  <Input
+                    inputSize="small"
+                    type="number"
+                    value={Math.max(1, Math.round((s.api_token_ttl ?? 30 * 24 * 60 * 60) / 86_400))}
+                    onChange={(e) => {
+                      const days = Math.max(1, Math.round(Number(e.target.value) || 30));
+                      setS({ ...s, api_token_ttl: days * 86_400 });
+                    }}
+                  />
+                </label>
+                <p className="m-0 text-paragraph-xs text-text-soft-400">
+                  {t("New tokens are valid for {n} days; changing this only affects tokens minted afterwards.", {
+                    n: Math.max(1, Math.round((s.api_token_ttl ?? 30 * 24 * 60 * 60) / 86_400)),
+                  })}
+                </p>
                 <p className="m-0 text-paragraph-xs text-text-soft-400">
                   {saving ? t("Saving…") : t("Saved automatically.")}
                 </p>
@@ -135,6 +158,8 @@ export function ApiPage() {
           </div>
         )}
       </SettingsCard>
+
+      <ApiKeysCard />
 
       <SettingsCard title={t("MCP server")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">

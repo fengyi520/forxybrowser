@@ -4,6 +4,7 @@ import { Alert, Button } from "@proxyshard/shardx-ui-kit";
 import type { RtStatus } from "../../shared/types";
 import { useNav } from "../../shared/model/navigation";
 import type { SystemProxyGeo } from "../../entities/settings/model/types";
+import { settingsGet } from "../../entities/settings";
 
 export function FirstRunGate({ children }: { children: ReactNode }) {
   // The app shell renders immediately so the first paint never waits on the
@@ -41,10 +42,16 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
 
     (async () => {
       try {
-        const status = await invoke<RtStatus>("runtime_status");
+        const [status, settings] = await Promise.all([
+          invoke<RtStatus>("runtime_status"),
+          settingsGet(),
+        ]);
         if (!cancelled) {
-          setNoEngine(!status.installed);
-          if (!status.installed) probeEnv(); // warm the IP-environment card on the gate
+          // New installs are owned by OnboardingGate; the legacy no-engine
+          // overlay only appears for users who already completed onboarding.
+          const missing = settings.onboarding_done === true && !status.installed;
+          setNoEngine(missing);
+          if (missing) probeEnv(); // warm the IP-environment card on the gate
         }
       } catch (e: any) {
         if (!cancelled) setErr(String(e));
@@ -78,7 +85,7 @@ export function FirstRunGate({ children }: { children: ReactNode }) {
           </Alert>
         )}
 
-        <div className="mb-5 rounded-12 bg-bg-white-0 p-4 text-left ring-1 ring-inset ring-stroke-soft-200">
+        <div className="mb-5 rounded-panel bg-bg-white-0 p-4 text-left ring-1 ring-inset ring-stroke-soft-200">
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="text-subheading-2xs text-text-soft-400">
               当前 IP 环境（直连 · IPPure）

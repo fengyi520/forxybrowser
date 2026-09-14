@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import { Topbar } from "../../shared/ui/Topbar";
 import { SettingsCard } from "../../shared/ui/SettingsCard";
@@ -9,6 +9,7 @@ import { useT } from "../../shared/i18n";
 import { profileList, processList, launch } from "../../entities/profile";
 import type { ProfileMeta } from "../../entities/profile";
 import { fingerprintDetect, fingerprintCoherence } from "../../entities/detect";
+import { consumePendingFingerprintCheck, listenForPendingFingerprintCheck } from "../../shared/lib/onboarding";
 import type { FingerprintCheck, CoherenceReport } from "../../entities/detect";
 
 /// One key/value row inside a results card.
@@ -66,22 +67,42 @@ export function FingerprintCheckPage() {
   const [result, setResult] = useState<FingerprintCheck | null>(null);
   const [coherence, setCoherence] = useState<CoherenceReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Set when the first-run wizard has just created a profile. The wizard's
+  // navigation listener brings us to this page; here we start the engine and
+  // run the check once the initial process snapshot is available.
+  const pendingAutoCheckRef = useRef<string | null>(null);
+  const [runningReady, setRunningReady] = useState(false);
 
   const refreshRunning = useCallback(() => {
-    processList()
+    return processList()
       .then((lst) => setRunning(new Set(lst.map((p) => p.profile_id))))
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setRunningReady(true));
   }, []);
 
   useEffect(() => {
+    const pending = consumePendingFingerprintCheck();
+    if (pending) {
+      pendingAutoCheckRef.current = pending;
+      setProfileId(pending);
+    }
     profileList()
       .then((lst) => {
         setProfiles(lst);
-        setProfileId((cur) => cur || lst[0]?.id || "");
+        setProfileId((cur) => cur || pending || lst[0]?.id || "");
       })
       .catch(() => {});
-    refreshRunning();
+    void refreshRunning();
   }, [refreshRunning]);
+
+  // Covers the case where this page is already mounted when the signal fires.
+  useEffect(
+    () => listenForPendingFingerprintCheck((id) => {
+      pendingAutoCheckRef.current = id;
+      setProfileId(id);
+    }),
+    [],
+  );
 
   const options = useMemo(
     () => profiles.map((p) => ({ value: p.id, label: p.name || p.id })),
@@ -126,22 +147,22 @@ export function FingerprintCheckPage() {
   );
 
   /// Launch, then poll CDP until detection succeeds (or ~12s timeout).
-  const launchAndCheck = async () => {
-    if (!profileId || isBusy) return;
+  const launchAndCheck = useCallback(async (id: string) => {
+    if (!id) return;
     setLaunching(true);
     setError(null);
     try {
-      await launch(profileId);
-      refreshRunning();
+      await launch(id);
+      void refreshRunning();
       const deadline = Date.now() + 12_000;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 1500));
         try {
-          const res = await fingerprintDetect(profileId);
+          const res = await fingerprintDetect(id);
           setResult(res);
           setError(null);
-          fingerprintCoherence(profileId).then(setCoherence).catch(() => {});
-          refreshRunning();
+          fingerprintCoherence(id).then(setCoherence).catch(() => {});
+          void refreshRunning();
           return;
         } catch {
           // engine still coming up — keep polling
@@ -153,23 +174,34 @@ export function FingerprintCheckPage() {
     } finally {
       setLaunching(false);
     }
-  };
+  }, [refreshRunning, t]);
+
+  // Fire the armed first-run check exactly once, once both the target profile
+  // id and the initial running-process snapshot are known.
+  useEffect(() => {
+    const pending = pendingAutoCheckRef.current;
+    if (!pending || !runningReady || profileId !== pending) return;
+    pendingAutoCheckRef.current = null;
+    if (running.has(pending)) void runCheck(pending);
+    else void launchAndCheck(pending);
+  }, [launchAndCheck, profileId, runCheck, running, runningReady]);
 
   const handleRun = () => {
     if (!profileId) {
       toast.err(t("Pick a profile first"));
       return;
     }
+    if (isBusy) return;
     if (isRunning) {
       void runCheck(profileId);
     } else {
-      void launchAndCheck();
+      void launchAndCheck(profileId);
     }
   };
 
   return (
     <section className="flex flex-col">
-      <Topbar crumbs={["Library", "Fingerprint check"]} search="" onSearch={() => {}} />
+      <Topbar crumbs={["Library", "Fingerprint check"]} />
 
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Fingerprint check")}</h1>
@@ -210,7 +242,7 @@ export function FingerprintCheckPage() {
             variant="primary"
             size="small"
             leftIcon={<PlayIcon className="size-4" />}
-            onClick={() => void launchAndCheck()}
+            onClick={() => void launchAndCheck(profileId)}
             disabled={isBusy}
           >
             {launching ? t("Starting…") : t("Open & check")}

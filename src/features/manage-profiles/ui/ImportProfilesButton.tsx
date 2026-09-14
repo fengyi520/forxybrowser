@@ -1,19 +1,25 @@
+import { useState } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import { DownloadIcon } from "../../../shared/icons";
-import { useProfile } from "../../../entities/profile";
+import { useT } from "../../../shared/i18n";
+import { ImportProfilesDialog } from "./ImportProfilesDialog";
 
 export function ImportProfilesButton() {
-  const bulkImport = useProfile((s) => s.bulkImport);
+  const t = useT();
+  const [open, setOpen] = useState(false);
   return (
-    <Button
-      variant="neutral"
-      mode="stroke"
-      size="small"
-      leftIcon={<DownloadIcon className="size-4" />}
-      onClick={bulkImport}
-      title="Create profiles from exported JSON in the clipboard"
-    >
-      Import
-    </Button>
+    <>
+      <Button
+        variant="neutral"
+        mode="stroke"
+        size="small"
+        leftIcon={<DownloadIcon className="size-4" />}
+        onClick={() => setOpen(true)}
+        title={t("Import profiles from file")}
+      >
+        {t("Import")}
+      </Button>
+      <ImportProfilesDialog open={open} onClose={() => setOpen(false)} />
+    </>
   );
 }

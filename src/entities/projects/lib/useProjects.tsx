@@ -1,7 +1,8 @@
 import { create } from "zustand";
-import type { Project, ProjectHealthSnapshot, ProjectStats } from "../model/types";
+import type { Project, ProjectCacheStats, ProjectHealthSnapshot, ProjectStats } from "../model/types";
 import {
   profileCreateInProject,
+  projectsCacheStats,
   projectsClone,
   projectsDelete,
   projectsHealth,
@@ -40,6 +41,8 @@ export type ProjectStore = {
   error: string | null;
   /** Stats-enriched project list (the shape the cards render). */
   projects: ProjectStats[];
+  /** Global (cross-project) public-cache stats, refreshed with the list. */
+  cacheStats: ProjectCacheStats | null;
   /** Fingerprint templates available for binding. */
   templates: FingerprintTemplateSummary[];
 
@@ -71,9 +74,12 @@ export type ProjectStore = {
 
   init: () => Promise<void>;
   reload: () => Promise<void>;
-  /** Poll live stats (cache MB / running / effective shards) every 3s.
-   *  Returns a cleanup; the page calls it while mounted. */
+  /** Poll live stats (cache MB / running / effective shards) plus the global
+   *  public-cache counters on one shared timer. Returns a cleanup; the page
+   *  calls it while mounted. */
   startStatsPolling: () => () => void;
+  /** Manually refresh the global public-cache stats (after a clear). */
+  reloadCacheStats: () => Promise<void>;
   save: (entry: Project) => Promise<void>;
   remove: (id: string) => Promise<void>;
   createProfiles: (
@@ -94,6 +100,7 @@ export const useProjects = create<ProjectStore>((set, get) => ({
   status: "idle",
   error: null,
   projects: [],
+  cacheStats: null,
   templates: [],
 
   editor: null,
@@ -113,11 +120,12 @@ export const useProjects = create<ProjectStore>((set, get) => ({
   init: async () => {
     set({ status: "loading", error: null });
     try {
-      const [projects, templates] = await Promise.all([
+      const [projects, templates, cacheStats] = await Promise.all([
         projectsStats(),
         fingerprintTemplateList(),
+        projectsCacheStats().catch(() => null),
       ]);
-      set({ projects, templates, status: "ready" });
+      set({ projects, templates, cacheStats, status: "ready" });
     } catch (e) {
       set({ status: "error", error: String(e) });
     }
@@ -125,11 +133,12 @@ export const useProjects = create<ProjectStore>((set, get) => ({
 
   reload: async () => {
     try {
-      const [projects, templates] = await Promise.all([
+      const [projects, templates, cacheStats] = await Promise.all([
         projectsStats(),
         fingerprintTemplateList(),
+        projectsCacheStats().catch(() => null),
       ]);
-      set({ projects, templates, status: "ready" });
+      set({ projects, templates, cacheStats, status: "ready" });
     } catch (e) {
       toast.err(String(e));
     }
@@ -137,20 +146,39 @@ export const useProjects = create<ProjectStore>((set, get) => ({
 
   startStatsPolling: () => {
     let cancelled = false;
+    // One timer for both figures: the project list (which walks every
+    // project's http-cache on disk) and the global-cache counters. These used
+    // to run as two independent 3s intervals, doubling the I/O for no gain.
     const tick = async () => {
       try {
-        const projects = await projectsStats();
-        if (!cancelled) set({ projects, status: "ready" });
+        const [projects, cacheStats] = await Promise.all([
+          projectsStats(),
+          projectsCacheStats().catch(() => null),
+        ]);
+        if (cancelled) return;
+        set((st) => ({
+          projects,
+          cacheStats: cacheStats ?? st.cacheStats,
+          status: "ready",
+        }));
       } catch {
         // transient poll failure — keep the last known list
       }
     };
-    tick();
-    const handle = setInterval(tick, 3000);
+    void tick();
+    const handle = setInterval(tick, 10000);
     return () => {
       cancelled = true;
       clearInterval(handle);
     };
+  },
+
+  reloadCacheStats: async () => {
+    try {
+      set({ cacheStats: await projectsCacheStats() });
+    } catch {
+      // keep the last known stats
+    }
   },
 
   save: async (entry) => {

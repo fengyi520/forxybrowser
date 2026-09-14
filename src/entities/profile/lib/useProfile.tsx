@@ -6,6 +6,7 @@ import { confirmModal } from "../../../shared/lib/confirm";
 import { clip } from "../../../shared/lib/clipboard";
 import { readTextFile } from "../../../shared/lib/utils";
 import { storeBus } from "../../../shared/lib/storeBus";
+import { reportOnboardingProfileCreated } from "../../../shared/lib/onboarding";
 import { proxyList, type ProxyEntry } from "../../proxy";
 import { fingerprintList, fingerprintNew, type FingerprintEntry } from "../../fingerprint";
 import type { ProfileMeta, ProfileForm } from "../model/types";
@@ -14,6 +15,7 @@ import {
   profileSetPin, profileSetFolder, profileBindProxy, profileImport,
   profileCreateFromTemplate, processList, processKill, launch, syncLaunch,
   folderDelete, cookiesExportToFile, cookiesImport,
+  profileExport, profileImportFile,
   batchLaunch, batchStop, type BatchLaunchOptions,
 } from "../model/api";
 import { defaultForm, fromStored, toStored } from "../model/form";
@@ -128,6 +130,13 @@ export type ProfileStore = {
   bulkDelete: () => Promise<void>;
   bulkExport: () => Promise<void>;
   bulkImport: () => Promise<void>;
+  /**
+   * Export the selection as portable `.fxprofile` archives (profile config +
+   * user-data + decrypted cookies). Picks one folder, one file per profile.
+   */
+  exportFxProfiles: () => Promise<void>;
+  /** Import `.fxprofile` archive files picked from disk (multi-select). */
+  importFxProfiles: () => Promise<void>;
 };
 
 export const useProfile = create<ProfileStore>((set, get) => ({
@@ -315,6 +324,8 @@ export const useProfile = create<ProfileStore>((set, get) => ({
       set({ expanded: null, draft: null });
       get().reload();
       storeBus.emit("profiles");
+      // First-run hand-off: only fires when the wizard armed this creation.
+      if (!draft.id) reportOnboardingProfileCreated(saved.id);
       toast.ok(draft.id ? "Profile saved" : `Created "${saved.name}"`);
     } catch (e) { toast.err(String(e)); }
   },
@@ -458,6 +469,8 @@ export const useProfile = create<ProfileStore>((set, get) => ({
       const meta = await profileCreateFromTemplate(tplId);
       set({ templatePickerOpen: false });
       get().reload();
+      // First-run hand-off: only fires when the wizard armed this creation.
+      reportOnboardingProfileCreated(meta.id);
       toast.ok(`Profile "${meta.name}" created`);
       // Auto-open the new profile in the editor.
       const stored = await profileGet(meta.id);
@@ -562,6 +575,48 @@ export const useProfile = create<ProfileStore>((set, get) => ({
       const n = await profileImport(arr);
       get().reload();
       toast.ok(`Imported ${n} profile${n === 1 ? "" : "s"}`);
+    } catch (e) { toast.err("Import failed: " + String(e)); }
+  },
+
+  // Export the selection as portable .fxprofile archives (config + user-data
+  // + decrypted cookies) into one user-picked folder.
+  exportFxProfiles: async () => {
+    const ids = [...get().selected];
+    if (ids.length === 0) { toast.err("Select at least one profile to export"); return; }
+    const dir = await open({ directory: true, title: "Where should the .fxprofile archives go?" });
+    if (typeof dir !== "string") return; // cancelled
+    let ok = 0;
+    const byId = new Map(get().profiles.map((p) => [p.id, p]));
+    for (const id of ids) {
+      const name = byId.get(id)?.name ?? id;
+      const safe = name.replace(/[^A-Za-z0-9_-]+/g, "_");
+      try {
+        await profileExport(id, `${dir}\\${safe}-${id}.fxprofile`);
+        ok++;
+      } catch (e) { toast.err(`Export ${name}: ${String(e)}`); }
+    }
+    toast.ok(`Exported ${ok} of ${ids.length} profiles`);
+    try { await openPath(dir); } catch {}
+  },
+
+  // Import .fxprofile archive files picked from disk.
+  importFxProfiles: async () => {
+    const picked = await open({
+      multiple: true,
+      title: "Select .fxprofile archives to import",
+      filters: [
+        { name: "Forxy profile archive", extensions: ["fxprofile"] },
+        { name: "All files", extensions: ["*"] },
+      ],
+    });
+    const arr = Array.isArray(picked) ? picked : picked ? [picked] : [];
+    const paths = arr.filter((x): x is string => typeof x === "string");
+    if (paths.length === 0) return; // cancelled
+    try {
+      const results = await profileImportFile(paths);
+      get().reload();
+      const n = results.length;
+      toast.ok(`Imported ${n} profile${n === 1 ? "" : "s"} from .fxprofile`);
     } catch (e) { toast.err("Import failed: " + String(e)); }
   },
 }));

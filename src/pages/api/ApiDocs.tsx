@@ -66,6 +66,10 @@ const PROFILE_ROWS = [
   { m: "POST", p: "/profiles/batch/stop", d: "Stop a batch of profiles by id." },
   { m: "GET", p: "/profiles/{id}/cookies", d: "Export the profile's cookies." },
   { m: "POST", p: "/profiles/{id}/cookies", d: "Import cookies into the profile." },
+  { m: "POST", p: "/profiles/export", d: "Pack one profile into a portable .fxprofile archive (config + user-data + decrypted cookies)." },
+  { m: "POST", p: "/profiles/import", d: "Import one or more .fxprofile archives (paths + optional name_hint); id collisions become fresh copies." },
+  { m: "POST", p: "/profiles/{id}/cookies/export", d: "Write the profile's cookies as a standard Netscape or JSON jar file (format=netscape|json)." },
+  { m: "POST", p: "/profiles/{id}/cookies/import", d: "Read a standard Netscape or JSON cookie file into the profile (format=netscape|json)." },
   { m: "GET", p: "/profiles/{id}/fingerprint/coherence", d: "Fingerprint consistency score and issues (static, plus live when the window is open)." },
   { m: "GET", p: "/running", d: "Profiles open right now — pid, cdp, uptime, robot state and proxy." },
 ];
@@ -106,6 +110,16 @@ const LIBRARY_ROWS = [
   { m: "POST", p: "/trash/{id}/restore", d: "Restore one." },
   { m: "DELETE", p: "/trash/{id}", d: "Delete it for good." },
   { m: "POST", p: "/webhooks/test", d: "Send a test webhook POST with a given config." },
+];
+
+const DATA_ROWS = [
+  { m: "POST", p: "/backup", d: "One-file whole-data backup (all profiles, user-data, cookies, fingerprints, launcher config) to a path." },
+  { m: "POST", p: "/backup/restore", d: "Restore from a backup file. Never overwrites local profiles or config — only missing ones are added." },
+  { m: "GET", p: "/backup/sync-dir", d: "The configured backup / sync directory (null = disabled)." },
+  { m: "PUT", p: "/backup/sync-dir", d: `Set (or clear, with JSON null) the sync directory. Body: {"path": "C:\\backups"}` },
+  { m: "GET", p: "/backup/sync-dir/scan", d: "List .fxprofile archives waiting in the sync dir (size + modified time)." },
+  { m: "POST", p: "/backup/sync-dir/export", d: "Export profiles into the sync dir; empty profile_ids = every profile." },
+  { m: "POST", p: "/backup/sync-dir/import", d: "Import every .fxprofile archive currently in the sync dir." },
 ];
 
 const CURL = `export API=http://127.0.0.1:40326
@@ -204,6 +218,13 @@ export function ApiDocs({ open, onClose }: { open: boolean; onClose: () => void 
         <Endpoints rows={PROJECT_ROWS} />
         <P>
           {t("A project groups batch profiles behind one shared HTTP disk cache: public CDN assets (chatgpt.com/cdn/assets JS/CSS) download once per shard and are reused across profiles. Creating a profile with project_id joins that project; project_id or project_name auto-creates the project when it does not exist (idempotent — resending the same id renews its TTL). Auto-created projects default to ttl_seconds = 1800 (30 min) and are deleted together with their cache when they stay unused past the TTL; 0 keeps them forever. Deleting a project is also available to Agents via the projects_delete tool.")}
+        </P>
+      </Section>
+
+      <Section title={t("Data assets & backup")}>
+        <Endpoints rows={DATA_ROWS} />
+        <P>
+          {t("A profile export (.fxprofile) carries the fingerprint config, kept user-data and a plaintext cookie snapshot, so it can move to another machine (cookies are re-encrypted on import there). A backup packs every profile plus the fingerprint library and launcher config into one file and restores without ever clobbering local state — same id/name means \"skip\". The sync directory is a folder where on-demand .fxprofile exports land and are imported from, which also serves as a poor-man's cross-machine transfer.")}
         </P>
       </Section>
 

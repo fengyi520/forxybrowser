@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import Badge from "../../shared/ui/Badge";
 import { Topbar } from "../../shared/ui/Topbar";
@@ -10,9 +10,7 @@ import { toast } from "../../shared/lib/toast";
 import {
   newProjectDraft,
   projectsCacheClear,
-  projectsCacheStats,
   useProjects,
-  type ProjectCacheStats,
   type ProjectHealthSnapshot,
   type ProjectStats,
 } from "../../entities/projects";
@@ -162,28 +160,14 @@ function ProjectCard({ project }: { project: ProjectStats }) {
 }
 
 /** 全局公共缓存：跨项目共享的白名单公开 CDN 静态资源缓存。任何 profile/
- *  项目首次下载过一次，之后所有 profile 直接命中（不触网），省流量大头。 */
+ *  项目首次下载过一次，之后所有 profile 直接命中（不触网），省流量大头。
+ *
+ *  计数取自 useProjects 的共享轮询（与项目列表同一个 timer），这里不再自己
+ *  起定时器 —— 原先两个独立的 3s interval 会把磁盘遍历做两遍。 */
 function GlobalCacheCard() {
   const t = useT();
-  const [stats, setStats] = useState<ProjectCacheStats | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const tick = async () => {
-      try {
-        const s = await projectsCacheStats();
-        if (!cancelled) setStats(s);
-      } catch {
-        // transient poll failure — keep the last known stats
-      }
-    };
-    void tick();
-    const handle = setInterval(tick, 3000);
-    return () => {
-      cancelled = true;
-      clearInterval(handle);
-    };
-  }, []);
+  const stats = useProjects((s) => s.cacheStats);
+  const reloadCacheStats = useProjects((s) => s.reloadCacheStats);
 
   const clearCache = async () => {
     const confirmed = await confirmModal({
@@ -194,6 +178,7 @@ function GlobalCacheCard() {
     if (confirmed !== true) return;
     try {
       await projectsCacheClear();
+      await reloadCacheStats();
       toast.ok(t("Global cache cleared"));
     } catch (e) {
       toast.err(String(e));
@@ -221,9 +206,9 @@ function GlobalCacheCard() {
         </Button>
       </div>
 
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
         <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
-          <div className="text-subheading-2xs text-text-soft-400">{t("Cache hits")}</div>
+          <div className="text-subheading-2xs text-text-soft-400">{t("Cache hits (this session)")}</div>
           <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-text-strong-950">{stats?.hits ?? 0}</div>
         </div>
         <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
@@ -231,10 +216,14 @@ function GlobalCacheCard() {
           <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-success-base">{hitRate}</div>
         </div>
         <div className="rounded-lg bg-success-alpha-10 px-3 py-2 ring-1 ring-inset ring-success-alpha-24">
-          <div className="text-subheading-2xs text-text-soft-400">{t("Traffic saved")}</div>
+          <div className="text-subheading-2xs text-text-soft-400">{t("Traffic saved (this session)")}</div>
           <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-success-base">
             {stats ? fmtSize(stats.saved_mb) : "—"}
           </div>
+        </div>
+        <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
+          <div className="text-subheading-2xs text-text-soft-400">{t("Assets stored")}</div>
+          <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-text-strong-950">{stats?.stored ?? 0}</div>
         </div>
         <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
           <div className="text-subheading-2xs text-text-soft-400">{t("Cache size")}</div>
@@ -243,6 +232,10 @@ function GlobalCacheCard() {
           </div>
         </div>
       </div>
+
+      <p className="m-0 text-paragraph-xs text-text-soft-400">
+        {t("Hits, hit rate and traffic saved are counted for the current app session only and reset on restart. Cache size is read from disk and always accurate.")}
+      </p>
 
       {stats && stats.whitelist_prefixes?.length > 0 && (
         <p className="m-0 text-paragraph-xs text-text-soft-400">
@@ -305,7 +298,7 @@ export function ProjectsPage() {
 
   return (
     <section className="flex flex-col">
-      <Topbar crumbs={["Workspace", "Projects"]} search="" onSearch={() => {}} />
+      <Topbar crumbs={["Workspace", "Projects"]} />
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Projects")}</h1>
         <Button variant="primary" mode="filled" size="small" leftIcon={<AddIcon className="size-4" />} onClick={() => setEditor(newProjectDraft())}>
