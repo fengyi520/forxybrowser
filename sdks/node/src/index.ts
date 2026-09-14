@@ -11,6 +11,7 @@ import { Browser, type LaunchOptions, type BrowserSession } from "./browser.js";
 import { randomizeHardware, randomizePlatformVersion } from "./randomize.js";
 import { parseProxy, probeUdp } from "./proxy.js";
 import { geoCheckVia, type GeoInfo } from "./geo.js";
+import { startChainBridge, type ChainBridge } from "./chain.js";
 
 export interface ShardXOptions {
   /** Where the engine, Widevine, and bundled fingerprint library live
@@ -32,6 +33,39 @@ export interface ProxyCheckResult {
   geo: GeoInfo;
   wouldEnableQuic: boolean;
   wouldSetWebrtc: "auto" | "tcp_only";
+}
+
+/** Per-hop result inside a `ChainCheckResult`. */
+export interface ChainHopCheck {
+  url: string;
+  udpMs: number | null;
+  /** null for relay hops of a cascade — only the exit hop is geo-probed. */
+  geo: GeoInfo | null;
+  wouldEnableQuic: boolean;
+  wouldSetWebrtc: "auto" | "tcp_only";
+}
+
+/** Outcome of `checkChain()` — mirrors the Python SDK's `check_chain`. */
+export interface ChainCheckResult {
+  /** One entry per hop, in order. */
+  hops: ChainHopCheck[];
+  /** Geo of the last hop (the exit); for a 1-hop chain this is hop1's geo. */
+  exitGeo: GeoInfo;
+  /** Loopback cascade URL when 2 hops, else null. */
+  bridgeUrl: string | null;
+  /** Live bridge when `keepBridge` was set, else null. */
+  bridge: ChainBridge | null;
+  /** Always null for a cascade (CONNECT-only: no UDP relay); hop1's RTT for 1 hop. */
+  udpMs: number | null;
+  wouldEnableQuic: boolean;
+  wouldSetWebrtc: "auto" | "tcp_only";
+}
+
+/** Outcome of `launchMany()`: launched sessions (input order) + failures. */
+export interface LaunchManyResult {
+  sessions: BrowserSession[];
+  /** [profile, error] pairs for profiles that failed to launch. */
+  failures: Array<[unknown, Error]>;
 }
 
 export class ShardX {
@@ -210,6 +244,169 @@ export class ShardX {
       wouldSetWebrtc: udpOk ? "auto" : "tcp_only",
     };
   }
+  /**
+   * Validate a 1- or 2-hop chained proxy — the SDK counterpart of the
+   * desktop launcher's chain.rs loopback cascade.
+   *
+   * - hop1Url only        — single hop, identical semantics to checkProxy().
+   * - hop1Url + hop2Url — starts a local SOCKS5 cascade bridge
+   *   (browser -> hop1 -> hop2 -> target), probes the *exit* geo through
+   *   the bridge, and reports the conservative policy the launcher applies
+   *   when a chain cannot relay UDP (QUIC off, WebRTC tcp_only).
+   *
+   * Set `keepBridge: true` to keep the loopback bridge alive so you can
+   * launch a profile through `bridgeUrl`; remember `bridge.close()`.
+   */
+  async checkChain(
+    hop1Url: string,
+    hop2Url?: string,
+    opts: { keepBridge?: boolean } = {},
+  ): Promise<ChainCheckResult> {
+    if (hop2Url == null) {
+      const r = await this.checkProxy(hop1Url);
+      return {
+        hops: [{
+          url: hop1Url, udpMs: r.udpMs, geo: r.geo,
+          wouldEnableQuic: r.wouldEnableQuic, wouldSetWebrtc: r.wouldSetWebrtc,
+        }],
+        exitGeo: r.geo,
+        bridgeUrl: null,
+        bridge: null,
+        udpMs: r.udpMs,
+        wouldEnableQuic: r.wouldEnableQuic,
+        wouldSetWebrtc: r.wouldSetWebrtc,
+      };
+    }
+    const hop1 = parseProxy(hop1Url);
+    const hop2 = parseProxy(hop2Url);
+    if (hop1.scheme !== "socks5" || hop2.scheme !== "socks5") {
+      throw new Error("checkChain cascade requires SOCKS5 hops");
+    }
+    // Probe hop1's UDP first — it does not depend on the bridge, and a bridge
+    // is only owned once it is actually listening.
+    const hop1Udp = await probeUdp(hop1);
+    const bridge = await startChainBridge(hop1, hop2);
+    let exitGeo: GeoInfo;
+    try {
+      exitGeo = await geoCheckVia({ scheme: "socks5", host: "127.0.0.1", port: bridge.port });
+    } catch (err) {
+      bridge.close();
+      throw err;
+    }
+    const hops: ChainHopCheck[] = [
+      {
+        url: hop1Url,
+        udpMs: hop1Udp,
+        geo: null, // relay hop — the exit geo comes from hop2
+        wouldEnableQuic: hop1Udp !== null,
+        wouldSetWebrtc: hop1Udp !== null ? "auto" : "tcp_only",
+      },
+      {
+        url: hop2Url,
+        udpMs: null, // bridges are CONNECT-only: no UDP relay
+        geo: exitGeo,
+        wouldEnableQuic: false,
+        wouldSetWebrtc: "tcp_only",
+      },
+    ];
+    if (opts.keepBridge) {
+      return {
+        hops, exitGeo,
+        bridgeUrl: bridge.loopbackUrl, bridge,
+        udpMs: null, wouldEnableQuic: false, wouldSetWebrtc: "tcp_only",
+      };
+    }
+    bridge.close();
+    return {
+      hops, exitGeo,
+      bridgeUrl: null, bridge: null,
+      udpMs: null, wouldEnableQuic: false, wouldSetWebrtc: "tcp_only",
+    };
+  }
+
+  /**
+   * Launch several profiles at once, staggering batch slots to avoid a CPU
+   * spike — mirrors the desktop batch-start endpoint (concurrency profiles
+   * per slot, staggerMs between slots).
+   *
+   * `profiles` is a list of Profile / config objects (see launch()); the
+   * remaining options (proxy, cdp, extraArgs, ...) are shared by every
+   * launch. One bad profile doesn't abort the rest: failures land in
+   * `LaunchManyResult.failures` as [profile, error] pairs.
+   */
+  async launchMany(
+    profiles: Iterable<Profile | Record<string, unknown>>,
+    opts: ShardXLaunchOptions & { concurrency?: number; staggerMs?: number } = {},
+  ): Promise<LaunchManyResult> {
+    const { concurrency = 2, staggerMs = 800, randomize = false, ...launchOpts } = opts;
+    if (concurrency < 1) throw new Error("concurrency must be >= 1");
+    if (staggerMs < 0) throw new Error("staggerMs must be >= 0");
+    const list = Array.from(profiles);
+    if (list.length === 0) return { sessions: [], failures: [] };
+
+    const results: Array<BrowserSession | null> = new Array(list.length).fill(null);
+    const failures: Array<[unknown, Error]> = [];
+    let next = 0;
+
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const i = next++;
+        if (i >= list.length) return;
+        const slot = Math.floor(i / concurrency);
+        if (slot > 0) await new Promise((r) => setTimeout(r, slot * staggerMs));
+        try {
+          results[i] = await this.launch(list[i], { ...launchOpts, randomize });
+        } catch (err) {
+          failures.push([list[i], err instanceof Error ? err : new Error(String(err))]);
+        }
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, list.length) }, () => worker()),
+    );
+    return {
+      sessions: results.filter((s): s is BrowserSession => s !== null),
+      failures,
+    };
+  }
+
+  /**
+   * Stop many sessions in parallel. Returns [stopped, errors].
+   *
+   * `BrowserSession.stop()` is idempotent (already-stopped sessions are
+   * skipped), so passing a `LaunchManyResult.sessions` back in is safe.
+   */
+  async stopMany(
+    sessions: Iterable<BrowserSession>,
+    opts: { concurrency?: number; timeoutMs?: number } = {},
+  ): Promise<[number, Array<[BrowserSession, Error]>]> {
+    const { concurrency = 4, timeoutMs = 5000 } = opts;
+    const list = Array.from(sessions);
+    if (list.length === 0) return [0, []];
+    const errors: Array<[BrowserSession, Error]> = [];
+    let stopped = 0;
+    let next = 0;
+
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const i = next++;
+        if (i >= list.length) return;
+        try {
+          await list[i].stop(timeoutMs);
+          stopped++;
+        } catch (err) {
+          errors.push([list[i], err instanceof Error ? err : new Error(String(err))]);
+        }
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(Math.max(1, concurrency), list.length) }, () => worker()),
+    );
+    return [stopped, errors];
+  }
+
 }
 
 export { Runtime, defaultCacheDir, PUB_BASE, CHROMIUM_VERSION, hostSpec } from "./runtime.js";
@@ -233,3 +430,5 @@ export type { ScreenStrategy } from "./screen.js";
 export { geoCheckVia } from "./geo.js";
 export type { GeoInfo, GeoProvider } from "./geo.js";
 export { hasAutoFields, resolveAutoFields } from "./autoResolve.js";
+export { SocksError, startChainBridge } from "./chain.js";
+export type { ChainBridge } from "./chain.js";

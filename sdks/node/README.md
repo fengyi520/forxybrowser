@@ -115,6 +115,44 @@ console.log(await sdk.checkProxy("socks5://user:pass@host:port"));
 // }
 ```
 
+## Chained proxies & batch launch
+
+Chained proxies (hop1 -> hop2) are the SDK-side counterpart of the desktop
+launcher's `chain.rs` loopback cascade: SOCKS5 has no "connect me to another
+proxy" verb, so the SDK runs a local bridge that fronts `127.0.0.1:<port>`
+and does the cascade itself. The engine only ever sees one local proxy.
+
+```ts
+const sdk = new ShardX();
+
+// 1-hop chain == checkProxy(); 2 hops start a local cascade bridge and
+// probe the *exit* geo through it.
+const chain = await sdk.checkChain(
+  "socks5://user:pass@hop1:1080",
+  "socks5://user:pass@hop2:1080",
+);
+console.log(chain.exitGeo.countryCode, chain.exitGeo.city); // exit country / city
+console.log(chain.wouldEnableQuic, chain.wouldSetWebrtc);
+// -> false 'tcp_only'  (bridges are CONNECT-only: no UDP relay)
+
+// Launch through the chain: engine sees socks5://127.0.0.1:<port>.
+const kept = await sdk.checkChain(hop1, hop2, { keepBridge: true });
+const { session, close } = await sdk.session(profile, { proxy: kept.bridgeUrl });
+await close();
+kept.bridge.close();
+
+// Batch launch: 2 at a time, 800 ms between slots. A failing profile lands
+// in res.failures instead of aborting the rest.
+const res = await sdk.launchMany([p1, p2, p3, p4], {
+  concurrency: 2,
+  staggerMs: 800,
+  proxy: "socks5://user:pass@hop1:1080",
+});
+const [stopped, errors] = await sdk.stopMany(res.sessions);
+```
+
+See `examples/chain-proxy.mjs` for a runnable walkthrough.
+
 ## Persistent profiles
 
 `listProfiles()` / `randomProfile()` hand back **library templates** — launch
