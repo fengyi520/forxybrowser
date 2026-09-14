@@ -111,7 +111,44 @@ print(sdk.check_proxy("socks5://user:pass@host:port"))
 # }
 ```
 
+## Chained proxies & batch launch
+
+Chained proxies (hop1 -> hop2) are the SDK-side counterpart of the desktop
+launcher's `chain.rs` loopback cascade: SOCKS5 has no "connect me to another
+proxy" verb, so the SDK runs a local bridge that fronts `127.0.0.1:<port>`
+and does the cascade itself. The engine only ever sees one local proxy.
+
+```python
+from shardx import ShardX
+
+sdk = ShardX()
+
+# 1-hop chain == check_proxy(); 2 hops start a local cascade bridge and
+# probe the *exit* geo through it.
+chain = sdk.check_chain("socks5://user:pass@hop1:1080",
+                        "socks5://user:pass@hop2:1080")
+geo = chain["exit_geo"]
+print(geo.country_code, geo.city)          # exit country / city
+print(chain["would_enable_quic"], chain["would_set_webrtc"])
+# -> False 'tcp_only'  (bridges are CONNECT-only: no UDP relay)
+
+# Launch through the chain: engine sees socks5://127.0.0.1:<port>.
+chain = sdk.check_chain(hop1, hop2, keep_bridge=True)
+sess = sdk.launch(profile, proxy=chain["bridge_url"])
+sess.stop()
+chain["bridge"].close()
+
+# Batch launch: 2 at a time, 800 ms between slots. A failing profile lands
+# in res.failures instead of aborting the rest.
+res = sdk.launch_many([p1, p2, p3, p4], concurrency=2, stagger_ms=800,
+                      proxy="socks5://user:pass@hop1:1080")
+stopped, errors = sdk.stop_many(res.sessions)
+```
+
+See `examples/chain_proxy.py` for a runnable walkthrough.
+
 ## Persistent profiles
+
 
 `list_profiles()` / `random_profile()` hand back **library templates** — launch
 one and it re-reads the same template every time. For a profile you can

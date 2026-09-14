@@ -31,7 +31,11 @@ from __future__ import annotations
 import json
 import random
 import shutil
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Optional, Union
 
 from contextlib import asynccontextmanager
@@ -49,9 +53,20 @@ from .host import (
 )
 from .profile import FingerprintLibrary, Profile
 from .proxy import ParsedProxy, parse_proxy, probe_udp
+from .chain import ChainBridge, SocksError, start_chain_bridge
 from .randomize import randomize_hardware, randomize_platform_version
 from .runtime import RUNTIME_DIR, Runtime, apply_engine_version
 from .screen import apply_screen_strategy, default_mode_for
+
+
+@dataclass
+class LaunchManyResult:
+    """Outcome of ShardX.launch_many: successfully launched sessions and
+    per-profile failures. sessions keeps input order; ailures pairs the
+    offending profile (or config) with the exception that aborted it."""
+
+    sessions: list["BrowserSession"]
+    failures: list[tuple[object, Exception]]
 
 
 class ShardX:
@@ -250,6 +265,171 @@ class ShardX:
             "would_set_webrtc": "auto" if udp_ok else "tcp_only",
         }
 
+    def check_chain(
+        self,
+        hop1_url: str,
+        hop2_url: Optional[str] = None,
+        *,
+        keep_bridge: bool = False,
+    ) -> dict:
+        """Validate a 1- or 2-hop chained proxy — the SDK counterpart of the
+        desktop launcher's chain.rs loopback cascade.
+
+        * hop1_url only        — single hop, identical semantics to
+                                   check_proxy.
+        * hop1_url + hop2_url — starts a local SOCKS5 cascade bridge
+          (browser -> hop1 -> hop2 -> target), probes the *exit* geo through
+          the bridge, and reports the conservative policy the launcher applies
+          when a chain cannot relay UDP (QUIC off, WebRTC 	cp_only).
+
+        Returns:
+          {
+            "hops": [ {url, udp_ms, geo, would_enable_quic, would_set_webrtc}, ... ],
+            "exit_geo": GeoInfo,          # geo of the last hop (the exit)
+            "bridge_url": str | None,     # loopback cascade URL when 2 hops
+            "bridge": ChainBridge | None, # running bridge when keep_bridge=True
+            "udp_ms": float | None,       # None for a cascade (no UDP relay)
+            "would_enable_quic": bool,
+            "would_set_webrtc": "auto" | "tcp_only",
+          }
+        """
+        if hop2_url is None:
+            r = self.check_proxy(hop1_url)
+            return {
+                "hops": [{"url": hop1_url, **r}],
+                "exit_geo": r["geo"],
+                "bridge_url": None,
+                "bridge": None,
+                "udp_ms": r["udp_ms"],
+                "would_enable_quic": r["would_enable_quic"],
+                "would_set_webrtc": r["would_set_webrtc"],
+            }
+        hop1 = parse_proxy(hop1_url)
+        hop2 = parse_proxy(hop2_url)
+        if not (hop1.is_socks5 and hop2.is_socks5):
+            raise ValueError("check_chain cascade requires SOCKS5 hops")
+        bridge = start_chain_bridge(hop1, hop2)
+        try:
+            via = ParsedProxy("socks5", "127.0.0.1", bridge.port, None, None)
+            exit_geo = geo_check_via(via)
+        except BaseException:
+            bridge.close()
+            raise
+        hop1_udp = probe_udp(hop1)
+        # Cascade bridges are CONNECT-only, so the exit hop never relays UDP:
+        # the policy is deliberately conservative (launcher's chain fallback).
+        hops = [
+            {
+                "url": hop1_url,
+                "udp_ms": hop1_udp,
+                "geo": None,
+                "would_enable_quic": hop1_udp is not None,
+                "would_set_webrtc": "auto" if hop1_udp is not None else "tcp_only",
+            },
+            {
+                "url": hop2_url,
+                "udp_ms": None,
+                "geo": exit_geo,
+                "would_enable_quic": False,
+                "would_set_webrtc": "tcp_only",
+            },
+        ]
+        if keep_bridge:
+            return {
+                "hops": hops,
+                "exit_geo": exit_geo,
+                "bridge_url": bridge.loopback_url,
+                "bridge": bridge,
+                "udp_ms": None,
+                "would_enable_quic": False,
+                "would_set_webrtc": "tcp_only",
+            }
+        bridge.close()
+        return {
+            "hops": hops,
+            "exit_geo": exit_geo,
+            "bridge_url": None,
+            "bridge": None,
+            "udp_ms": None,
+            "would_enable_quic": False,
+            "would_set_webrtc": "tcp_only",
+        }
+
+    def launch_many(
+        self,
+        profiles,
+        *,
+        concurrency: int = 2,
+        stagger_ms: int = 800,
+        randomize: bool = False,
+        **launch_kwargs,
+    ) -> LaunchManyResult:
+        """Launch several profiles at once, staggering batch slots to avoid a
+        CPU spike — mirrors the desktop batch-start endpoint (concurrency
+        profiles per slot, stagger_ms between slots).
+
+        profiles is a list of Profile / config dicts (see launch);
+        remaining kwargs (proxy, cdp, extra_args, …) are shared by every
+        launch. One bad profile doesn't abort the rest: failures land in
+        LaunchManyResult.failures as (profile, exception).
+        """
+        if concurrency < 1:
+            raise ValueError("concurrency must be >= 1")
+        if stagger_ms < 0:
+            raise ValueError("stagger_ms must be >= 0")
+        profiles = list(profiles)
+        if not profiles:
+            return LaunchManyResult(sessions=[], failures=[])
+        results: list[Optional[BrowserSession]] = [None] * len(profiles)
+        failures: list[tuple[object, Exception]] = []
+        lock = threading.Lock()
+
+        def _one(i: int, prof: object) -> None:
+            batch = i // concurrency
+            if batch:
+                time.sleep(batch * stagger_ms / 1000.0)
+            try:
+                results[i] = self.launch(prof, randomize=randomize, **launch_kwargs)
+            except Exception as e:  # per-profile failure, keep the batch going
+                with lock:
+                    failures.append((prof, e))
+
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            for i, prof in enumerate(profiles):
+                pool.submit(_one, i, prof)
+        return LaunchManyResult(
+            sessions=[s for s in results if s is not None],
+            failures=failures,
+        )
+
+    def stop_many(
+        self,
+        sessions,
+        *,
+        concurrency: int = 4,
+        timeout: float = 5.0,
+    ) -> tuple[int, list[tuple[BrowserSession, Exception]]]:
+        """Stop many sessions in parallel. Returns (stopped, errors).
+
+        BrowserSession.stop() is idempotent (already-stopped sessions are
+        skipped), so passing a LaunchManyResult.sessions back in is safe.
+        """
+        sessions = list(sessions)
+        errors: list[tuple[BrowserSession, Exception]] = []
+        lock = threading.Lock()
+
+        def _one(s: BrowserSession) -> None:
+            try:
+                s.stop(timeout=timeout)
+            except Exception as e:
+                with lock:
+                    errors.append((s, e))
+
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            for s in sessions:
+                pool.submit(_one, s)
+        return len(sessions) - len(errors), errors
+
 
 __all__ = [
     "ShardX",
@@ -261,6 +441,7 @@ __all__ = [
     "host_logical_cores", "host_ram_gb", "host_ram_bucket_gb", "host_screen_size",
     "apply_screen_strategy", "default_mode_for",
     "GeoInfo", "geo_check_via",
+    "ChainBridge", "start_chain_bridge", "SocksError", "LaunchManyResult",
     "has_auto_fields", "resolve_auto_fields",
 ]
-__version__ = "2.0.2"
+__version__ = "2.1.0"
