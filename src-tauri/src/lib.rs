@@ -3,11 +3,14 @@
 
 mod profile_icon;
 mod api_keys;
+mod backup;
 mod api;
 mod bookmarks;
 mod chain;
 mod cdp_min;
+mod captcha;
 pub mod coherence;
+mod cookie_formats;
 mod cookies;
 mod detect;
 mod extensions;
@@ -16,11 +19,13 @@ mod packet_capture;
 mod packet_replay;
 mod fingerprints;
 mod launch;
+mod log;
 mod mcp_setup;
 mod migrate;
 mod openai_api;
 mod process;
 mod profile;
+mod profile_pack;
 mod proxy;
 mod robot;
 mod scripts;
@@ -54,6 +59,12 @@ static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::
 
 pub fn app_handle() -> Option<&'static tauri::AppHandle> {
     APP_HANDLE.get()
+}
+
+/// 尽早初始化可观测性日志（stderr 重定向 + panic hook）。必须在任何
+/// eprintln!/Tauri 启动之前调用（bin "main" 的第一行）。
+pub fn init_logging() {
+    crate::log::init();
 }
 
 /// Launcher's own webview window (for monitor queries); None when headless.
@@ -99,7 +110,7 @@ fn mcp_install(app: tauri::AppHandle) -> Result<Value, String> {
     let dir = store::config_root().map_err(|e| e.to_string())?;
     let path = mcp_setup::install_builtin(&app, &dir).map_err(|e| e.to_string())?;
     let s = settings::ensure_secret().map_err(|e| e.to_string())?;
-    let token = api::long_lived_token(&s.api_secret)?;
+    let token = api::long_lived_token(&s.api_secret, s.api_token_ttl)?;
 
     // MCP clients want a plain path; a Windows one arrives with backslashes.
     let entry = path.join("index.js").display().to_string().replace('\\', "/");
@@ -1543,7 +1554,13 @@ async fn sync_launch(
     if members.len() >= 2 {
         sync_tabs::attach(&group, members);
     }
-    open_sync_panel(&app, &group);
+    // Building a webview window on a command/dispatch path deadlocks
+    // WebView2's controller init on Windows — the shell appears but never
+    // navigates (see agent_window_open). Build the panel on its own thread,
+    // as the WebviewWindowBuilder docs recommend.
+    let app2 = app.clone();
+    let group2 = group.clone();
+    std::thread::spawn(move || open_sync_panel(&app2, &group2));
     Ok(group)
 }
 
@@ -1680,7 +1697,9 @@ fn open_helper_panel(app: &tauri::AppHandle, profile: &str) {
 
 #[tauri::command]
 fn helper_show(app: tauri::AppHandle, profile: String) -> Result<(), String> {
-    open_helper_panel(&app, &profile);
+    // Same separate-thread requirement as the other runtime-built windows:
+    // building on the command path deadlocks WebView2's controller init.
+    std::thread::spawn(move || open_helper_panel(&app, &profile));
     Ok(())
 }
 
@@ -1710,6 +1729,107 @@ async fn helper_dismiss(app: tauri::AppHandle, profile: String) -> Result<(), St
 fn sync_close_panel(app: tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
     if let Some(w) = app.get_webview_window("sync-panel") {
+        let _ = w.close();
+    }
+    Ok(())
+}
+
+// ---- Floating tool windows (AI assistant, packet capture) ---- //
+
+/// Bring up (or re-focus) the AI assistant as a floating window.
+///
+/// Same bundle, addressed by hash — like the sync and helper panels, no
+/// separate vite entry point is needed. Sized to be usable as a real chat
+/// panel rather than a strip, and resizable because a conversation needs the
+/// room. `always_on_top` is left off: unlike the sync/helper strips, this one
+/// is where the user *works*, and a window that hides the browser they are
+/// asking about is worse than one they have to click back to.
+fn open_agent_window(app: &tauri::AppHandle) {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+    if let Some(w) = app.get_webview_window("agent-window") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    if let Err(e) = WebviewWindowBuilder::new(
+        app,
+        "agent-window",
+        WebviewUrl::App("index.html#/?panel=agent".into()),
+    )
+    .title("forxybrowser AI Assistant")
+    .inner_size(420.0, 660.0)
+    .min_inner_size(320.0, 420.0)
+    .resizable(true)
+    .skip_taskbar(false)
+    .build()
+    {
+        eprintln!("[launcher] agent window unavailable: {e}");
+    }
+}
+
+/// Bring up (or re-focus) the packet console as a floating window.
+///
+/// `always_on_top` here, unlike the agent window: capture is something you
+/// watch *while* driving the page you are capturing, so it has to stay
+/// visible when the browser takes focus. Sized wide — a packet list with
+/// method, URL, status and size does not read in a narrow column.
+fn open_packets_window(app: &tauri::AppHandle) {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+    if let Some(w) = app.get_webview_window("packets-window") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    if let Err(e) = WebviewWindowBuilder::new(
+        app,
+        "packets-window",
+        WebviewUrl::App("index.html#/?panel=packets".into()),
+    )
+    .title("forxybrowser Packet Console")
+    .inner_size(960.0, 620.0)
+    .min_inner_size(560.0, 360.0)
+    .resizable(true)
+    .always_on_top(true)
+    .skip_taskbar(false)
+    .build()
+    {
+        eprintln!("[launcher] packets window unavailable: {e}");
+    }
+}
+
+/// Windows: building a webview window on a command/dispatch path — sync
+/// command, async command, or dispatched back via `run_on_main_thread` —
+/// deadlocks WebView2's controller init: the window shell appears but never
+/// navigates (a blank black/white surface, no DOM, and it resists closing).
+/// Every runtime-built window in this app goes through `std::thread::spawn`,
+/// the remaining documented pattern (see WebviewWindowBuilder's known issues:
+/// "use async commands and separate threads when creating windows").
+#[tauri::command]
+fn agent_window_open(app: tauri::AppHandle) -> Result<(), String> {
+    std::thread::spawn(move || open_agent_window(&app));
+    Ok(())
+}
+
+#[tauri::command]
+fn packets_window_open(app: tauri::AppHandle) -> Result<(), String> {
+    std::thread::spawn(move || open_packets_window(&app));
+    Ok(())
+}
+
+/// Close a floating tool window by role. One command rather than one per
+/// window: the labels are an implementation detail of this module, and the
+/// front end only ever needs to say "close the thing I am".
+#[tauri::command]
+fn tool_window_close(app: tauri::AppHandle, window: String) -> Result<(), String> {
+    use tauri::Manager;
+    let label = match window.as_str() {
+        "agent" => "agent-window",
+        "packets" => "packets-window",
+        other => return Err(format!("unknown tool window: {other}")),
+    };
+    if let Some(w) = app.get_webview_window(label) {
         let _ = w.close();
     }
     Ok(())
@@ -1820,6 +1940,198 @@ async fn cookies_delete(
     Ok(removed.len())
 }
 
+// ---- Data assets: full-profile export/import, one-file backup, sync dir ----
+
+/// Export one profile to a `.fxprofile` archive at `path`.
+#[tauri::command]
+fn profile_export(profile_id: String, path: String) -> Result<profile_pack::ExportManifest, String> {
+    profile_pack::export_profile(&profile_id, std::path::Path::new(&path)).map_err(|e| format!("{e:#}"))
+}
+
+/// Import `.fxprofile` archives; returns one result per archive.
+#[tauri::command]
+fn profile_import_file(paths: Vec<String>, name_hint: Option<String>) -> Result<Vec<profile_pack::ImportResult>, String> {
+    let mut out = Vec::new();
+    let mut errs = Vec::new();
+    for p in &paths {
+        match profile_pack::import_profile(std::path::Path::new(p), name_hint.as_deref()) {
+            Ok(r) => out.push(r),
+            Err(e) => errs.push(format!("{p}: {e}")),
+        }
+    }
+    if out.is_empty() && !errs.is_empty() {
+        return Err(errs.join("; "));
+    }
+    crate::notify_store_changed("profiles");
+    Ok(out)
+}
+
+/// One-file whole-data backup to `path`.
+#[tauri::command]
+fn backup_create(path: String) -> Result<backup::BackupManifest, String> {
+    backup::backup_all(std::path::Path::new(&path)).map_err(|e| format!("{e:#}"))
+}
+
+/// Restore from a one-file backup created by `backup_create`.
+#[tauri::command]
+fn backup_restore(path: String) -> Result<backup::RestoreReport, String> {
+    backup::restore_backup(std::path::Path::new(&path)).map_err(|e| format!("{e:#}"))
+}
+
+/// Export cookies to a standard file: `format` = "netscape" | "json".
+#[tauri::command]
+fn cookies_export_standard(profile_id: String, path: String, format: String) -> Result<usize, String> {
+    let cookies = cookies::export(&profile_id).map_err(|e| e.to_string())?;
+    let body = match format.to_ascii_lowercase().as_str() {
+        "netscape" => cookie_formats::to_netscape(&cookies),
+        "json" | "jar" => cookie_formats::to_json_jar(&cookies),
+        other => return Err(format!("unknown format `{other}` (use netscape|json)")),
+    };
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    Ok(cookies.len())
+}
+
+/// Import cookies from a standard file: `format` = "netscape" | "json".
+#[tauri::command]
+fn cookies_import_standard(profile_id: String, path: String, format: String) -> Result<usize, String> {
+    let body = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let cookies = match format.to_ascii_lowercase().as_str() {
+        "netscape" => cookie_formats::from_netscape(&body),
+        "json" | "jar" => cookie_formats::from_json_jar(&body).map_err(|e| e.to_string())?,
+        other => return Err(format!("unknown format `{other}` (use netscape|json)")),
+    };
+    if is_profile_running(&profile_id) {
+        return Err("stop the profile before importing cookies".into());
+    }
+    let n = cookies::import(&profile_id, &cookies).map_err(|e| e.to_string())?;
+    let _ = cookies::account_save(&profile_id, &cookies);
+    Ok(n)
+}
+
+/// The configured backup / sync directory (None = disabled).
+#[tauri::command]
+fn sync_dir_get() -> Result<Option<String>, String> {
+    let s = settings::load().map_err(|e| e.to_string())?;
+    Ok(s.sync_backup_dir)
+}
+
+/// Set (or clear, when None) the backup / sync directory.
+#[tauri::command]
+fn sync_dir_set(path: Option<String>) -> Result<(), String> {
+    let mut s = settings::load().map_err(|e| e.to_string())?;
+    s.sync_backup_dir = path;
+    settings::save(&s).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+struct SyncArchiveInfo {
+    name: String,
+    path: String,
+    size_bytes: u64,
+    modified_ms: u64,
+}
+
+/// List `.fxprofile` archives waiting in the sync directory for import.
+#[tauri::command]
+fn sync_dir_scan() -> Result<Vec<SyncArchiveInfo>, String> {
+    let s = settings::load().map_err(|e| e.to_string())?;
+    let Some(dir) = s.sync_backup_dir else { return Ok(Vec::new()) };
+    let dir = std::path::PathBuf::from(&dir);
+    let mut out = Vec::new();
+    for p in profile_pack::list_archives(&dir).map_err(|e| e.to_string())? {
+        let md = std::fs::metadata(&p).map_err(|e| e.to_string())?;
+        let modified_ms = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        out.push(SyncArchiveInfo {
+            name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            path: p.display().to_string(),
+            size_bytes: md.len(),
+            modified_ms,
+        });
+    }
+    Ok(out)
+}
+
+/// Export one or more profiles into the configured sync directory as
+/// `.fxprofile` archives. Empty list = every profile. Returns manifests.
+#[tauri::command]
+fn backup_to_sync_dir(profile_ids: Vec<String>) -> Result<Vec<profile_pack::ExportManifest>, String> {
+    let s = settings::load().map_err(|e| e.to_string())?;
+    let dir = s
+        .sync_backup_dir
+        .ok_or_else(|| "no sync directory configured".to_string())?;
+    let dir = std::path::PathBuf::from(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let ids: Vec<String> = if profile_ids.is_empty() {
+        profile::list_all().map_err(|e| e.to_string())?.into_iter().map(|p| p.id).collect()
+    } else {
+        profile_ids
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        let name = profile::load_raw(&id)
+            .ok()
+            .and_then(|p| p.config.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| id.clone());
+        let safe_name: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let dest = dir.join(format!("{safe_name}-{id}.{}", profile_pack::PACKAGE_EXT));
+        match profile_pack::export_profile(&id, &dest) {
+            Ok(m) => out.push(m),
+            Err(e) => return Err(format!("{id}: {e}")),
+        }
+    }
+    Ok(out)
+}
+
+/// Import every archive currently in the sync directory; returns results.
+#[tauri::command]
+fn sync_dir_import() -> Result<Vec<profile_pack::ImportResult>, String> {
+    let s = settings::load().map_err(|e| e.to_string())?;
+    let dir = s
+        .sync_backup_dir
+        .ok_or_else(|| "no sync directory configured".to_string())?;
+    let paths = profile_pack::list_archives(std::path::Path::new(&dir)).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for p in paths {
+        match profile_pack::import_profile(&p, None) {
+            Ok(r) => out.push(r),
+            Err(e) => out.push(profile_pack::ImportResult {
+                // Skip failures loudly but keep going.
+                profile: profile::ProfileMeta {
+                    id: String::new(),
+                    name: format!("failed: {e}"),
+                    notes: String::new(),
+                    proxy_id: None,
+                    engine_id: None,
+                    last_launched_at: None,
+                    created_at: None,
+                    pinned: false,
+                    folder: String::new(),
+                    total_runtime_ms: 0,
+                    color: None,
+                    extensions: Vec::new(),
+                    quick_code: None,
+                    network: None,
+                    network_proxy: None,
+                    save_data: None,
+                    project_id: None,
+                },
+                re_ided: false,
+                cookie_count: 0,
+                file_count: 0,
+            }),
+        }
+    }
+    crate::notify_store_changed("profiles");
+    Ok(out)
+}
 // ---- Cookies robot ----
 
 #[tauri::command]
@@ -2087,6 +2399,17 @@ fn settings_save(mut value: settings::Settings) -> Result<(), String> {
             if gw.api_key.is_empty() {
                 if let Some(cur_gw) = cur.ai_gateway.as_ref() {
                     gw.api_key = cur_gw.api_key.clone();
+                }
+            }
+        }
+        // Same contract for the SMS centre key: the form is the only place it
+        // is entered, it round-trips masked, and an empty box means "keep".
+        // Without this an empty field (or any auto-save while it is empty)
+        // would erase the stored 5sim key.
+        if let Some(sms) = value.sms_prefs.as_mut() {
+            if sms.api_key.is_empty() {
+                if let Some(cur_sms) = cur.sms_prefs.as_ref() {
+                    sms.api_key = cur_sms.api_key.clone();
                 }
             }
         }
@@ -2438,12 +2761,13 @@ fn replay_export_code(template_id: String, lang: String) -> Result<String, Strin
 #[tauri::command]
 fn api_info() -> Result<Value, String> {
     let s = settings::ensure_secret().map_err(|e| e.to_string())?;
-    let token = api::long_lived_token(&s.api_secret)?;
+    let token = api::long_lived_token(&s.api_secret, s.api_token_ttl)?;
     Ok(serde_json::json!({
         "enabled": s.api_enabled,
         "port": s.api_port,
         "base_url": format!("http://127.0.0.1:{}", s.api_port),
         "token": token,
+        "ttl_days": ((s.api_token_ttl + 86_399) / 86_400).max(1),
     }))
 }
 
@@ -2458,12 +2782,13 @@ fn api_regenerate_token() -> Result<Value, String> {
     );
     settings::save(&s).map_err(|e| e.to_string())?;
     api::set_secret(&s.api_secret);
-    let token = api::long_lived_token(&s.api_secret)?;
+    let token = api::long_lived_token(&s.api_secret, s.api_token_ttl)?;
     Ok(serde_json::json!({
         "enabled": s.api_enabled,
         "port": s.api_port,
         "base_url": format!("http://127.0.0.1:{}", s.api_port),
         "token": token,
+        "ttl_days": ((s.api_token_ttl + 86_399) / 86_400).max(1),
     }))
 }
 // ---- API Key 管理 (long-lived scoped keys) ----
@@ -2674,6 +2999,38 @@ fn sms_delete(id: String) -> Result<(), String> {
     sms::delete(&id).map_err(|e| e.to_string())?;
     crate::notify_store_changed("sms");
     Ok(())
+}
+
+// ---- Captcha pipeline (验证码闭环 · 打码平台) ----
+
+#[tauri::command]
+fn captcha_providers() -> Result<Vec<captcha::ProviderInfo>, String> {
+    Ok(captcha::provider_infos())
+}
+
+#[tauri::command]
+fn captcha_prefs_get() -> Result<captcha::CaptchaPrefsView, String> {
+    captcha::prefs_view().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn captcha_prefs_set(
+    input: captcha::CaptchaPrefsInput,
+) -> Result<captcha::CaptchaPrefsView, String> {
+    captcha::update_prefs(input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn captcha_solve(task: captcha::CaptchaTask) -> Result<captcha::CaptchaResult, String> {
+    captcha::solve(&task).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn captcha_test(
+    provider_id: String,
+    task: captcha::CaptchaTask,
+) -> Result<captcha::CaptchaResult, String> {
+    captcha::test(&provider_id, &task).await.map_err(|e| e.to_string())
 }
 
 // ---- Automation scripts (自动化脚本引擎) ----
@@ -3133,6 +3490,9 @@ pub fn run() {
             sync_stop,
             sync_set_excluded,
             sync_close_panel,
+            agent_window_open,
+            packets_window_open,
+            tool_window_close,
             helper_profiles,
             helper_fields,
             helper_fill,
@@ -3260,6 +3620,17 @@ pub fn run() {
             cookies_list,
             cookies_save_runtime,
             cookies_delete,
+            cookies_export_standard,
+            cookies_import_standard,
+            profile_export,
+            profile_import_file,
+            backup_create,
+            backup_restore,
+            sync_dir_get,
+            sync_dir_set,
+            sync_dir_scan,
+            sync_dir_import,
+            backup_to_sync_dir,
             robot_config_get,
             schedules_list,
             schedule_save,
@@ -3343,9 +3714,18 @@ pub fn run() {
             sms_cancel,
             sms_history,
             sms_countries,
+            captcha_providers,
+            captcha_prefs_get,
+            captcha_prefs_set,
+            captcha_solve,
+            captcha_test,
     sms_delete,
+            log::frontend_error,
+            log::export_diagnostics,
         ])
         .setup(|app| {
+            // Observable logging: idempotent, also triggered from bin main.
+            crate::log::init();
             let _ = APP_HANDLE.set(app.handle().clone());
 
             // Carry over anything left in the pre-rebrand config dir before a
