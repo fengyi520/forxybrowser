@@ -13,6 +13,7 @@ vite.config.ts.timestamp-*.mjs
 
 # 编译/构建日志与类型检查输出
 _build.log
+_build.old-*.log
 tsc-out.txt
 
 # 品牌图标备份（回滚用，不入库）
