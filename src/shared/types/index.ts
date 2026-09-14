@@ -1,6 +1,7 @@
 export type Theme = "dark" | "light";
 export type Section =
   | "browsers"
+  | "runtime"
   | "agent"
   | "accounts"
   | "proxies"

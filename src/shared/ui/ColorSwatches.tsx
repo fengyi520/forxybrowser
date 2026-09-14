@@ -3,8 +3,8 @@ import { cn } from "@proxyshard/shardx-ui-kit";
 /** Profile accent: the window icon and the omnibox pill. "" = derive from the
  *  name, which is what the browser does on its own. */
 export const PROFILE_COLORS = [
-  "#2FCB80", "#12B76A", "#0BA5EC", "#3B82F6", "#724FFF", "#9E5BFF",
-  "#E040C8", "#EC4899", "#F04438", "#F97316", "#EAB308", "#84CC16",
+  "#18C0A8", "#12B76A", "#0090F0", "#3B82F6", "#724FFF", "#9E5BFF",
+  "#E040C8", "#EC4899", "#F00000", "#F97316", "#EAB308", "#60C018",
 ];
 
 export function ColorSwatches({

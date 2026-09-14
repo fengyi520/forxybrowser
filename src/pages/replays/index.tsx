@@ -168,6 +168,9 @@ function TemplateEditor({
           body: initial.body,
           vars: initial.vars,
           params_js: initial.params_js,
+          captcha_kind: initial.captcha_kind,
+          captcha_site_key: initial.captcha_site_key,
+          captcha_page_url: initial.captcha_page_url,
           captcha_js: initial.captcha_js,
           expect_status: initial.expect_status,
           expect_contains: initial.expect_contains,
@@ -346,6 +349,54 @@ function TemplateEditor({
             <p className="m-0 flex items-start gap-1 text-paragraph-xs text-text-soft-400">
               <InfoIcon className="mt-0.5 size-3 shrink-0" />
               页面上下文 JS，重放前执行；返回对象并入变量池。
+            </p>
+          </div>
+        </div>
+
+        <div className="grid gap-3 lg:grid-cols-2">
+          <div className="flex flex-col gap-3">
+            <Select
+              label="验证码管线类型（打码平台 M0）"
+              size="small"
+              isSearchable={false}
+              value={draft.captcha_kind || "none"}
+              onChange={(v) => set({ captcha_kind: v || "" })}
+              options={[
+                { value: "none", label: "不处理" },
+                { value: "recaptchav2", label: "reCAPTCHA v2" },
+                { value: "recaptchav3", label: "reCAPTCHA v3" },
+                { value: "hcaptcha", label: "hCaptcha" },
+                { value: "turnstile", label: "Cloudflare Turnstile" },
+                { value: "text", label: "图形字符码（需 captcha_js）" },
+                { value: "slider", label: "滑块（M1 行为型）" },
+                { value: "click", label: "点选（M1 行为型）" },
+              ]}
+            />
+            <p className="m-0 flex items-start gap-1 text-paragraph-xs text-text-soft-400">
+              <InfoIcon className="mt-0.5 size-3 shrink-0" />
+              token 类（reCAPTCHA/Turnstile）走内置打码平台管线，结果写入 {"{{captcha}}"}；图形码/滑块/点选请在 captcha_js 自行接平台。
+            </p>
+          </div>
+          <div className="flex flex-col gap-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Input
+                label="Site Key"
+                inputSize="small"
+                placeholder="6Lcxxxxx"
+                value={draft.captcha_site_key}
+                onChange={(e) => set({ captcha_site_key: e.target.value })}
+              />
+              <Input
+                label="页面 URL"
+                inputSize="small"
+                placeholder="https://example.com/login"
+                value={draft.captcha_page_url}
+                onChange={(e) => set({ captcha_page_url: e.target.value })}
+              />
+            </div>
+            <p className="m-0 flex items-start gap-1 text-paragraph-xs text-text-soft-400">
+              <InfoIcon className="mt-0.5 size-3 shrink-0" />
+              输出：{"{{captcha}}"} 值 + {"{{captcha_source}}"} 来源 + {"{{captcha_record_id}}"}。API key 在「设置 → 打码平台」里配置（vault 加密）。
             </p>
           </div>
         </div>

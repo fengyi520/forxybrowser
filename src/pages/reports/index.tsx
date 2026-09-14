@@ -255,7 +255,7 @@ export function ReportsPage() {
 
   return (
     <section className="flex flex-col">
-      <Topbar crumbs={["System", "Reports"]} search="" onSearch={() => {}} />
+      <Topbar crumbs={["System", "Reports"]} />
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Reports")}</h1>
       </div>

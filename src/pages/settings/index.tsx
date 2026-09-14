@@ -20,7 +20,6 @@ import {
 } from "../../entities/settings";
 import { DataRootCard } from "../../features/manage-profiles/ui/DataRootCard";
 import { AgentDocsCard } from "../../features/agent-docs/ui/AgentDocsCard";
-import { ApiKeysCard } from "../../features/api-keys";
 import { useT } from "../../shared/i18n";
 import { useLang, type Lang } from "../../shared/i18n/store";
 
@@ -44,7 +43,7 @@ function VersionCard() {
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex flex-col">
         <span className="text-label-xs text-text-strong-950">
-          {info ? `forxybrowser v${info.current}` : "forxybrowser v\u2026"}
+          {info ? `Forxy v${info.current}` : "Forxy v\u2026"}
         </span>
         <span className="text-paragraph-xs text-text-soft-400">
           {info === null
@@ -82,10 +81,35 @@ function VersionCard() {
   );
 }
 
+/// The settings page is long enough that one flat scroll stops being
+/// navigable, so the cards are grouped under a few categories and only one
+/// category renders at a time. The category is local state on purpose: it is
+/// a view detail of this page, and putting it in the nav store would let a
+/// sidebar click land the user *inside* a category they did not pick.
+type SettingsCategory =
+  | "general"
+  | "network"
+  | "agent"
+  | "accounts"
+  | "environment"
+  | "storage"
+  | "system";
+
+const SETTINGS_CATEGORIES: { id: SettingsCategory; label: string }[] = [
+  { id: "general", label: "General" },
+  { id: "network", label: "Network" },
+  { id: "agent", label: "AI Assistant" },
+  { id: "accounts", label: "Accounts & ops" },
+  { id: "environment", label: "Environment" },
+  { id: "storage", label: "Storage & backup" },
+  { id: "system", label: "System" },
+];
+
 export function SettingsPage() {
   const t = useT();
   const lang = useLang((s) => s.lang);
   const setLang = useLang((s) => s.setLang);
+  const [cat, setCat] = useState<SettingsCategory>("general");
   const [s, setS] = useState<Settings>({
     browser_path: null,
     theme: "dark",
@@ -180,52 +204,88 @@ export function SettingsPage() {
       },
     });
 
-  // Auto-save for the Network card. The launcher reads settings from disk on
+  // Auto-save for the whole page. The launcher reads settings from disk on
   // every window launch, so writing on change is all it takes for a new window
-  // to use the new connection — no Save click, no app restart. A window that
-  // is already open cannot swap its proxy: the engine takes it as a launch
-  // flag, which is why the card says so in plain words.
-  const netLoaded = useRef(false);
-  const netTimer = useRef<number | undefined>(undefined);
-  const [netSaving, setNetSaving] = useState(false);
+  // to pick up the new values — no Save click, no app restart. (A window that
+  // is already open cannot swap its network: the engine takes the proxy as a
+  // launch flag, which is why that card says so in plain words.)
+  //
+  // The three secret fields are deliberately left out of the change signal.
+  // They are typed character by character, and firing on a half-typed key
+  // would persist the partial value. The backend keeps the stored secret when
+  // the incoming one is empty, so an auto-save triggered by some *other*
+  // field cannot wipe a key either — it just carries the empty string and the
+  // backend substitutes the saved one.
+  const loaded = useRef(false);
+  const saveTimer = useRef<number | undefined>(undefined);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
 
   useEffect(() => {
     settingsGet().then((v) => {
       setS(v);
       // Let the resulting render settle before enabling auto-save, so the
       // values just read back are not written straight out again.
-      requestAnimationFrame(() => { netLoaded.current = true; });
+      requestAnimationFrame(() => { loaded.current = true; });
     });
     refreshApi();
     systemProxyDetect().then(setSysProxy).catch(() => {});
   }, []);
 
-  const netSig = JSON.stringify([s.network_mode, s.network_proxy]);
+  const changeSig = JSON.stringify([
+    s.browser_path, s.theme, s.language, s.geo_checker, s.screen_resolution_mode,
+    s.network_mode, s.network_proxy, s.helper_enabled, s.helper_triggers, s.extra_args,
+    s.api_enabled, s.api_port, s.api_log_enabled, s.first_screen_enabled,
+    s.camera_enabled, s.ai_gateway, s.agent_prefs, s.report_schedule,
+    // webhook and sms carry a secret, so compare them without it
+    { ...s.webhook, secret: undefined, serverchan_key: undefined, pushplus_token: undefined },
+    { ...s.sms_prefs, api_key: undefined },
+  ]);
   useEffect(() => {
-    if (!netLoaded.current) return;
-    setNetSaving(true);
-    window.clearTimeout(netTimer.current);
-    netTimer.current = window.setTimeout(() => {
+    if (!loaded.current) return;
+    setSaveState("saving");
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => {
       settingsSave(s)
-        .then(() => setNetSaving(false))
-        .catch(() => setNetSaving(false));
+        .then(() => {
+          setSaveState("saved");
+          refreshApi();
+        })
+        .catch(() => setSaveState("error"));
     }, 400);
-    return () => window.clearTimeout(netTimer.current);
-    // `s` is read inside the timer; the change signal is the network fields.
+    return () => window.clearTimeout(saveTimer.current);
+    // `s` is read inside the timer; the change signal is the serialised fields.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [netSig]);
+  }, [changeSig]);
 
-  const save = async () => {
-    try { await settingsSave(s); toast.ok(t("Settings saved")); }
-    catch (e) { toast.err(String(e)); }
-  };
   return (
-    <section className="flex flex-col">
-      <Topbar crumbs={["System", "Settings"]} search="" onSearch={() => {}} />
+    <section className="flex min-h-0 flex-col">
+      <Topbar crumbs={["System", "Settings"]} />
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Settings")}</h1>
       </div>
 
+      <div className="flex min-h-0 flex-1 gap-4">
+        {/* Category rail. Local to this page — see SETTINGS_CATEGORIES. */}
+        <nav className="flex w-[184px] shrink-0 flex-col gap-1">
+          {SETTINGS_CATEGORIES.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => setCat(c.id)}
+              className={`cursor-pointer rounded-lg border-0 px-2.5 py-[7px] text-left text-label-xs transition-colors ${
+                cat === c.id
+                  ? "bg-primary-alpha-10 text-primary-base"
+                  : "bg-transparent text-text-sub-600 hover:bg-bg-weak-50 hover:text-text-strong-950"
+              }`}
+            >
+              {t(c.label)}
+            </button>
+          ))}
+        </nav>
+
+        <div className="min-w-0 flex-1">
+          {cat === "general" && (
+            <>
       <SettingsCard title={t("Language settings")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
           {t("Switch the interface language. Applies immediately.")}
@@ -245,7 +305,11 @@ export function SettingsPage() {
           ]}
         />
       </SettingsCard>
+            </>
+          )}
 
+          {cat === "network" && (
+            <>
       <SettingsCard title={t("Network settings")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
           {t("The prepend (upstream) proxy for windows that have no proxy of their own. A proxy bound to a profile always wins over this.")}
@@ -395,13 +459,32 @@ export function SettingsPage() {
             </div>
           )}
           <p className="m-0 text-paragraph-xs text-text-soft-400">
-            {netSaving
-              ? t("Saving…")
-              : t("Saved automatically. New windows use it right away; a window that is already open keeps its connection until you reopen it.")}
+            {t("Saved automatically. New windows use it right away; a window that is already open keeps its connection until you reopen it.")}
           </p>
         </div>
       </SettingsCard>
+      <SettingsCard title={t("Proxy geo checker")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("Which free public IP-geo service to hit when you press the proxy Test button. All three are no-key, rate-limited.")}
+        </p>
+        <Select
+          label={t("Provider")}
+          size="small"
+          value={s.geo_checker ?? "ip-api.com"}
+          onChange={(v) => setS({ ...s, geo_checker: v })}
+          options={[
+            { value: "ip-api.com", label: "ip-api.com (45 req/min, HTTP)" },
+            { value: "ipapi.co", label: "ipapi.co (1k/day, HTTPS)" },
+            { value: "ipwho.is", label: "ipwho.is (10k/month, HTTPS)" },
+            { value: "ippure", label: "IPPure (my.ippure.com, HTTPS)" },
+          ]}
+        />
+      </SettingsCard>
+            </>
+          )}
 
+          {cat === "agent" && (
+            <>
       <SettingsCard title={t("AI gateway (OpenAI protocol)")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
           {t("Serves an OpenAI-compatible /v1/chat/completions whose built-in tools manage profiles and drive a CDP browser. Point any OpenAI-protocol client at this app — the gateway runs the tool loop server-side. The upstream is any chat-completions provider, e.g. your existing relay.")}
@@ -496,8 +579,6 @@ export function SettingsPage() {
         </div>
       </SettingsCard>
 
-      <ApiKeysCard />
-
       <SettingsCard title={t("AI Assistant preferences")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
           {t("Baked into the Agent's system prompt and confirmation flow: reply language, how detailed answers are, whether state-changing tools ask before they run, memory, and proactive alerts. The Agent page uses these settings immediately.")}
@@ -551,8 +632,11 @@ export function SettingsPage() {
       <SettingsCard title={t("Agent documentation index")}>
         <AgentDocsCard />
       </SettingsCard>
+            </>
+          )}
 
-
+          {cat === "accounts" && (
+            <>
       <SettingsCard title={t("Weekly report schedule")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
           {t("The launcher auto-generates and pushes the weekly 养号 report at the chosen weekday/time. The first tick at or after that time fires once per ISO week; app restarts re-arm it.")}
@@ -593,34 +677,6 @@ export function SettingsPage() {
             </div>
           )}
         </div>
-      </SettingsCard>
-      <SettingsCard title={t("Proxy geo checker")}>
-        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
-          {t("Which free public IP-geo service to hit when you press the proxy Test button. All three are no-key, rate-limited.")}
-        </p>
-        <Select
-          label={t("Provider")}
-          size="small"
-          value={s.geo_checker ?? "ip-api.com"}
-          onChange={(v) => setS({ ...s, geo_checker: v })}
-          options={[
-            { value: "ip-api.com", label: "ip-api.com (45 req/min, HTTP)" },
-            { value: "ipapi.co", label: "ipapi.co (1k/day, HTTPS)" },
-            { value: "ipwho.is", label: "ipwho.is (10k/month, HTTPS)" },
-            { value: "ippure", label: "IPPure (my.ippure.com, HTTPS)" },
-          ]}
-        />
-      </SettingsCard>
-
-      <SettingsCard title={t("API request logging")}>
-        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
-          {t("Writes every local API request as a JSONL line under the config folder (api_logs). Keep it on while you debug automations: a failed call leaves a line with the exact method, route, status and error, and you can replay the sequence later.")}
-        </p>
-        <Switch
-          label={t("Log API requests")}
-          checked={s.api_log_enabled ?? true}
-          onChange={(checked) => setS({ ...s, api_log_enabled: checked })}
-        />
       </SettingsCard>
 
       <SettingsCard title={t("SMS center (verification codes)")}>
@@ -666,14 +722,9 @@ export function SettingsPage() {
               onChange={(e) => setSmsPrefs({ expiry_secs: Number(e.target.value) || 600 })}
             />
           </div>
-          <div className="flex items-center gap-2">
-            <Button size="small" mode="filled" variant="primary" onClick={() => void save()}>
-              {t("Save settings")}
-            </Button>
-            <span className="text-label-xs text-text-soft-400">
-              {t("Takes effect immediately; the SMS center re-reads prefs on every request.")}
-            </span>
-          </div>
+          <p className="m-0 text-paragraph-xs text-text-soft-400">
+            {t("Saved automatically. Takes effect immediately — the SMS center re-reads prefs on every request.")}
+          </p>
         </div>
       </SettingsCard>
 
@@ -850,7 +901,11 @@ export function SettingsPage() {
           )}
         </div>
       </SettingsCard>
+            </>
+          )}
 
+          {cat === "environment" && (
+            <>
       <SettingsCard title={t("Startup first screen")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
           {t("When a profile window opens, show a dashboard first: software name and version, the active network environment, exit IP/geo, host system and the bound account cookies (domains and counts only). Close it or press the button to start browsing. Off lets windows restore their previous session directly.")}
@@ -941,10 +996,6 @@ export function SettingsPage() {
         />
       </SettingsCard>
 
-      <SettingsCard title={t("Profile data location")}>
-        <DataRootCard />
-      </SettingsCard>
-
       <SettingsCard title={t("Extra launch arguments")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
           {t("Appended to every profile launch, one per line or space-separated. They go on last, so a switch repeated here is the one the engine sees — which is also how you get to undo one of the launcher's own. Quote a value with spaces.")}
@@ -959,21 +1010,53 @@ export function SettingsPage() {
           placeholder={"--disable-background-timer-throttling\n--window-size=1280,800"}
         />
       </SettingsCard>
+            </>
+          )}
+
+          {cat === "storage" && (
+            <>
+      <SettingsCard title={t("Profile data location")}>
+        <DataRootCard />
+      </SettingsCard>
+            </>
+          )}
+
+          {cat === "system" && (
+            <>
+      <SettingsCard title={t("API request logging")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("Writes every local API request as a JSONL line under the config folder (api_logs). Keep it on while you debug automations: a failed call leaves a line with the exact method, route, status and error, and you can replay the sequence later.")}
+        </p>
+        <Switch
+          label={t("Log API requests")}
+          checked={s.api_log_enabled ?? true}
+          onChange={(checked) => setS({ ...s, api_log_enabled: checked })}
+        />
+      </SettingsCard>
 
       <SettingsCard title={t("Version & updates")}>
         <VersionCard />
       </SettingsCard>
+            </>
+          )}
 
-      <div className="mt-3.5">
-        <Button
-          variant="primary"
-          mode="filled"
-          size="small"
-      //    leftIcon={<ShardMini />}
-          onClick={async () => { await save(); refreshApi(); }}
-        >
-          {t("Save settings")}
-        </Button>
+          <div className="mt-3.5 flex items-center gap-2">
+            {/* Whole-page auto-save: there is no Save button to forget to
+                press, so the status line is the only feedback the user gets.
+                It stays quiet when idle and while a save is pending. */}
+            {saveState === "saving" && (
+              <span className="text-label-xs text-text-soft-400">{t("Saving…")}</span>
+            )}
+            {saveState === "saved" && (
+              <span className="text-label-xs text-text-soft-400">{t("All changes saved")}</span>
+            )}
+            {saveState === "error" && (
+              <span className="text-label-xs text-error-base">
+                {t("Could not save settings — retrying on the next change.")}
+              </span>
+            )}
+          </div>
+        </div>
       </div>
     </section>
   );

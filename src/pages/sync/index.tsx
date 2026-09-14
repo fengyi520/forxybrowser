@@ -145,7 +145,7 @@ export function SyncPage() {
 
   return (
     <section className="flex flex-col">
-      <Topbar crumbs={["Workspace", "Window sync"]} search="" onSearch={() => {}} />
+      <Topbar crumbs={["Workspace", "Window sync"]} />
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <div className="flex min-w-0 flex-1 flex-col gap-3.5">
           <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Window sync")}</h1>

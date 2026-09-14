@@ -39,7 +39,12 @@ const markdownComponents: Components = {
         rel="noreferrer noopener"
         onClick={(e) => {
           e.preventDefault();
-          if (href) void openUrl(href);
+          // Only hand http(s) links to the OS opener; anything else (file:,
+          // javascript:, data:, custom schemes) stays inert so untrusted
+          // Markdown from AI replies can never trigger a local app/path open.
+          if (href && (href.startsWith("http://") || href.startsWith("https://"))) {
+            void openUrl(href);
+          }
         }}
       >
         {children}

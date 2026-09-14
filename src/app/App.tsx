@@ -1,15 +1,19 @@
-import { useEffect } from "react";
+import { Component, type ErrorInfo, type ReactNode, useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { TitleBar } from "../widgets/TitleBar/TitleBar";
 import { Sidebar } from "../widgets/Sidebar/Sidebar";
 import { FirstRunGate } from "../widgets/FirstRunGate/FirstRunGate";
+import { OnboardingGate } from "../widgets/Onboarding/OnboardingGate";
 import { ToastHost } from "../widgets/ToastHost/ToastHost";
+import { CommandPalette } from "../widgets/CommandPalette/CommandPalette";
 import { ConfirmHost } from "../widgets/ConfirmHost/ConfirmHost";
 import { HelperWatcher } from "../widgets/HelperWatcher";
 import { AgentPage } from "../pages/agent";
 import { useAgent } from "../entities/agent";
 import { useConfirmStore } from "../shared/model/confirm";
-import { useT } from "../shared/i18n";
+import { translate, useT } from "../shared/i18n";
 import { BrowsersPage } from "../pages/browsers";
+import { RuntimePage } from "../pages/runtime";
 import { AccountsPage } from "../pages/accounts";
 import { ScriptsPage } from "../pages/scripts";
 import { ProxiesPage } from "../pages/proxies";
@@ -41,12 +45,29 @@ export function App() {
 
   useEffect(() => { void trackSection(section); }, [section]);
   useEffect(() => { void initLang(); }, []);
+  // 前端运行时错误上报：window.onerror / unhandledrejection 打到后端
+  // <config_root>/logs/app-*.jsonl（C2）。浏览器环境下静默跳过。
+  useEffect(() => {
+    const onError = (e: ErrorEvent) => {
+      reportFrontendError("error", e.message || String(e.error), e.error?.stack ?? "");
+    };
+    const onRejection = (e: PromiseRejectionEvent) => {
+      reportFrontendError("error", String(e.reason), e.reason?.stack ?? "");
+    };
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onRejection);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onRejection);
+    };
+  }, []);
 
   return (
-    <>
+    <ErrorBoundary>
       <TitleBar />
       <HelperWatcher />
       <FirstRunGate>
+        <OnboardingGate>
         <div
           className="grid overflow-hidden bg-bg-weak-50 [grid-template-columns:240px_1fr] [@media(min-width:1700px)]:[grid-template-columns:280px_1fr]"
           style={{ height: "100vh", paddingTop: "var(--titlebar-h)" }}
@@ -55,6 +76,7 @@ export function App() {
           <main className="overflow-y-auto px-7 py-6">
             {section === "agent" && <AgentPage />}
             {section === "browsers" && <BrowsersPage />}
+            {section === "runtime" && <RuntimePage />}
             {section === "accounts" && <AccountsPage />}
             {section === "scripts" && <ScriptsPage />}
             {section === "proxies" && <ProxiesPage />}
@@ -78,13 +100,59 @@ export function App() {
             {section === "api" && <ApiPage />}
             {section === "settings" && <SettingsPage />}
           </main>
+          <CommandPalette />
           <ToastHost />
           <ConfirmHost />
           {section !== "agent" && <AgentConfirmBridge />}
         </div>
+        </OnboardingGate>
       </FirstRunGate>
-    </>
+    </ErrorBoundary>
   );
+}
+
+/** 前端运行时错误上报入口：仅在 Tauri 环境调用后端命令，浏览器预览时静默。 */
+function reportFrontendError(level: string, message: string, stack: string) {
+  if (!("__TAURI_INTERNALS__" in window)) return;
+  invoke("frontend_error", { level, message, stack }).catch(() => {});
+}
+
+/** 渲染级错误兜底：避免单个组件崩溃让整个窗口白屏（C2）。 */
+class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state = { error: null as Error | null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    reportFrontendError(
+      "error",
+      String(error?.message ?? error),
+      `${error?.stack ?? ""}
+${info.componentStack ?? ""}`,
+    );
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <main className="grid h-screen place-items-center bg-bg-weak-50 px-7">
+          <div className="max-w-md text-center">
+            <h1 className="text-lg font-semibold">{translate("Something went wrong")}</h1>
+            <p className="mt-2 text-paragraph-sm text-text-soft-400">{translate("An unexpected error crashed the app UI.")}</p>
+            <button
+              className="mt-4 rounded-8 bg-primary-base px-4 py-2 text-label-xs text-white hover:opacity-90"
+              onClick={() => window.location.reload()}
+            >
+              {translate("Reload")}
+            </button>
+          </div>
+        </main>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 /** Agent destructive-action confirmation is a page-local modal on the Agent

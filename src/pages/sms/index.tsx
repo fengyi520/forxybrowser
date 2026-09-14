@@ -449,7 +449,7 @@ export function SmsPage() {
 
   return (
     <section className="flex flex-col">
-      <Topbar crumbs={["Workspace", "SMS codes"]} search="" onSearch={() => {}} />
+      <Topbar crumbs={["Workspace", "SMS codes"]} />
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <div>
           <h2 className="m-0 text-title-h6 text-text-strong-950">接码中心</h2>

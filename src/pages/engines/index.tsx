@@ -20,7 +20,7 @@ const SOURCES = [
 export function EnginesPage() {
   return (
     <div>
-      <Topbar crumbs={["Library", "Engines"]} search="" onSearch={() => {}} />
+      <Topbar crumbs={["Library", "Engines"]} />
 
       <div className="mb-3.5 flex items-end justify-between gap-4">
         <div>

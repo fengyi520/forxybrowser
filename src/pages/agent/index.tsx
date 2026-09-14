@@ -21,6 +21,19 @@ import {
   type AgentSessionMeta,
 } from "../../entities/agent";
 
+/// Bring the launcher window forward. A floating tool window cannot change the
+/// main window's nav store and expect the user to see it, so the only sensible
+/// hand-off is to raise that window and let them navigate there.
+async function focusMainWindow() {
+  const { getAllWindows } = await import("@tauri-apps/api/window");
+  const wins = await getAllWindows();
+  const main = wins.find((w) => w.label === "main");
+  if (!main) return;
+  await main.show();
+  await main.unminimize();
+  await main.setFocus();
+}
+
 /// Clickable starter questions shown when the chat is empty.
 const SUGGESTIONS = [
   "Create a new browser window",
@@ -35,7 +48,12 @@ const SUGGESTIONS = [
   "Create a daily schedule to run the cookies robot on my profiles",
 ];
 
-export function AgentPage() {
+/// `embedded` renders the same conversation as a floating tool window instead
+/// of a page: no session rail (the rail is a workspace concern, and the window
+/// is already narrow), no breadcrumb, and the "go to Settings" affordance is
+/// replaced by focusing the main window — a nav-store click from a second
+/// window would change a store the user cannot see.
+export function AgentPage({ embedded = false }: { embedded?: boolean } = {}) {
   const t = useT();
   const {
     messages,
@@ -60,6 +78,10 @@ export function AgentPage() {
   const [renameTarget, setRenameTarget] = useState<AgentSessionMeta | null>(null);
   const [renameName, setRenameName] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<AgentSessionMeta | null>(null);
+  /// Floating window only: the session rail is a 240px column, which would
+  /// leave ~150px of chat in a 420px window. A slide-over drawer gives the
+  /// same session switching without eating the conversation width.
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -71,6 +93,20 @@ export function AgentPage() {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, busy, error]);
+
+  // The drawer covers the chat, so Escape should close it before anything else
+  // claims the key.
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawerOpen]);
+
+  const activeSessionName =
+    sessions.find((s) => s.id === activeSessionId)?.name ?? t("New chat");
 
   const submit = () => {
     const text = input.trim();
@@ -98,86 +134,54 @@ export function AgentPage() {
   };
 
   return (
-    <div className="flex min-h-0 gap-3" style={{ height: "calc(100vh - var(--titlebar-h) - 3rem)" }}>
+    <div
+      className={cn("flex min-h-0 gap-3", embedded && "relative flex-col overflow-hidden p-3")}
+      style={{
+        height: embedded
+          ? "100vh"
+          : "calc(100vh - var(--titlebar-h) - 3rem)",
+      }}
+    >
       {/* ---- session sidebar (item 6: 多会话) ---- */}
+      {!embedded && (
       <aside className="flex w-60 shrink-0 flex-col rounded-xl border border-stroke-soft-200 bg-bg-white-0">
-        <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-3">
-          <span className="text-label-xs text-text-soft-400">{t("Sessions")}</span>
-          <Button
-            variant="neutral"
-            mode="ghost"
-            size="2xsmall"
-            leftIcon={<AddIcon className="size-3.5" />}
-            onClick={handleNew}
-          >
-            {t("New")}
-          </Button>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-          <button
-            className={cn(
-              "mb-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-label-sm transition-colors",
-              activeSessionId === null
-                ? "bg-primary-alpha-10 text-primary-base"
-                : "text-text-sub-600 hover:bg-bg-weak-50",
-            )}
-            onClick={() => void selectSession(null)}
-          >
-            <SparkleIcon className="size-3.5 shrink-0" />
-            <span className="truncate">{t("New chat")}</span>
-          </button>
-          {sessions.map((s) => (
-            <div
-              key={s.id}
-              className={cn(
-                "group mb-1 flex w-full items-center gap-1 rounded-lg px-1 text-left transition-colors",
-                activeSessionId === s.id ? "bg-primary-alpha-10" : "hover:bg-bg-weak-50",
-              )}
-            >
-              <button
-                className="flex min-w-0 flex-1 items-center gap-2 px-1.5 py-2"
-                onClick={() => void selectSession(s.id)}
-              >
-                <span
-                  className={cn(
-                    "truncate text-label-sm",
-                    activeSessionId === s.id ? "text-primary-base" : "text-text-sub-600",
-                  )}
-                >
-                  {s.name}
-                </span>
-              </button>
-              {s.scope && (
-                <span className="max-w-16 truncate rounded bg-bg-weak-50 px-1 py-0.5 text-label-2xs text-text-soft-400">
-                  {s.scope}
-                </span>
-              )}
-              <span className="text-label-2xs text-text-soft-300">{s.message_count}</span>
-              <div className="hidden items-center gap-0.5 group-hover:flex">
-                <button
-                  className="rounded p-1 text-text-soft-400 hover:bg-bg-weak-50 hover:text-text-strong-950"
-                  title={t("Rename")}
-                  onClick={() => openRename(s)}
-                >
-                  <EditIcon className="size-3" />
-                </button>
-                <button
-                  className="rounded p-1 text-text-soft-400 hover:bg-error-alpha-10 hover:text-error-600"
-                  title={t("Delete")}
-                  onClick={() => setDeleteTarget(s)}
-                >
-                  <DeleteIcon className="size-3" />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
+        <SessionList
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          onSelect={(id) => void selectSession(id)}
+          onNew={handleNew}
+          onRename={openRename}
+          onDelete={setDeleteTarget}
+        />
       </aside>
+      )}
 
       {/* ---- main chat ---- */}
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="mb-3 flex items-center justify-between gap-3">
-          <Breadcrumb items={[{ label: t("Workspace") }, { label: t("Agent") }]} />
+          {embedded ? (
+            <div className="flex min-w-0 items-center gap-1.5">
+              <button
+                className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border border-stroke-soft-200 bg-bg-white-0 px-2 py-1 text-left transition-colors hover:bg-bg-weak-50"
+                title={t("Sessions")}
+                onClick={() => setDrawerOpen(true)}
+              >
+                <SparkleIcon className="size-3.5 shrink-0 text-icon-soft-400" />
+                <span className="truncate text-label-xs text-text-strong-950">
+                  {activeSessionName}
+                </span>
+              </button>
+              <button
+                className="shrink-0 rounded p-1 text-text-soft-400 transition-colors hover:bg-bg-weak-50 hover:text-text-strong-950"
+                title={t("New chat")}
+                onClick={handleNew}
+              >
+                <AddIcon className="size-3.5" />
+              </button>
+            </div>
+          ) : (
+            <Breadcrumb items={[{ label: t("Workspace") }, { label: t("Agent") }]} />
+          )}
           <div className="flex items-center gap-2">
             {cfg?.model ? (
               <span className="text-label-xs text-text-soft-400">{cfg.model}</span>
@@ -186,6 +190,19 @@ export function AgentPage() {
               <Button variant="neutral" mode="ghost" size="2xsmall" leftIcon={<DeleteIcon className="size-3.5" />} onClick={reset}>
                 {t("Clear chat")}
               </Button>
+            )}
+            {embedded && (
+              <button
+                className="rounded p-1 text-text-soft-400 hover:bg-bg-weak-50 hover:text-text-strong-950"
+                title={t("Close")}
+                onClick={() => {
+                  void import("@tauri-apps/api/core").then(({ invoke }) =>
+                    invoke("tool_window_close", { window: "agent" }),
+                  );
+                }}
+              >
+                <CloseIcon className="size-3.5" />
+              </button>
             )}
           </div>
         </div>
@@ -202,7 +219,14 @@ export function AgentPage() {
                 {t("Set an upstream model in Settings → AI Gateway to start chatting.")}
               </span>
             </div>
-            <Button variant="primary" size="small" onClick={() => setSection("settings")}>
+            <Button
+              variant="primary"
+              size="small"
+              onClick={() => {
+                if (embedded) void focusMainWindow();
+                else setSection("settings");
+              }}
+            >
               {t("Go to Settings")}
             </Button>
           </div>
@@ -230,7 +254,7 @@ export function AgentPage() {
           </div>
         )}
 
-        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto pr-1">
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden pr-1">
           {messages.length === 0 && !busy ? (
             <div className="flex h-full flex-col items-center justify-center gap-4">
               <div className="grid size-12 place-items-center rounded-2xl bg-primary-alpha-10 text-primary-base">
@@ -256,11 +280,11 @@ export function AgentPage() {
               {messages.map((m, i) => (
                 <div key={i} className={cn("flex", m.role === "user" ? "justify-end" : "justify-start")}>
                     {m.role === "user" ? (
-                      <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-primary-base px-4 py-2.5 text-paragraph-sm leading-relaxed text-white">
+                      <div className="min-w-0 max-w-[80%] [overflow-wrap:anywhere] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-primary-base px-4 py-2.5 text-paragraph-sm leading-relaxed text-white">
                         {m.content}
                       </div>
                     ) : (
-                      <div className="max-w-[80%] rounded-2xl rounded-bl-sm border border-stroke-soft-200 bg-bg-white-0 px-4 py-2.5 text-paragraph-sm leading-relaxed text-text-strong-950">
+                      <div className="min-w-0 max-w-[80%] [overflow-wrap:anywhere] rounded-2xl rounded-bl-sm border border-stroke-soft-200 bg-bg-white-0 px-4 py-2.5 text-paragraph-sm leading-relaxed text-text-strong-950">
                         {m.content ? <Markdown>{m.content}</Markdown> : null}
                       </div>
                     )}
@@ -308,6 +332,38 @@ export function AgentPage() {
           </Button>
         </div>
       </div>
+
+      {/* ---- session drawer (floating window only) ---- */}
+      {embedded && drawerOpen && (
+        <div className="absolute inset-0 z-20 flex flex-col overflow-hidden rounded-lg bg-bg-white-0 shadow-xl ring-1 ring-inset ring-stroke-soft-200">
+          <div className="flex items-center justify-between gap-2 border-b border-stroke-soft-200 px-3 py-2">
+            <span className="text-label-sm text-text-strong-950">{t("Sessions")}</span>
+            <button
+              className="rounded p-1 text-text-soft-400 transition-colors hover:bg-bg-weak-50 hover:text-text-strong-950"
+              title={t("Close")}
+              onClick={() => setDrawerOpen(false)}
+            >
+              <CloseIcon className="size-3.5" />
+            </button>
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col">
+            <SessionList
+              sessions={sessions}
+              activeSessionId={activeSessionId}
+              onSelect={(id) => {
+                void selectSession(id);
+                setDrawerOpen(false);
+              }}
+              onNew={() => {
+                handleNew();
+                setDrawerOpen(false);
+              }}
+              onRename={openRename}
+              onDelete={setDeleteTarget}
+            />
+          </div>
+        </div>
+      )}
 
       {pendingConfirm && <AgentConfirmDialog req={pendingConfirm} />}
 
@@ -388,6 +444,104 @@ function progressLabel(
   if (p.status === "error") return t("Failed on {tool}", { tool });
   const m = p.text.match(/round (\d+)\/(\d+)/);
   return m ? t("Round {x} of {y}", { x: m[1], y: m[2] }) : p.text;
+}
+
+// ---- session list (shared by the workspace rail and the window drawer) ----
+
+/// One list, two hosts: the launcher window shows it as a fixed rail, the
+/// floating window as a slide-over drawer. Keeping it in one component means
+/// the two can never drift on how a session is selected, renamed or deleted.
+function SessionList({
+  sessions,
+  activeSessionId,
+  onSelect,
+  onNew,
+  onRename,
+  onDelete,
+}: {
+  sessions: AgentSessionMeta[];
+  activeSessionId: string | null;
+  onSelect: (id: string | null) => void;
+  onNew: () => void;
+  onRename: (s: AgentSessionMeta) => void;
+  onDelete: (s: AgentSessionMeta) => void;
+}) {
+  const t = useT();
+  return (
+    <>
+      <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-3">
+        <span className="text-label-xs text-text-soft-400">{t("Sessions")}</span>
+        <Button
+          variant="neutral"
+          mode="ghost"
+          size="2xsmall"
+          leftIcon={<AddIcon className="size-3.5" />}
+          onClick={onNew}
+        >
+          {t("New")}
+        </Button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        <button
+          className={cn(
+            "mb-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-label-sm transition-colors",
+            activeSessionId === null
+              ? "bg-primary-alpha-10 text-primary-base"
+              : "text-text-sub-600 hover:bg-bg-weak-50",
+          )}
+          onClick={() => onSelect(null)}
+        >
+          <SparkleIcon className="size-3.5 shrink-0" />
+          <span className="truncate">{t("New chat")}</span>
+        </button>
+        {sessions.map((s) => (
+          <div
+            key={s.id}
+            className={cn(
+              "group mb-1 flex w-full items-center gap-1 rounded-lg px-1 text-left transition-colors",
+              activeSessionId === s.id ? "bg-primary-alpha-10" : "hover:bg-bg-weak-50",
+            )}
+          >
+            <button
+              className="flex min-w-0 flex-1 items-center gap-2 px-1.5 py-2"
+              onClick={() => onSelect(s.id)}
+            >
+              <span
+                className={cn(
+                  "truncate text-label-sm",
+                  activeSessionId === s.id ? "text-primary-base" : "text-text-sub-600",
+                )}
+              >
+                {s.name}
+              </span>
+            </button>
+            {s.scope && (
+              <span className="max-w-16 truncate rounded bg-bg-weak-50 px-1 py-0.5 text-label-2xs text-text-soft-400">
+                {s.scope}
+              </span>
+            )}
+            <span className="text-label-2xs text-text-soft-300">{s.message_count}</span>
+            <div className="hidden items-center gap-0.5 group-hover:flex">
+              <button
+                className="rounded p-1 text-text-soft-400 hover:bg-bg-weak-50 hover:text-text-strong-950"
+                title={t("Rename")}
+                onClick={() => onRename(s)}
+              >
+                <EditIcon className="size-3" />
+              </button>
+              <button
+                className="rounded p-1 text-text-soft-400 hover:bg-error-alpha-10 hover:text-error-600"
+                title={t("Delete")}
+                onClick={() => onDelete(s)}
+              >
+                <DeleteIcon className="size-3" />
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
+  );
 }
 
 function AgentConfirmDialog({ req }: { req: AgentConfirmReq }) {
