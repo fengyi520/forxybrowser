@@ -18,9 +18,11 @@ export type Section =
   | "network-hooks"
   | "packets"
   | "replays"
+  | "ui-replays"
   | "sms"
   | "trash"
   | "api"
+  | "projects"
   | "settings";
 
 export type ToastItem = { id: number; kind: "ok" | "err" | "info"; text: string };

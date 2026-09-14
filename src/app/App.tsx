@@ -16,11 +16,13 @@ import { ProxiesPage } from "../pages/proxies";
 import { NetworkHooksPage } from "../pages/network-hooks";
 import { PacketsPage } from "../pages/packets";
 import { ReplaysPage } from "../pages/replays";
+import { UiReplaysPage } from "../pages/ui-replays";
 import { SmsPage } from "../pages/sms";
 import { ProxyPoolPage } from "../pages/proxy-pool";
 import { SyncPage } from "../pages/sync";
 import { FingerprintsPage } from "../pages/fingerprints";
 import { FingerprintTemplatesPage } from "../pages/fingerprint-templates";
+import { ProjectsPage } from "../pages/projects";
 import { FingerprintCheckPage } from "../pages/fingerprint-check";
 import { ExtensionsPage } from "../pages/extensions";
 import { EnginesPage } from "../pages/engines";
@@ -60,10 +62,12 @@ export function App() {
             {section === "network-hooks" && <NetworkHooksPage />}
             {section === "packets" && <PacketsPage />}
             {section === "replays" && <ReplaysPage />}
+            {section === "ui-replays" && <UiReplaysPage />}
 {section === "sms" && <SmsPage />}
             {section === "sync" && <SyncPage />}
             {section === "fingerprints" && <FingerprintsPage />}
             {section === "fingerprint-templates" && <FingerprintTemplatesPage />}
+            {section === "projects" && <ProjectsPage />}
             {section === "fingerprint-check" && <FingerprintCheckPage />}
             {section === "engines" && <EnginesPage />}
             {section === "extensions" && <ExtensionsPage />}

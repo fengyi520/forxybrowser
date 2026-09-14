@@ -23,6 +23,7 @@ import {
   NavPacketsIcon,
   FilterIcon,
   NavSmsIcon,
+  FolderIcon,
 } from "../../shared/icons";
 import type { Section } from "../../shared/types";
 import { useNav } from "../../shared/model/navigation";
@@ -47,8 +48,10 @@ export function Sidebar() {
         { id: "network-hooks", label: t("Network hooks"), svg: <FilterIcon className="size-[18px]" /> },
         { id: "packets", label: t("Packets"), svg: <NavPacketsIcon className="size-[18px]" /> },
         { id: "replays", label: t("Replays"), svg: <NavScriptsIcon className="size-[18px]" /> },
+        { id: "ui-replays", label: t("UI replays"), svg: <NavScriptsIcon className="size-[18px]" /> },
         { id: "sms", label: t("SMS codes"), svg: <NavSmsIcon className="size-[18px]" /> },
         { id: "sync", label: t("Window sync"), svg: <SyncIcon className="size-[18px]" /> },
+        { id: "projects", label: t("Projects"), svg: <FolderIcon className="size-[18px]" /> },
       ],
     },
     {

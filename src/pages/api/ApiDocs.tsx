@@ -55,8 +55,8 @@ function Endpoints({ rows }: { rows: { m: string; p: string; d: string }[] }) {
 
 const PROFILE_ROWS = [
   { m: "GET", p: "/profiles", d: "List every profile." },
-  { m: "POST", p: "/profiles", d: "Create a profile." },
-  { m: "POST", p: "/profiles/temporary", d: "Create a throwaway profile." },
+  { m: "POST", p: "/profiles", d: "Create a profile. Accepts project_id / project_name / ttl_seconds to join or auto-create a project (shared cache)." },
+  { m: "POST", p: "/profiles/temporary", d: "Create a throwaway profile. Same project_id / project_name / ttl_seconds auto-create fields." },
   { m: "GET", p: "/profiles/{id}", d: "Read one profile." },
   { m: "PATCH", p: "/profiles/{id}", d: "Edit a profile." },
   { m: "DELETE", p: "/profiles/{id}", d: "Delete a profile (to the trash)." },
@@ -76,6 +76,18 @@ const SCHEDULE_ROWS = [
   { m: "PATCH", p: "/schedules/{id}", d: "Edit a schedule." },
   { m: "DELETE", p: "/schedules/{id}", d: "Delete a schedule." },
   { m: "POST", p: "/schedules/{id}/run", d: "Run a schedule right now." },
+];
+
+const PROJECT_ROWS = [
+  { m: "GET", p: "/projects", d: "List projects (shared-cache groups)." },
+  { m: "POST", p: "/projects", d: "Create a project. Optional ttl_seconds = idle auto-delete (default 1800, 0 = keep forever)." },
+  { m: "PATCH", p: "/projects/{id}", d: "Edit name / notes / fingerprint template / save-data / concurrency / budget / TTL." },
+  { m: "DELETE", p: "/projects/{id}", d: "Delete the project AND its shared cache. Refused while any of its profiles run." },
+  { m: "GET", p: "/projects/stats", d: "Live stats: cache MB used, running profiles, effective shards." },
+  { m: "GET", p: "/projects/cache-stats", d: "Global public-asset cache stats: hits, misses, hit rate, traffic saved, disk size (cross-project shared CDN assets)." },
+  { m: "DELETE", p: "/projects/cache", d: "Clear the global public-asset cache (only frees disk; profile/project caches untouched)." },
+  { m: "POST", p: "/projects/{id}/profiles", d: "Add N fresh profiles inside the project (bound template fingerprint or fresh random)." },
+  { m: "PUT", p: "/profiles/{id}/project", d: "Bind a profile to a project (auto-creates it when missing); DELETE unbinds." },
 ];
 
 const LIBRARY_ROWS = [
@@ -186,6 +198,13 @@ export function ApiDocs({ open, onClose }: { open: boolean; onClose: () => void 
 
       <Section title={t("Library, proxies, folders, trash")}>
         <Endpoints rows={LIBRARY_ROWS} />
+      </Section>
+
+      <Section title={t("Projects (shared cache)")}>
+        <Endpoints rows={PROJECT_ROWS} />
+        <P>
+          {t("A project groups batch profiles behind one shared HTTP disk cache: public CDN assets (chatgpt.com/cdn/assets JS/CSS) download once per shard and are reused across profiles. Creating a profile with project_id joins that project; project_id or project_name auto-creates the project when it does not exist (idempotent — resending the same id renews its TTL). Auto-created projects default to ttl_seconds = 1800 (30 min) and are deleted together with their cache when they stay unused past the TTL; 0 keeps them forever. Deleting a project is also available to Agents via the projects_delete tool.")}
+        </P>
       </Section>
 
       <Section title={t("Scheduled tasks")}>
