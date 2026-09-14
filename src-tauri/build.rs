@@ -1,6 +1,16 @@
 fn main() {
     tauri_build::build();
 
+    // tauri_build only tracks tauri.conf.json; without these, icon art changes
+    // don't rerun this script and the exe keeps stale embedded RT_ICONs.
+    println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=icons/icon-source.png");
+    println!("cargo:rerun-if-changed=icons/32x32.png");
+    println!("cargo:rerun-if-changed=icons/128x128.png");
+    println!("cargo:rerun-if-changed=icons/128x128@2x.png");
+    println!("cargo:rerun-if-changed=icons/icon.icns");
+    println!("cargo:rerun-if-changed=icons/icon.png");
+
     // `cargo test` harness exes don't inherit the app manifest that tauri-build
     // embeds into the bin target. Without the Common-Controls v6 assembly
     // dependency, Windows binds TaskDialogIndirect (used by the dialog plugin)
