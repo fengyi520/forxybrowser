@@ -126,21 +126,33 @@ fn unique_name(name: &str) -> String {
     unreachable!()
 }
 
+/// Root of every project, following the movable data root.
+///
+/// Metadata (`<id>.json`) and cache (`<id>/http-cache`) MUST resolve through
+/// the same root: they are two halves of one project, and the migration that
+/// relocates the data root moves this directory as a unit. Reading metadata
+/// from `config_root()` while writing the cache under `data_root()` used to
+/// strand the cache behind after a relocation, which made the UI report 0 B
+/// for a project whose cache was still sitting on the old drive.
+fn projects_root() -> Result<PathBuf> {
+    Ok(store::data_root()?.join("projects"))
+}
+
 fn config_path(id: &str) -> Result<PathBuf> {
     let id = safe_id(id)?;
-    Ok(store::config_root()?.join("projects").join(format!("{id}.json")))
+    Ok(projects_root()?.join(format!("{id}.json")))
 }
 
 /// Shared HTTP cache root for a project (follows the movable data root).
 fn cache_root(id: &str) -> Result<PathBuf> {
     let id = safe_id(id)?;
-    Ok(store::data_root()?.join("projects").join(id).join("http-cache"))
+    Ok(projects_root()?.join(id).join("http-cache"))
 }
 
 // ---- CRUD ----
 
 pub fn list() -> Result<Vec<Project>> {
-    let dir = store::config_root()?.join("projects");
+    let dir = projects_root()?;
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -260,11 +272,12 @@ pub fn delete(id: &str) -> Result<()> {
     let _ = crate::profile::clear_project(&id);
     // Cache first (the bulk), config json last so a failed delete never leaves
     // an orphan project without its cache flag.
-    let root = store::data_root()?.join("projects").join(&id);
+    let root = projects_root()?.join(&id);
     if root.exists() {
         fs::remove_dir_all(&root)?;
     }
     drop_active(&id);
+    invalidate_cache_bytes(&id);
     let cfg = config_path(&id)?;
     if cfg.exists() {
         fs::remove_file(cfg)?;
@@ -445,8 +458,37 @@ pub fn launch_cache_args(project_id: &str, profile_id: &str) -> Option<(PathBuf,
     Some((dir, bytes))
 }
 
+/// Short-lived memo for `cache_bytes`: walking a project's cache means reading
+/// the metadata of every file Chromium ever wrote there, and the UI polls the
+/// stats while the page is open. A few seconds of staleness is invisible next
+/// to the cost of the walk itself. Entries are also dropped eagerly whenever we
+/// delete a project or its cache.
+fn cache_bytes_memo() -> &'static Mutex<HashMap<String, (std::time::Instant, u64)>> {
+    static MEMO: OnceLock<Mutex<HashMap<String, (std::time::Instant, u64)>>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const CACHE_BYTES_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Forget one project's memoised cache size (call after any write that could
+/// change it: deletion, clear, geometry changes).
+pub fn invalidate_cache_bytes(id: &str) {
+    if let Ok(mut m) = cache_bytes_memo().lock() {
+        m.remove(id);
+    }
+}
+
 /// Total bytes currently on disk under a project's cache (best-effort).
+/// Memoised for `CACHE_BYTES_TTL` so a polling UI does not re-walk the tree on
+/// every tick.
 pub fn cache_bytes(id: &str) -> u64 {
+    if let Ok(m) = cache_bytes_memo().lock() {
+        if let Some((at, bytes)) = m.get(id) {
+            if at.elapsed() < CACHE_BYTES_TTL {
+                return *bytes;
+            }
+        }
+    }
     let Ok(root) = cache_root(id) else { return 0 };
     fn walk(dir: &std::path::Path, acc: &mut u64) {
         let Ok(rd) = fs::read_dir(dir) else { return };
@@ -461,6 +503,9 @@ pub fn cache_bytes(id: &str) -> u64 {
     }
     let mut total = 0u64;
     walk(&root, &mut total);
+    if let Ok(mut m) = cache_bytes_memo().lock() {
+        m.insert(id.to_string(), (std::time::Instant::now(), total));
+    }
     total
 }
 

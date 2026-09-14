@@ -28,7 +28,12 @@ pub struct Progress {
 
 /// Directories that move; everything else in the config dir stays where the
 /// launcher can always find it.
-const MOVED: &[&str] = &["profiles", "user-data", "extensions", "trash"];
+///
+/// `projects` belongs here: it holds the shared HTTP caches — by far the
+/// largest thing under a project — and `projects.rs` resolves both it and the
+/// project metadata through the data root. Leaving it behind would strand the
+/// caches on the old drive (and reset the UI's cache figures to zero).
+const MOVED: &[&str] = &["profiles", "user-data", "extensions", "trash", "projects"];
 
 fn emit(app: &tauri::AppHandle, p: Progress) {
     let _ = app.emit("data-migration", p);
