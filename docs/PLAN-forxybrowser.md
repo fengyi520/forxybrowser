@@ -63,20 +63,18 @@ src/features/     # manage-profiles / manage-proxies / manage-fingerprints / pro
 - [ ] ui-kit 包更名 forxy-ui-kit
 
 ### P2 前置代理 / 链式代理（启动器层，不碰引擎）
-- [ ] proxy.rs 数据模型加 `chain` 类型：`{hop1, hop2}`，各跳支持 HTTP/SOCKS5 + user:pass
-- [ ] 启动管线（launch.rs）：profile 启动前 spawn 本地桥进程
-  - 桥实现：内置轻量 forwarder（Rust，参考 turb 项目 tools/socks_chain_server.py 思路）或捆绑 xray/sing-box
-  - 桥监听 `127.0.0.1:<随机端口>`，浏览器 `--proxy-server` 指向本地桥
-- [ ] profile 停止时回收桥进程（process.rs 统一管理子进程生命周期）
-- [ ] 连通性测试 API：两跳分别测 + 全链路测（延迟/出口 IP/UDP）
-- [ ] UI：代理编辑器支持链式配置、链路测试按钮、链路状态标记
+- [x] proxy.rs 数据模型加 `chain` 类型：`{hop1, hop2}`，各跳支持 HTTP/SOCKS5 + user:pass（用 `use_upstream` 标志 + chain.rs 桥实现，未另造类型）
+- [x] 启动管线（launch.rs）：profile 启动前 spawn 本地桥进程（chain.rs 内置轻量 SOCKS5 forwarder，随机 loopback 端口，`--proxy-server` 指向本地桥）
+- [x] profile 停止时回收桥进程（process.rs 引擎退出清理 + chain::clear_port）
+- [x] 连通性测试 API：`POST /proxies/:id/test/chain` + `proxy_chain_test`，两跳分别测 + 全链路测（延迟/出口 IP 地理位置）
+- [x] UI：代理编辑器支持链式配置 + 链路测试按钮（hop1/hop2/全链 + 出口 geo）；ProfileRow 已有链式状态标记
 
 ### P3 爬虫 / 自动化 API 增强
 现有基础已可用：`POST /profiles/:id/start?cdp=true&headless=` 返回 `cdp_url`，cookies 导入导出，`GET /running`。
 新增（薄 API 原则——生命周期归启动器，页面操作交 patchright/CDP）：
-- [ ] 批量启停：`POST /profiles/batch/start|stop`（带并发上限、失败重试）
-- [ ] `/running` 增强：返回 cdp_url、pid、启动时长、桥端口
-- [ ] API Key 管理：多 key + 过期 + 权限位（只读/可启动/全权）
+- [x] 批量启停：`POST /profiles/batch/start|stop`（带并发上限、错峰、失败重试）
+- [x] `/running` 增强：cdp_url/pid/启动时长 + 桥端口（chain_port）+ project_id/engine_id
+- [x] API Key 管理：多 key + 过期 + 权限位（只读 / 读写）+ 项目绑定（`src-tauri/src/api_keys.rs` + `/api-keys*` + 设置页卡片）
 - [ ] 启动预热：批量启动时错峰 stagger，防 CPU 尖峰
 - [ ] Python/Node SDK 增补以上方法 + 用法示例（参考 RoxyBrowserClient 的调用习惯：open/close/delete 语义）
 - [ ] 借鉴 Roxy 的 automation-control-extension：做一个 forxy 自动化扩展（CDP 之外的页面级钩子），按需做

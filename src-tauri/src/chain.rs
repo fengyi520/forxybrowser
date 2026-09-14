@@ -11,6 +11,8 @@ use crate::{proxy::ProxyEntry, settings::UpstreamProxy};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -290,9 +292,8 @@ pub async fn start_or_reuse(up: &UpstreamProxy, bound: &ProxyEntry) -> Result<u1
     };
     let key = format!("{}@{}:{}|{}|{}:{}|{}", up.kind, up.host, up.port,
                       bound_kind, bound.host, bound.port, bound.username);
-    static CHAINS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u16>>> =
-        std::sync::OnceLock::new();
-    let map = CHAINS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    static CHAINS: OnceLock<Mutex<HashMap<String, u16>>> = OnceLock::new();
+    let map = CHAINS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = map.lock() {
         if let Some(port) = guard.get(&key) {
             return Ok(*port);
@@ -305,6 +306,149 @@ pub async fn start_or_reuse(up: &UpstreamProxy, bound: &ProxyEntry) -> Result<u1
     }
     Ok(port)
 }
+
+
+// ---- chain diagnostics (链路测试) ----
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HopProbe {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChainProbe {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geo: Option<crate::proxy::GeoInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChainTestOutcome {
+    /// First hop: Settings network env -> bound proxy port.
+    pub hop1: HopProbe,
+    /// Second hop: bound proxy -> example.com:443.
+    pub hop2: HopProbe,
+    /// Full chain through the loopback forwarder (SOCKS5 CONNECT + exit geo).
+    pub chain: ChainProbe,
+}
+
+impl HopProbe {
+    fn good(ms: u128) -> Self {
+        HopProbe { ok: true, ms: Some(ms), error: None }
+    }
+    fn bad(err: impl Into<String>) -> Self {
+        HopProbe { ok: false, ms: None, error: Some(err.into()) }
+    }
+}
+
+/// One-hop connectivity check: open a TCP connection to the hop and complete
+/// a CONNECT towards `target`. Returns the handshake latency in ms.
+async fn probe_hop(hop: &Hop, target: &str) -> HopProbe {
+    let started = Instant::now();
+    let res = timeout(Duration::from_secs(15), async {
+        let mut stream = TcpStream::connect((hop.host.as_str(), hop.port)).await?;
+        connect_hop(&mut stream, hop, target).await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => HopProbe::good(started.elapsed().as_millis()),
+        Ok(Err(e)) => HopProbe::bad(format!("{e:#}")),
+        Err(_) => HopProbe::bad("timeout after 15s".to_string()),
+    }
+}
+
+/// Full-chain probe: spin up a fresh loopback forwarder, run a SOCKS5 CONNECT
+/// to example.com:443 through it, then resolve the exit geo through the same
+/// loopback hop. The forwarder is torn down on exit.
+async fn probe_chain(up: &UpstreamProxy, bound: &ProxyEntry) -> ChainProbe {
+    let chain = match start(up, bound).await {
+        Ok(c) => c,
+        Err(e) => {
+            return ChainProbe { ok: false, ms: None, geo: None, error: Some(format!("{e:#}")) }
+        }
+    };
+    let started = Instant::now();
+    let loopback = ProxyEntry {
+        id: String::new(),
+        name: String::new(),
+        kind: crate::proxy::ProxyKind::Socks5,
+        host: "127.0.0.1".into(),
+        port: chain.port,
+        username: String::new(),
+        password: String::new(),
+        country: String::new(),
+        notes: String::new(),
+        use_upstream: false,
+    };
+    let geo = crate::proxy::geo_check_via(Some(&loopback), None).await;
+    chain.stop();
+    match geo {
+        Ok(g) => ChainProbe {
+            ok: true,
+            ms: Some(started.elapsed().as_millis()),
+            geo: Some(g),
+            error: None,
+        },
+        Err(e) => ChainProbe {
+            ok: false,
+            ms: Some(started.elapsed().as_millis()),
+            geo: None,
+            error: Some(format!("{e:#}")),
+        },
+    }
+}
+
+/// Run the full link-layer diagnostic used by `POST /proxies/:id/test/chain`:
+/// each hop is verified on its own, then the complete chain (including exit
+/// geo) is probed through a temporary loopback forwarder.
+pub async fn test(up: &UpstreamProxy, bound: &ProxyEntry) -> ChainTestOutcome {
+    let up_hop = Hop::from_upstream(up);
+    let bound_hop = Hop::from_entry(bound);
+    let hop1 = probe_hop(&up_hop, &format!("{}:{}", bound.host, bound.port)).await;
+    let hop2 = probe_hop(&bound_hop, "example.com:443").await;
+    let chain = probe_chain(up, bound).await;
+    ChainTestOutcome { hop1, hop2, chain }
+}
+
+// ---- running-profile -> chain port registry --------------------------------
+// Lets `/running` report which loopback forwarder a chained profile is parked
+// on, without widening the process Tracker struct. Entries are removed when
+// the tracked engine exits (see process.rs).
+
+static PROFILE_PORTS: OnceLock<Mutex<HashMap<String, u16>>> = OnceLock::new();
+
+fn profile_ports() -> &'static Mutex<HashMap<String, u16>> {
+    PROFILE_PORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the loopback forwarder a profile launch parked on.
+pub fn note_port(profile_id: &str, port: u16) {
+    if let Ok(mut g) = profile_ports().lock() {
+        g.insert(profile_id.to_string(), port);
+    }
+}
+
+/// Bridge port for a running profile, if it launched with a chain.
+pub fn port_for(profile_id: &str) -> Option<u16> {
+    profile_ports().lock().ok().and_then(|g| g.get(profile_id).copied())
+}
+
+/// Forget a profile's bridge port once its engine has exited.
+pub fn clear_port(profile_id: &str) {
+    if let Ok(mut g) = profile_ports().lock() {
+        g.remove(profile_id);
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

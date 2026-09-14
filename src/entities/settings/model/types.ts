@@ -223,3 +223,44 @@ export type ReportSchedule = {
   /** "HH:MM" 24h, e.g. "09:00". */
   time: string;
 };
+
+// ---- API Key 管理 (long-lived scoped keys) ----
+
+/** One stored API key row — client-facing shape: no hash, no secret. */
+export type ApiKey = {
+  id: string;
+  name: string;
+  /** First 8 chars of the secret, display only ("fx_ab12..."). */
+  key_prefix: string;
+  /** ["read"] = read-only; ["read","write"] = full access. */
+  permissions: string[];
+  /** Bound project id; the key may only touch that project's profiles. */
+  project_id: string | null;
+  /** Unix seconds after which the key stops working; null = never. */
+  expires_at: number | null;
+  enabled: boolean;
+  created_at: number;
+  last_used_at: number | null;
+};
+
+/** Creation/rotation reply: the row plus the single-use plaintext secret. */
+export type ApiKeyWithSecret = ApiKey & { secret: string };
+
+/** Patch payload. `undefined` keeps the current value; `null` clears. */
+export type ApiKeyPatch = {
+  name?: string;
+  permissions?: string[];
+  project_id?: string | null;
+  expires_at?: number | null;
+  enabled?: boolean;
+};
+
+/** Relative lifetime option for a new key, in whole seconds. */
+export const API_KEY_LIFETIMES: { value: number | null; label: string }[] = [
+  { value: null, label: "Never expires" },
+  { value: 3600, label: "1 hour" },
+  { value: 86_400, label: "1 day" },
+  { value: 604_800, label: "7 days" },
+  { value: 2_592_000, label: "30 days" },
+  { value: 31_536_000, label: "1 year" },
+];

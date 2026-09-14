@@ -8,9 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 /// Launch result: OS pid plus CDP endpoint when remote-debugging is on.
+/// `chain_port` is the loopback SOCKS5 bridge port when the launch applied a
+/// chained proxy (Settings network env -> bound proxy), None otherwise.
 pub struct LaunchOutcome {
     pub pid: u32,
     pub cdp: Option<process::CdpInfo>,
+    pub chain_port: Option<u16>,
 }
 
 /// Resolve the ShardX executable from settings, runtime cache, or dev guess.
@@ -266,6 +269,22 @@ async fn launch_profile_synced_inner(
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg(format!("--fingerprint-profile={}", fp_file.display()));
     cmd.arg(format!("--user-data-dir={}", udd.display()));
+
+    // Project shared HTTP cache: account-agnostic public assets (CDN JS/CSS)
+    // live in a per-project disk cache split into live-sized shards, so every
+    // fresh temporary profile under one project re-uses them instead of
+    // re-downloading per launch. Only the HTTP body cache is shared; cookies,
+    // login state and localStorage stay inside each profile's own user-data-dir.
+    if let Some(pid) = stored.meta.project_id.as_deref() {
+        if let Some((dir, bytes)) = crate::projects::launch_cache_args(pid, profile_id) {
+            cmd.arg(format!("--disk-cache-dir={}", dir.display()));
+            cmd.arg(format!("--disk-cache-size={bytes}"));
+            eprintln!(
+                "[launcher] project {pid}: shared disk cache -> {} ({bytes} bytes)",
+                dir.display()
+            );
+        }
+    }
 
     // Per-profile window icon. A failure here is cosmetic, never fatal.
     let color = stored.meta.color.clone().filter(|c| !c.trim().is_empty());
@@ -598,7 +617,11 @@ async fn launch_profile_synced_inner(
         None
     };
 
-    Ok(LaunchOutcome { pid, cdp })
+    if let Some(port) = chain_port {
+        // Let /running report the bridge this profile is parked on.
+        crate::chain::note_port(profile_id, port);
+    }
+    Ok(LaunchOutcome { pid, cdp, chain_port })
 }
 
 /// Bake a static HTML dashboard for the profile window's first tab: software

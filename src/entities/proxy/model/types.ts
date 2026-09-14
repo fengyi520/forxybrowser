@@ -47,3 +47,40 @@ export type BulkRowState = {
   country?: string;
   error?: string;
 };
+
+// ---- chained link test (链式代理链路测试) ----
+
+/** One hop of the chain (Settings env -> bound proxy, or bound -> target). */
+export type ChainHopProbe = {
+  ok: boolean;
+  ms?: number | null;
+  error?: string | null;
+};
+
+/** Exit geo reported through the whole chain (subset of proxy::GeoInfo). */
+export type ChainExitGeo = {
+  ip?: string;
+  country?: string;
+  country_code?: string;
+  region?: string;
+  city?: string;
+  isp?: string;
+  timezone?: string;
+  latitude?: number;
+  longitude?: number;
+  provider?: string;
+  proxy?: boolean | null;
+  proxy_type?: string | null;
+};
+
+/** Full-chain probe: connectivity + exit location via a temporary forwarder. */
+export type ChainProbe = ChainHopProbe & {
+  geo?: ChainExitGeo | null;
+};
+
+/** `proxy_chain_test` result: hop1, hop2 and the whole chain. */
+export type ChainTestOutcome = {
+  hop1: ChainHopProbe;
+  hop2: ChainHopProbe;
+  chain: ChainProbe;
+};

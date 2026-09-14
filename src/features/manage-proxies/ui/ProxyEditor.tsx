@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { DialogModal, Select, Switch } from "@proxyshard/shardx-ui-kit";
+import { Button, DialogModal, Select, Switch } from "@proxyshard/shardx-ui-kit";
+import Badge from "../../../shared/ui/Badge";
 import { Field } from "../../../shared/ui/Field";
 import { NumField } from "../../../shared/ui/NumField";
 import { toast } from "../../../shared/model/toast";
-import type { ProxyEntry } from "../../../entities/proxy";
-import { proxySave } from "../../../entities/proxy";
+import type { ChainTestOutcome, ProxyEntry } from "../../../entities/proxy";
+import { proxySave, proxyChainTest } from "../../../entities/proxy";
 import { settingsGet } from "../../../entities/settings";
 import { useT } from "../../../shared/i18n";
 
@@ -17,6 +18,21 @@ export function ProxyEditor({ initial, onClose, onSaved }: {
   const [p, setP] = useState<ProxyEntry>(initial);
   const t = useT();
   const [netInfo, setNetInfo] = useState<string>("");
+  const [chainBusy, setChainBusy] = useState(false);
+  const [chainOut, setChainOut] = useState<ChainTestOutcome | null>(null);
+  const [chainErr, setChainErr] = useState<string | null>(null);
+  const runChainTest = async () => {
+    setChainBusy(true);
+    setChainErr(null);
+    setChainOut(null);
+    try {
+      setChainOut(await proxyChainTest(p));
+    } catch (e) {
+      setChainErr(String(e));
+    } finally {
+      setChainBusy(false);
+    }
+  };
   // Show the Settings → Network environment that a chained proxy would use.
   useEffect(() => {
     let alive = true;
@@ -94,12 +110,83 @@ export function ProxyEditor({ initial, onClose, onSaved }: {
           />
           {netInfo && <p className="m-0 text-paragraph-xs text-text-soft-400">{netInfo}</p>}
           {p.use_upstream && (
-            <p className="m-0 text-paragraph-xs text-text-soft-400">
-              {t("Traffic goes local forwarder → network environment → this proxy → the site. UDP/QUIC is off on a chain.")}
-            </p>
+            <>
+              <p className="m-0 text-paragraph-xs text-text-soft-400">
+                {t("Traffic goes local forwarder → network environment → this proxy → the site. UDP/QUIC is off on a chain.")}
+              </p>
+              <div className="flex items-center gap-2 pt-1">
+                <Button
+                  variant="neutral"
+                  mode="stroke"
+                  size="xsmall"
+                  isLoading={chainBusy}
+                  onClick={runChainTest}
+                >
+                  {t("Test chain link")}
+                </Button>
+                {chainErr && (
+                  <span className="text-paragraph-xs text-error-base" title={chainErr}>
+                    {t("Chain test failed")}
+                  </span>
+                )}
+              </div>
+              {chainOut && (
+                <div className="grid grid-cols-1 gap-1.5 pt-1">
+                  <ChainHopRow
+                    label={t("Hop 1 · network env → proxy")}
+                    ok={chainOut.hop1.ok}
+                    ms={chainOut.hop1.ms ?? null}
+                    error={chainOut.hop1.error ?? null}
+                  />
+                  <ChainHopRow
+                    label={t("Hop 2 · proxy → target")}
+                    ok={chainOut.hop2.ok}
+                    ms={chainOut.hop2.ms ?? null}
+                    error={chainOut.hop2.error ?? null}
+                  />
+                  <ChainHopRow
+                    label={t("Full chain · exit")}
+                    ok={chainOut.chain.ok}
+                    ms={chainOut.chain.ms ?? null}
+                    error={chainOut.chain.error ?? null}
+                    geo={chainOut.chain.geo ?? null}
+                  />
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>
     </DialogModal>
+  );
+}
+
+/// One row of the chain test result: label, ok/ms chip and optional geo.
+function ChainHopRow({ label, ok, ms, error, geo }: {
+  label: string;
+  ok: boolean;
+  ms: number | null;
+  error: string | null;
+  geo?: { ip?: string; country?: string; country_code?: string; city?: string; isp?: string } | null;
+}) {
+  const t = useT();
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-paragraph-xs">
+      <span className="min-w-32 text-text-sub-600">{label}</span>
+      <Badge color={ok ? "success" : "error"} variant="filled" size="small" dot>
+        {ok ? (ms != null ? `${t("OK")} ${ms} ms` : t("OK")) : t("Fail")}
+      </Badge>
+      {error && (
+        <span className="max-w-full truncate text-error-base" title={error}>{error}</span>
+      )}
+      {ok && geo?.ip && (
+        <span className="mono rounded-4 bg-primary-alpha-10 px-1.5 py-px text-[11.5px] text-primary-base">
+          {geo.ip}
+          {geo.country_code ? ` \u00b7 ${geo.country_code}` : ""}
+          {geo.city ? ` \u00b7 ${geo.city}` : ""}
+          {geo.isp ? ` \u00b7 ${geo.isp}` : ""}
+        </span>
+      )}
+    </div>
   );
 }

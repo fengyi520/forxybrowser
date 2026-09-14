@@ -11,7 +11,7 @@ use axum::{
     http::{header::AUTHORIZATION, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use serde::Deserialize;
@@ -193,9 +193,19 @@ type ApiResult = Result<Json<Value>, ApiError>;
 
 // ---- auth middleware ----
 
-async fn auth(req: Request, next: Next) -> Result<Response, StatusCode> {
+/// Authenticated identity attached to the request by `auth`.
+/// `Master` = the main JWT (full access); `Key` = a scoped API key.
+#[derive(Clone)]
+enum AuthCtx {
+    Master,
+    Key(crate::api_keys::VerifiedKey),
+}
+
+/// Authentication: accepts either the master JWT (HS256, full access) or a
+/// valid API key (hashed lookup + enabled + expiry). Failed identity -> 401.
+async fn auth(mut req: Request, next: Next) -> Result<Response, StatusCode> {
     let secret = read_secret();
-    let ok = req
+    let token = req
         .headers()
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -203,13 +213,61 @@ async fn auth(req: Request, next: Next) -> Result<Response, StatusCode> {
             h.strip_prefix("Bearer ")
                 .or_else(|| h.strip_prefix("bearer "))
         })
-        .map(|t| verify(&secret, t.trim()))
-        .unwrap_or(false);
-    if ok {
+        .map(|t| t.trim().to_string());
+    let Some(token) = token else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if verify(&secret, &token) {
+        req.extensions_mut().insert(AuthCtx::Master);
+        Ok(next.run(req).await)
+    } else if let Some(key) = crate::api_keys::verify(&token) {
+        req.extensions_mut().insert(AuthCtx::Key(key));
         Ok(next.run(req).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+/// Authorization for scoped API keys, applied after `auth`:
+/// - `/api-keys*` management is master-JWT only (a key hitting it -> 403).
+/// - Read-only keys may only issue GET requests.
+/// - A project-bound key may only touch profiles belonging to that project.
+/// The master JWT is always allowed through.
+async fn authorize(req: Request, next: Next) -> Result<Response, StatusCode> {
+    let Some(ctx) = req.extensions().get::<AuthCtx>().cloned() else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    match ctx {
+        AuthCtx::Master => Ok(next.run(req).await),
+        AuthCtx::Key(key) => {
+            let path = req.uri().path();
+            if path == "/api-keys" || path.starts_with("/api-keys/") {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let can_write = key.permissions.iter().any(|p| p == crate::api_keys::PERM_WRITE);
+            if req.method() != axum::http::Method::GET && !can_write {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            if let Some(project) = key.project_id.as_deref() {
+                if let Some(profile) = profile_for_path(path) {
+                    if profile.meta.project_id.as_deref() != Some(project) {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                }
+            }
+            Ok(next.run(req).await)
+        }
+    }
+}
+
+/// Extract the target profile of `/profiles/{id}...` paths, if any.
+fn profile_for_path(path: &str) -> Option<crate::profile::StoredProfile> {
+    let rest = path.strip_prefix("/profiles/")?;
+    let id = rest.split('/').next()?;
+    if id.is_empty() || id == "batch" {
+        return None;
+    }
+    crate::profile::load_raw(id).ok()
 }
 
 // ---- handlers ----
@@ -278,7 +336,7 @@ async fn new_fingerprint_for(Path(platform): Path<String>) -> ApiResult {
 
 async fn new_fingerprint_impl(platform: Option<String>) -> ApiResult {
     let cfg = build_fresh_fingerprint(platform.as_deref())
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "fingerprint": cfg })))
 }
 
@@ -305,6 +363,20 @@ struct CreateReq {
     /// Data-saver (save-data) mode: "off" | "images" | "images_video"
     /// | "images_video_font". Omitted/empty = off.
     save_data: Option<String>,
+    /// Owning project (projects/); the profile then shares the project's
+    /// HTTP disk cache and the project's data-saver becomes the default.
+    /// The project is created automatically when it doesn't exist yet
+    /// (idempotent: sending the same project_id later renews its TTL).
+    project_id: Option<String>,
+    /// Auto-create a NEW project by name and join it. The name is
+    /// de-duplicated with a numeric suffix on collision so two batches never
+    /// silently share one cache. Prefer `project_id` when you need to renew /
+    /// re-join the same project across calls.
+    project_name: Option<String>,
+    /// TTL (seconds) for auto-created projects; default 1800 (30 min),
+    /// 0 = keep forever. Joining an existing project with this set also
+    /// overrides its lifetime.
+    ttl_seconds: Option<u64>,
     fingerprint: Value,
 }
 
@@ -358,11 +430,33 @@ async fn persist_created(folder_override: Option<String>, body: CreateReq) -> Ap
     if let Some(s) = body.save_data.as_ref().filter(|s| !s.trim().is_empty()) {
         meta["save_data"] = json!(s.trim());
     }
+    // Project membership: auto-create the project when missing, renew its
+    // TTL, then stamp the profile so its launches share the project's HTTP
+    // disk cache; the project's data-saver acts only as a default.
+    let (resolved, created) = crate::projects::resolve(
+        body.project_id.as_deref(),
+        body.project_name.as_deref(),
+        body.ttl_seconds,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if created {
+        crate::notify_store_changed("projects");
+    }
+    if let Some(pid) = resolved.as_deref() {
+        meta["project_id"] = json!(pid);
+        if meta.get("save_data").is_none() {
+            if let Ok(Some(proj)) = crate::projects::get(pid) {
+                if let Some(sd) = proj.save_data.as_ref().filter(|s| !s.trim().is_empty()) {
+                    meta["save_data"] = json!(sd.trim());
+                }
+            }
+        }
+    }
     crate::ensure_default_noise(&mut cfg);
     cfg.insert("_meta".into(), meta);
 
     let pm = crate::save_profile_core(crate::main_window().as_ref(), Value::Object(cfg), false)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     crate::notify_store_changed("profiles");
     Ok(Json(serde_json::to_value(pm).unwrap_or(Value::Null)))
 }
@@ -392,6 +486,9 @@ pub(crate) async fn create_with_fingerprint(
         network: None,
         network_proxy: None,
         save_data: None,
+        project_id: None,
+        project_name: None,
+        ttl_seconds: None,
         fingerprint: fp_resp.get("fingerprint").cloned().unwrap_or(Value::Null),
     };
     let Json(created) = persist_created(None, body).await.map_err(|e| (e.0, e.1))?;
@@ -418,26 +515,80 @@ struct TempReq {
     network_proxy: Option<String>,
     /// Data-saver mode: "off" | "images" | "images_video" | "images_video_font".
     save_data: Option<String>,
+    /// Owning project (projects/). When the project is bound to a fingerprint
+    /// template, that template wins over `fingerprint_id` so every profile in
+    /// a batch shares the same platform + version + timezone combo. The
+    /// project is created automatically when it doesn't exist yet.
+    project_id: Option<String>,
+    /// Auto-create a NEW project by name and join it (de-duplicated name).
+    project_name: Option<String>,
+    /// TTL (seconds) for auto-created projects; default 1800, 0 = forever.
+    ttl_seconds: Option<u64>,
     /// Per vector: `{"canvas": true}` or a full block. Omitted vectors stay off.
     noise: Option<Value>,
 }
 
 /// Temporary profile (hidden, auto-deleted on close); pair with /start.
 async fn create_temporary(Json(body): Json<TempReq>) -> ApiResult {
-    let fid = match body.fingerprint_id {
-        Some(f) => f,
-        None => random_fingerprint_for(body.platform.as_deref())?,
+    let (resolved, created) = crate::projects::resolve(
+        body.project_id.as_deref(),
+        body.project_name.as_deref(),
+        body.ttl_seconds,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if created {
+        crate::notify_store_changed("projects");
+    }
+    let project = match resolved.as_deref() {
+        Some(pid) => crate::projects::get(pid)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        None => None,
     };
-    let mut cfg = crate::build_fingerprint_config(crate::main_window().as_ref(), &fid)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    cfg.remove("_meta");
-    if let Some(n) = body.name.as_ref() {
-        cfg.insert("name".into(), json!(n));
+
+    // A bound project template wins over an explicit fingerprint_id so every
+    // profile in a batch gets the same platform + version + timezone combo.
+    let mut cfg;
+    let fingerprint_id: Option<String>;
+    if let Some(proj) = project.as_ref() {
+        if let Some(tid) = proj.fingerprint_template_id.as_deref() {
+            let t = crate::fingerprint_templates::get(tid)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or_else(|| {
+                    err(StatusCode::BAD_REQUEST, format!("unknown fingerprint template id: {tid}"))
+                })?;
+            cfg = crate::build_profile_from_template(&t, body.name.as_deref());
+            fingerprint_id = Some(tid.to_string());
+        } else {
+            // Unbound project: a fresh random fingerprint per profile.
+            let fid = match body.fingerprint_id {
+                Some(f) => f,
+                None => random_fingerprint_for(body.platform.as_deref())?,
+            };
+            fingerprint_id = Some(fid.clone());
+            cfg = crate::build_fingerprint_config(crate::main_window().as_ref(), &fid)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            cfg.remove("_meta");
+            if let Some(n) = body.name.as_ref() {
+                cfg.insert("name".into(), json!(n));
+            }
+        }
+    } else {
+        let fid = match body.fingerprint_id {
+            Some(f) => f,
+            None => random_fingerprint_for(body.platform.as_deref())?,
+        };
+        fingerprint_id = Some(fid.clone());
+        cfg = crate::build_fingerprint_config(crate::main_window().as_ref(), &fid)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        cfg.remove("_meta");
+        if let Some(n) = body.name.as_ref() {
+            cfg.insert("name".into(), json!(n));
+        }
     }
     crate::ensure_default_noise(&mut cfg);
     if let Some(n) = body.noise.as_ref() {
         apply_noise_overrides(&mut cfg, n)
-            .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     }
     let mut meta = json!({ "id": "", "folder": body.folder.unwrap_or_default(), "temporary": true });
     if let Some(pstr) = body.proxy.as_ref() {
@@ -456,15 +607,22 @@ async fn create_temporary(Json(body): Json<TempReq>) -> ApiResult {
     }
     if let Some(s) = body.save_data.as_ref().filter(|s| !s.trim().is_empty()) {
         meta["save_data"] = json!(s.trim());
+    } else if let Some(proj) = project.as_ref() {
+        if let Some(sd) = proj.save_data.as_ref().filter(|s| !s.trim().is_empty()) {
+            meta["save_data"] = json!(sd.trim());
+        }
+    }
+    if let Some(pid) = resolved.as_deref() {
+        meta["project_id"] = json!(pid);
     }
     cfg.insert("_meta".into(), meta);
 
     let pm = crate::save_profile_core(crate::main_window().as_ref(), Value::Object(cfg), false)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({
         "id": pm.id,
         "name": pm.name,
-        "fingerprint_id": fid,
+        "fingerprint_id": fingerprint_id,
         "temporary": true,
         "proxy_inline": body.proxy.is_some(),
     })))
@@ -1100,6 +1258,128 @@ async fn webhook_test_ep(Json(body): Json<WebhookTestReq>) -> ApiResult {
     Ok(Json(out))
 }
 
+// ---- api keys (API Key 管理) ----
+
+#[derive(Deserialize)]
+struct CreateApiKeyReq {
+    name: String,
+    /// raw tokens: "read" / "write" ("all" == write). Empty/omitted = read-only.
+    #[serde(default)]
+    permissions: Vec<String>,
+    /// Bound project id; set to limit this key to one project's profiles.
+    #[serde(default)]
+    project_id: Option<String>,
+    /// Relative lifetime in seconds; omitted/0 = never expires.
+    #[serde(default)]
+    expires_in_secs: Option<u64>,
+}
+
+async fn list_api_keys() -> ApiResult {
+    let keys = crate::api_keys::list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out: Vec<Value> = keys.iter().map(crate::api_keys::public_view).collect();
+    Ok(Json(json!(out)))
+}
+
+async fn create_api_key(Json(body): Json<CreateApiKeyReq>) -> ApiResult {
+    let (key, secret) =
+        crate::api_keys::create(crate::api_keys::CreateReq {
+            name: body.name,
+            permissions: body.permissions,
+            project_id: body.project_id,
+            expires_in_secs: body.expires_in_secs,
+        })
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    // The plaintext secret is single-use: returned exactly once.
+    let mut view = crate::api_keys::public_view(&key);
+    if let Value::Object(m) = &mut view {
+        m.insert("secret".into(), Value::String(secret));
+    }
+    Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+struct ApiKeyPatchReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    permissions: Option<Vec<String>>,
+    /// Some(None) clears the project binding.
+    #[serde(default)]
+    project_id: Option<Option<String>>,
+    /// Some(None) clears the expiry.
+    #[serde(default)]
+    expires_at: Option<Option<u64>>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+async fn update_api_key(Path(id): Path<String>, Json(body): Json<ApiKeyPatchReq>) -> ApiResult {
+    let key = crate::api_keys::update(
+        &id,
+        body.name,
+        body.permissions,
+        body.project_id,
+        body.expires_at,
+        body.enabled,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(crate::api_keys::public_view(&key)))
+}
+
+async fn delete_api_key(Path(id): Path<String>) -> ApiResult {
+    let removed = crate::api_keys::delete(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !removed {
+        return Err(err(StatusCode::NOT_FOUND, "api key not found"));
+    }
+    Ok(Json(json!({ "ok": true, "deleted": id })))
+}
+
+/// The prepend hop a chained launch/test would use, resolved from the
+/// current Settings -> Network environment exactly like `launch` does.
+/// `None` means no upstream is configured (chaining stays off). Shared by the
+/// HTTP endpoint and the `proxy_chain_test` Tauri command.
+pub fn resolve_current_upstream() -> anyhow::Result<Option<crate::settings::UpstreamProxy>> {
+    let settings = crate::settings::load()?;
+    Ok(match settings.network_mode.as_str() {
+        "custom" => settings.network_proxy.clone(),
+        "system" => crate::settings::system_proxy()
+            .and_then(|raw| crate::settings::UpstreamProxy::parse_proxy_string(&raw)),
+        _ => None,
+    })
+}
+
+// ---- chained proxy link test (链式代理测试) ----
+
+/// `POST /proxies/:id/test/chain`: probe hop1 (Settings network env -> bound
+/// proxy), hop2 (bound proxy -> example.com), and the full chain through a
+/// temporary loopback forwarder. Resolves the prepend hop exactly like
+/// `launch::launch_profile_synced_inner` does.
+async fn test_proxy_chain(Path(id): Path<String>) -> ApiResult {
+    let entry = crate::proxy::get(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("proxy not found: {id}")))?;
+    if !entry.use_upstream {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "this proxy has 'use network environment as upstream' off; a chained launch would not apply",
+        ));
+    }
+    let upstream = resolve_current_upstream()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let Some(upstream) = upstream else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "no upstream network environment configured (Settings -> Network); set it to System or Custom to test a chain",
+        ));
+    };
+    let outcome = crate::chain::test(&upstream, &entry).await;
+    let value = serde_json::to_value(outcome)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(value))
+}
+
 /// Profiles that are open right now, enriched with the profile name, folder,
 /// bound proxy label and whether the cookies robot is running on it.
 async fn list_running() -> ApiResult {
@@ -1131,6 +1411,11 @@ async fn list_running() -> ApiResult {
                 "robot_running": crate::robot::is_running(&r.profile_id),
                 "folder": meta.map(|m| m.folder.clone()).unwrap_or_default(),
                 "proxy": proxy_label,
+                // Chain bridge port when this launch applied a chained proxy
+                // (Settings network env -> bound proxy).
+                "chain_port": crate::chain::port_for(&r.profile_id),
+                "project_id": meta.and_then(|m| m.project_id.clone()),
+                "engine_id": meta.and_then(|m| m.engine_id.clone()),
             })
         })
         .collect();
@@ -2186,6 +2471,439 @@ async fn sms_cancel_ep(Path(id): Path<String>) -> ApiResult {
     Ok(Json(json!(out)))
 }
 
+// ---- UI-level replay (UI 级操作录制回放) ----
+// REST mirror of the Tauri ui_replay_* commands: record a login / signup flow
+// once (CDP input instrumentation), save it as a reusable UI replay, then
+// replay the identical steps in every window of a project — batch
+// registration / account warming with the shared cache hitting on every run.
+
+/// GET /ui-replays — all saved UI replays, newest first.
+async fn ui_replays_list_ep() -> ApiResult {
+    let list = crate::ui_replay::list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out: Vec<Value> = list.iter().map(|r| crate::ui_replay::as_value(r)).collect();
+    Ok(Json(json!(out)))
+}
+
+/// POST /ui-replays — create / update (empty id = new).
+async fn ui_replays_create_ep(Json(body): Json<crate::ui_replay::UiReplayInput>) -> ApiResult {
+    let out = crate::ui_replay::save_entry(body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::notify_store_changed("ui_replays");
+    Ok(Json(json!(crate::ui_replay::as_value(&out))))
+}
+
+/// GET /ui-replays/:id — one UI replay.
+async fn get_ui_replay_ep(Path(id): Path<String>) -> ApiResult {
+    let r = crate::ui_replay::get(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(json!(crate::ui_replay::as_value(&r))))
+}
+
+/// PATCH /ui-replays/:id — update an existing UI replay.
+async fn update_ui_replay_ep(
+    Path(id): Path<String>,
+    Json(body): Json<crate::ui_replay::UiReplayInput>,
+) -> ApiResult {
+    let mut input = body;
+    input.id = id;
+    let out = crate::ui_replay::save_entry(input).map_err(|e| {
+        if e.to_string().starts_with("no ui replay") {
+            err(StatusCode::NOT_FOUND, e.to_string())
+        } else {
+            err(StatusCode::BAD_REQUEST, e.to_string())
+        }
+    })?;
+    crate::notify_store_changed("ui_replays");
+    Ok(Json(json!(crate::ui_replay::as_value(&out))))
+}
+
+/// DELETE /ui-replays/:id — remove a UI replay.
+async fn delete_ui_replay_ep(Path(id): Path<String>) -> ApiResult {
+    let removed = crate::ui_replay::delete(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": removed })))
+}
+
+/// POST /ui-replays/record/start — instrument a live profile and capture
+/// click / fill / scroll / navigation steps.
+async fn ui_replay_record_start_ep(Json(body): Json<ProfileActionBody>) -> ApiResult {
+    crate::ui_replay::record_start(&body.profile_id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "profile_id": body.profile_id, "recording": true })))
+}
+
+/// POST /ui-replays/record/status — is the profile recording right now?
+async fn ui_replay_record_status_ep(Json(body): Json<ProfileActionBody>) -> ApiResult {
+    let info = crate::ui_replay::record_status(&body.profile_id);
+    Ok(Json(json!(info)))
+}
+
+#[derive(Deserialize)]
+struct UiReplayRecordStopBody {
+    profile_id: String,
+    name: String,
+    description: Option<String>,
+    project_id: Option<String>,
+}
+
+/// POST /ui-replays/record/stop — flush captured steps and save the flow as a
+/// reusable UI replay template.
+async fn ui_replay_record_stop_ep(Json(body): Json<UiReplayRecordStopBody>) -> ApiResult {
+    let out = crate::ui_replay::record_stop(
+        &body.profile_id,
+        &body.name,
+        body.description.as_deref().unwrap_or(""),
+        body.project_id.as_deref(),
+    )
+    .await
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::notify_store_changed("ui_replays");
+    Ok(Json(json!(crate::ui_replay::as_value(&out))))
+}
+
+#[derive(Deserialize)]
+struct UiReplayRunBody {
+    profile_id: String,
+    #[serde(default)]
+    headless: bool,
+}
+
+/// POST /ui-replays/:id/run — replay a saved UI flow on one profile (starts
+/// an async run; poll /profiles/:id/ui-replay/status).
+async fn run_ui_replay_ep(Path(id): Path<String>, Json(body): Json<UiReplayRunBody>) -> ApiResult {
+    let started = crate::ui_replay::start(&body.profile_id, &id, body.headless)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({
+        "replay_id": id,
+        "profile_id": body.profile_id,
+        "started": started,
+    })))
+}
+
+/// GET /profiles/:id/ui-replay/status — poll a single-profile run.
+async fn ui_replay_status_ep(Path(id): Path<String>) -> ApiResult {
+    let st = crate::ui_replay::status(&id);
+    Ok(Json(json!(st)))
+}
+
+/// POST /profiles/:id/ui-replay/stop — abort a single-profile run.
+async fn stop_ui_replay_ep(Path(id): Path<String>) -> ApiResult {
+    let stopped = crate::ui_replay::stop(&id);
+    Ok(Json(json!({ "profile_id": id, "stopped": stopped })))
+}
+
+#[derive(Deserialize)]
+struct UiReplayBatchBody {
+    profiles: Vec<String>,
+    #[serde(default)]
+    concurrency: Option<usize>,
+}
+
+/// POST /ui-replays/:id/batch — replay across an explicit profile list,
+/// capped by `concurrency` (1..16 windows at once).
+async fn run_ui_replay_batch_ep(
+    Path(id): Path<String>,
+    Json(body): Json<UiReplayBatchBody>,
+) -> ApiResult {
+    let out = crate::ui_replay::start_batch(&id, None, body.profiles, body.concurrency.unwrap_or(2))
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
+/// GET /ui-replays/:id/batch/status — poll a batch run (live progress).
+async fn ui_replay_batch_status_ep(Path(id): Path<String>) -> ApiResult {
+    let st = crate::ui_replay::batch_status(&id);
+    Ok(Json(json!(st)))
+}
+
+/// POST /ui-replays/:id/batch/stop — abort the running batch.
+async fn stop_ui_replay_batch_ep(Path(id): Path<String>) -> ApiResult {
+    let stopped = crate::ui_replay::stop_batch(&id);
+    Ok(Json(json!({ "replay_id": id, "stopped": stopped })))
+}
+
+#[derive(Deserialize)]
+struct ProjectReplayRunBody {
+    replay_id: String,
+    #[serde(default)]
+    concurrency: Option<usize>,
+}
+
+// ---- projects (shared-cache groups) ----
+
+#[derive(Deserialize)]
+struct ProjectReq {
+    name: String,
+    notes: Option<String>,
+    fingerprint_template_id: Option<String>,
+    save_data: Option<String>,
+    max_concurrency: Option<u32>,
+    cache_budget_mb: Option<u32>,
+    /// Auto-delete TTL in seconds since last use; omitted/0 = keep forever.
+    /// Auto-created projects (via project_id/project_name on profiles) get
+    /// 1800 by default instead and are swept when idle past the TTL.
+    ttl_seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ProjectPatch {
+    name: Option<String>,
+    notes: Option<String>,
+    fingerprint_template_id: Option<String>,
+    save_data: Option<String>,
+    max_concurrency: Option<u32>,
+    cache_budget_mb: Option<u32>,
+    /// Auto-delete TTL in seconds since last use; 0 = keep forever.
+    ttl_seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ProjectProfilesReq {
+    count: Option<u32>,
+    name_prefix: Option<String>,
+}
+
+/// POST /projects/:id/clone — 项目级模板: clone a tuned project into N new
+/// projects (config only, no disk cache). `clone_profiles` additionally
+/// re-clones the source project's profiles into each new project.
+#[derive(Deserialize)]
+struct ProjectCloneReq {
+    /// Number of clones, clamped 1..=50.
+    count: Option<u32>,
+    /// Name prefix for clones; defaults to the source project name.
+    name_prefix: Option<String>,
+    /// Override TTL for the clones; 0 = keep forever, None = inherit source.
+    ttl_seconds: Option<u64>,
+    /// Also clone the source project's profiles (re-randomized fingerprints).
+    clone_profiles: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct SetProjectReq {
+    project_id: Option<String>,
+    /// TTL for an auto-created project; default 1800, 0 = forever.
+    ttl_seconds: Option<u64>,
+}
+
+async fn list_projects_ep() -> ApiResult {
+    let list = crate::projects::summary_list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(list)))
+}
+
+/// Live shared-cache geometry: capacity and shard count adapt to the current
+/// concurrency (effective_shards = clamp(running, 1, max_concurrency)).
+async fn projects_stats_ep() -> ApiResult {
+    let list = crate::projects::list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out: Vec<Value> = list
+        .into_iter()
+        .map(|p| {
+            let cache_mb = crate::projects::cache_bytes(&p.id) as f64 / (1024.0 * 1024.0);
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "notes": p.notes,
+                "fingerprint_template_id": p.fingerprint_template_id,
+                "save_data": p.save_data,
+                "max_concurrency": p.max_concurrency,
+                "cache_budget_mb": p.cache_budget_mb,
+                "cache_mb": (cache_mb * 100.0).round() / 100.0,
+                "running": crate::projects::running_count(&p.id),
+                "profiles": crate::projects::profile_count(&p.id),
+                "effective_shards": crate::projects::effective_shards(&p.id),
+                "created_at": p.created_at,
+                "updated_at": p.updated_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+/// Global public-asset cache stats: cross-project shared disk cache for
+/// whitelisted public CDN static resources (hits / misses / saved bytes /
+/// disk size / whitelist prefixes).
+async fn global_cache_stats_ep() -> ApiResult {
+    Ok(Json(crate::public_cache::stats()))
+}
+
+/// Clear the global public-asset cache (frees disk; project caches untouched).
+async fn clear_global_cache_ep() -> ApiResult {
+    let freed = crate::public_cache::clear()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::public_cache::reset_counters();
+    Ok(Json(json!({ "ok": true, "freed_bytes": freed })))
+}
+
+async fn get_project_ep(Path(id): Path<String>) -> ApiResult {
+    let p = crate::projects::get(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
+    Ok(Json(serde_json::to_value(p).unwrap_or(Value::Null)))
+}
+
+async fn create_project_ep(Json(body): Json<ProjectReq>) -> ApiResult {
+    let mut p = crate::projects::Project::default();
+    p.name = body.name.trim().to_string();
+    p.notes = body.notes.unwrap_or_default();
+    p.fingerprint_template_id =
+        body.fingerprint_template_id.filter(|s| !s.trim().is_empty());
+    p.save_data = body.save_data.filter(|s| !s.trim().is_empty());
+    p.max_concurrency = body
+        .max_concurrency
+        .unwrap_or(crate::projects::DEFAULT_MAX_CONCURRENCY);
+    p.cache_budget_mb = body
+        .cache_budget_mb
+        .unwrap_or(crate::projects::DEFAULT_CACHE_BUDGET_MB);
+    p.ttl_seconds = match body.ttl_seconds {
+        Some(0) | None => None,
+        Some(t) => Some(t),
+    };
+    let out = crate::projects::save_entry(p)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::notify_store_changed("projects");
+    Ok(Json(serde_json::to_value(out).unwrap_or(Value::Null)))
+}
+
+async fn update_project_ep(Path(id): Path<String>, Json(body): Json<ProjectPatch>) -> ApiResult {
+    let mut p = crate::projects::get(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
+    if let Some(name) = body.name {
+        if !name.trim().is_empty() {
+            p.name = name.trim().to_string();
+        }
+    }
+    if let Some(notes) = body.notes {
+        p.notes = notes;
+    }
+    if let Some(t) = body.fingerprint_template_id {
+        p.fingerprint_template_id = if t.trim().is_empty() {
+            None
+        } else {
+            Some(t.trim().to_string())
+        };
+    }
+    if let Some(sd) = body.save_data {
+        p.save_data = if sd.trim().is_empty() {
+            None
+        } else {
+            Some(sd.trim().to_string())
+        };
+    }
+    if let Some(mc) = body.max_concurrency {
+        p.max_concurrency = mc;
+    }
+    if let Some(cb) = body.cache_budget_mb {
+        p.cache_budget_mb = cb;
+    }
+    if let Some(ttl) = body.ttl_seconds {
+        p.ttl_seconds = if ttl == 0 { None } else { Some(ttl) };
+    }
+    let out = crate::projects::save_entry(p)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::notify_store_changed("projects");
+    Ok(Json(serde_json::to_value(out).unwrap_or(Value::Null)))
+}
+
+async fn delete_project_ep(Path(id): Path<String>) -> ApiResult {
+    crate::projects::delete(&id).map_err(|e| {
+        // A running profile holds the cache open on Windows -> conflict.
+        err(StatusCode::CONFLICT, e.to_string())
+    })?;
+    crate::notify_store_changed("projects");
+    crate::notify_store_changed("profiles");
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn create_project_profiles_ep(
+    Path(id): Path<String>,
+    Json(body): Json<ProjectProfilesReq>,
+) -> ApiResult {
+    let metas = crate::create_in_project_core(
+        crate::main_window().as_ref(),
+        &id,
+        body.count.unwrap_or(1),
+        body.name_prefix.as_deref(),
+        None,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::notify_store_changed("profiles");
+    Ok(Json(serde_json::to_value(metas).unwrap_or(Value::Null)))
+}
+/// 项目模板克隆: config (绑定指纹模板 + 省流默认 + 并发/缓存预算 + TTL)
+/// + 可选 profiles 一起复制成 N 个新项目; 各克隆从空共享缓存起步.
+async fn clone_project_ep(Path(id): Path<String>, Json(body): Json<ProjectCloneReq>) -> ApiResult {
+    let out = crate::projects::clone_project(
+        &id,
+        body.name_prefix.as_deref(),
+        body.count.unwrap_or(1),
+        body.ttl_seconds,
+        body.clone_profiles.unwrap_or(false),
+    )
+    .map_err(|e| match e.to_string() {
+        s if s.contains("project not found") => err(StatusCode::NOT_FOUND, s),
+        s => err(StatusCode::BAD_REQUEST, s),
+    })?;
+    crate::notify_store_changed("projects");
+    if body.clone_profiles.unwrap_or(false) {
+        crate::notify_store_changed("profiles");
+    }
+    Ok(Json(serde_json::to_value(out).unwrap_or(Value::Null)))
+}
+/// 项目健康分快照 (最近一次指纹一致性巡检)。还没跑过时返回
+/// `{ "project_id": ..., "checked": false }`。
+async fn project_health_ep(Path(id): Path<String>) -> ApiResult {
+    match crate::project_health::get_snapshot(&id) {
+        Some(snap) => Ok(Json(snap)),
+        None => Ok(Json(json!({
+            "project_id": id,
+            "checked": false,
+        }))),
+    }
+}
+
+/// 对项目内正在运行的 profile 实时跑一次指纹一致性巡检并更新快照。
+async fn project_health_check_ep(Path(id): Path<String>) -> ApiResult {
+    let report = crate::project_health::run_check(&id)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(report))
+}
+
+/// POST /projects/:id/replays/run — 项目级批量回放: replay a saved UI flow in
+/// every profile window of a project (新窗口逐个回放, 共享缓存全命中).
+async fn project_replay_run_ep(Path(id): Path<String>, Json(body): Json<ProjectReplayRunBody>) -> ApiResult {
+    let out = crate::ui_replay::start_project(&id, &body.replay_id, body.concurrency.unwrap_or(2))
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
+async fn set_profile_project_ep(Path(id): Path<String>, Json(body): Json<SetProjectReq>) -> ApiResult {
+    let (resolved, created) = crate::projects::resolve(
+        body.project_id.as_deref(),
+        None,
+        body.ttl_seconds,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if created {
+        crate::notify_store_changed("projects");
+    }
+    crate::profile::set_project(&id, resolved.as_deref())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::notify_store_changed("profiles");
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn clear_profile_project_ep(Path(id): Path<String>) -> ApiResult {
+    crate::profile::set_project(&id, None)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::notify_store_changed("profiles");
+    Ok(Json(json!({ "ok": true })))
+}
+
 // ---- server ----
 
 fn api_router() -> Router {
@@ -2215,6 +2933,9 @@ fn api_router() -> Router {
         .route("/running", get(list_running))
         .route("/proxies", get(list_proxies).post(add_proxy))
         .route("/proxies/:id", delete(delete_proxy))
+        .route("/proxies/:id/test/chain", post(test_proxy_chain))
+        .route("/api-keys", get(list_api_keys).post(create_api_key))
+        .route("/api-keys/:id", patch(update_api_key).delete(delete_api_key))
         .route("/extensions", get(list_extensions).post(add_extension))
         .route("/extensions/:id", delete(delete_extension))
         .route("/bookmarks", get(list_bookmarks).post(save_bookmark))
@@ -2238,6 +2959,7 @@ fn api_router() -> Router {
         .route("/profiles/:id/net-rules", get(list_net_rules).put(set_net_rule).delete(clear_net_rules))
         .route("/profiles/:id/net-rules/:rule_id", delete(delete_net_rule))
         .route("/profiles/:id/save-data", get(get_save_data_ep).put(set_save_data_ep))
+        .route("/profiles/:id/project", put(set_profile_project_ep).delete(clear_profile_project_ep))
         .route("/profiles/:id/init-scripts", get(list_init_scripts_ep).post(inject_init_script_ep))
         .route("/profiles/:id/init-scripts/:index", delete(delete_init_script_ep))
         .route("/profiles/:id/packets", get(list_packets_ep).delete(clear_packets_ep))
@@ -2251,6 +2973,27 @@ fn api_router() -> Router {
         .route("/replays/:id", get(get_replay_ep).put(update_replay_ep).delete(delete_replay_ep))
         .route("/replays/:id/run", post(run_replay_ep))
         .route("/replays/:id/batch", post(run_replay_batch_ep))
+        .route("/projects", get(list_projects_ep).post(create_project_ep))
+        .route("/projects/stats", get(projects_stats_ep))
+        .route("/projects/cache-stats", get(global_cache_stats_ep))
+        .route("/projects/cache", delete(clear_global_cache_ep))
+        .route("/projects/:id", get(get_project_ep).patch(update_project_ep).delete(delete_project_ep))
+        .route("/projects/:id/profiles", post(create_project_profiles_ep))
+        .route("/projects/:id/clone", post(clone_project_ep))
+        .route("/projects/:id/health", get(project_health_ep))
+        .route("/projects/:id/health/check", post(project_health_check_ep))
+    .route("/ui-replays", get(ui_replays_list_ep).post(ui_replays_create_ep))
+    .route("/ui-replays/:id", get(get_ui_replay_ep).patch(update_ui_replay_ep).delete(delete_ui_replay_ep))
+    .route("/ui-replays/record/start", post(ui_replay_record_start_ep))
+    .route("/ui-replays/record/status", post(ui_replay_record_status_ep))
+    .route("/ui-replays/record/stop", post(ui_replay_record_stop_ep))
+    .route("/ui-replays/:id/run", post(run_ui_replay_ep))
+    .route("/ui-replays/:id/batch", post(run_ui_replay_batch_ep))
+    .route("/ui-replays/:id/batch/status", get(ui_replay_batch_status_ep))
+    .route("/ui-replays/:id/batch/stop", post(stop_ui_replay_batch_ep))
+    .route("/profiles/:id/ui-replay/status", get(ui_replay_status_ep))
+    .route("/profiles/:id/ui-replay/stop", post(stop_ui_replay_ep))
+    .route("/projects/:id/replays/run", post(project_replay_run_ep))
         .route("/profiles/:id/replays/import", post(import_packet_replay_ep))
         .route("/agents/docs", get(docs_list_ep).post(docs_create_ep))
         .route("/agents/docs/search", get(docs_search_ep))
@@ -2268,7 +3011,9 @@ fn api_router() -> Router {
         .route("/sms/orders/:id/finish", post(sms_finish_ep))
         .route("/sms/orders/:id/cancel", post(sms_cancel_ep))
         .nest("/v1", crate::openai_api::router())
+        // auth (identity) runs first, then authorize (scoped API-key rules).
         .route_layer(middleware::from_fn(auth))
+        .route_layer(middleware::from_fn(authorize))
 }
 
 pub async fn serve(secret: String, port: u16) {

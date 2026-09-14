@@ -8,7 +8,28 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
+/// Test-only replacement for `config_root`; lets unit tests write into a
+/// temp dir instead of the real `%APPDATA%/forxybrowser`. The override is
+/// compiled out in production builds, so normal runs are unaffected.
+fn config_root_cell() -> &'static RwLock<Option<PathBuf>> {
+    static CELL: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+    CELL.get_or_init(|| RwLock::new(None))
+}
+
+#[cfg(test)]
+pub fn set_config_root_for_test(root: Option<PathBuf>) {
+    if let Ok(mut g) = config_root_cell().write() {
+        *g = root;
+    }
+}
+
 pub fn config_root() -> Result<PathBuf> {
+    if let Ok(guard) = config_root_cell().read() {
+        if let Some(p) = guard.as_ref() {
+            std::fs::create_dir_all(p)?;
+            return Ok(p.clone());
+        }
+    }
     let base = dirs::config_dir().context("OS config dir unavailable")?;
     let root = base.join("forxybrowser");
     std::fs::create_dir_all(&root)?;
@@ -163,3 +184,6 @@ pub fn bookmarks_path() -> Result<PathBuf> {
     Ok(config_root()?.join("bookmarks.json"))
 }
 
+pub fn api_keys_path() -> Result<PathBuf> {
+    Ok(config_root()?.join("api_keys.json"))
+}

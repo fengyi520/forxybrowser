@@ -42,6 +42,11 @@ pub struct ProfileMeta {
     /// Profile-level data-saver (省流) mode; absent = off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_data: Option<String>,
+    /// Owning project id (projects/); None = standalone profile. Project
+    /// membership drives the shared HTTP disk cache and, at creation, an
+    /// optional bound fingerprint template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 
 }
 
@@ -107,6 +112,9 @@ pub struct StoredMeta {
     /// | "images_video_font". None = off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_data: Option<String>,
+    /// Owning project id (projects/); None = standalone profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -181,6 +189,7 @@ pub fn list_all() -> Result<Vec<ProfileMeta>> {
             network: stored.meta.network,
             network_proxy: stored.meta.network_proxy,
             save_data: stored.meta.save_data,
+            project_id: stored.meta.project_id,
         });
     }
     // Pinned first, then newest-first by created_at; name fallback for same-second ties.
@@ -413,6 +422,7 @@ pub fn clone_profile(id: &str) -> Result<ProfileMeta> {
         network: src.meta.network,
         network_proxy: src.meta.network_proxy,
         save_data: src.meta.save_data,
+        project_id: src.meta.project_id,
     })
 }
 
@@ -434,6 +444,57 @@ pub fn set_folder(id: &str, folder: &str) -> Result<()> {
     let body = serde_json::to_string_pretty(&p)?;
     fs::write(path, body)?;
     Ok(())
+}
+
+/// Assign (or clear, with None) the owning project of a profile.
+pub fn set_project(id: &str, project_id: Option<&str>) -> Result<()> {
+    let mut p = load_raw(id)?;
+    p.meta.project_id = project_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let path = path_for(&p.meta.id)?;
+    let body = serde_json::to_string_pretty(&p)?;
+    fs::write(path, body)?;
+    Ok(())
+}
+
+/// Detach every profile that belongs to `project_id`; returns how many were
+/// re-tagged. Called when a project is deleted so no profile resurrects a
+/// dead project id through a later edit.
+pub fn clear_project(project_id: &str) -> Result<usize> {
+    let dir = store::profiles_dir()?;
+    let mut n = 0;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(body) = fs::read_to_string(entry.path()) else { continue };
+        let Ok(mut stored): std::result::Result<StoredProfile, _> = serde_json::from_str(&body)
+        else {
+            continue;
+        };
+        if stored.meta.project_id.as_deref() == Some(project_id) {
+            stored.meta.project_id = None;
+            if let Ok(out) = serde_json::to_string_pretty(&stored) {
+                let _ = fs::write(entry.path(), out);
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Non-temporary persisted profiles that belong to a project.
+pub fn count_in_project(project_id: &str) -> usize {
+    let Ok(dir) = store::profiles_dir() else { return 0 };
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        .filter_map(|e| fs::read_to_string(e.path()).ok())
+        .filter_map(|body| serde_json::from_str::<StoredProfile>(&body).ok())
+        .filter(|s| !s.meta.temporary && s.meta.project_id.as_deref() == Some(project_id))
+        .count()
 }
 
 /// Retag profiles from folder `old` to `new`; returns count.

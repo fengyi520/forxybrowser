@@ -233,6 +233,7 @@ pub fn restore(id: &str) -> Result<profile::ProfileMeta> {
         network: stored.meta.network.clone(),
         network_proxy: stored.meta.network_proxy.clone(),
         save_data: stored.meta.save_data.clone(),
+        project_id: stored.meta.project_id.clone(),
     })
 }
 

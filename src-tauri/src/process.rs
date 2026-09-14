@@ -89,6 +89,10 @@ impl Tracker {
             if let Ok(mut g) = Self::shared().inner.lock() {
                 g.remove(&profile_id);
             }
+            // The chain bridge port is tied to the running engine; forget it
+            // once that engine exits so a stopped profile stops appearing as
+            // chained in /running.
+            crate::chain::clear_port(&profile_id);
             // Stop the protocol-level Fetch interception worker (方案B) — its
             // CDP endpoint is gone, so retrying would just spin.
             crate::fetch_intercept::stop_worker(&profile_id);

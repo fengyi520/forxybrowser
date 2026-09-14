@@ -174,13 +174,42 @@ fn tools() -> Value {
             "parameters": { "type": "object", "properties": {} }
         }},
         { "type": "function", "function": {
+            "name": "projects_list",
+            "description": "List projects (shared-cache groups for batch registration / warming). Each project has an id, name, optional bound fingerprint template, max concurrency, cache budget and ttl_seconds; profiles inside a project share one CDN disk cache and optional same fingerprint template.",
+            "parameters": { "type": "object", "properties": {} }
+        }},
+        { "type": "function", "function": {
+            "name": "projects_delete",
+            "description": "Delete a project AND its shared cache directory. Its profiles are detached first (they become standalone); it fails while a profile of the project is still running, so stop those profiles first.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "Project id to delete." }
+                },
+                "required": ["project_id"]
+            }
+        }},
+        { "type": "function", "function": {
+            "name": "projects_cache_stats",
+            "description": "Global public-asset cache stats (cross-project shared disk cache for whitelisted public CDN static assets such as chatgpt.com/cdn/ JS/CSS): hits, misses, hit_rate, saved_mb, cache_size_mb and whitelisted prefixes. Assets downloaded once are reused by every profile/project, cutting per-account traffic.",
+            "parameters": { "type": "object", "properties": {} }
+        }},
+        { "type": "function", "function": {
+            "name": "projects_cache_clear",
+            "description": "Clear the global public-asset cache (frees disk; profile and project caches are untouched). Returns freed_bytes.",
+            "parameters": { "type": "object", "properties": {} }
+        }},
+        { "type": "function", "function": {
             "name": "create_profile",
-            "description": "Create a browser profile with a freshly generated fingerprint. Returns the new profile id.",
+            "description": "Create a browser profile with a freshly generated fingerprint. Returns the new profile id (and project_id when a project was joined or auto-created).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Optional profile name." },
-                    "proxy": { "type": "string", "description": "Optional proxy to bind, format [socks5://|http://|https://]host:port[:user:pass]. It is added to the proxy store, tested, and bound to the profile. Without it the profile uses the global network setting." }
+                    "proxy": { "type": "string", "description": "Optional proxy to bind, format [socks5://|http://|https://]host:port[:user:pass]. It is added to the proxy store, tested, and bound to the profile. Without it the profile uses the global network setting." },
+                    "project_id": { "type": "string", "description": "Optional owning project id (see projects_list). Auto-created when it does not exist yet; sending the same project_id again renews its TTL. The profile then joins the project's shared CDN disk cache at launch and, when the project is bound to a fingerprint template, starts with that template's platform+version+timezone fingerprint." },
+                    "project_name": { "type": "string", "description": "Optional: auto-create a NEW project by this name and join it (name de-duplicated with a suffix when taken). Use project_id instead when you need to re-join/renew the same project across calls." },
+                    "ttl_seconds": { "type": "integer", "description": "Lifetime (seconds) for an auto-created project, default 1800 (30 min); 0 = keep forever. Idle projects are auto-deleted with their cache once the TTL passes without use." }
                 }
             }
         }},
@@ -807,6 +836,12 @@ Common workflows:\
   touching scripts, styles, XHR/fetch or the document. Remind the user that \
   captcha pages need mode back to \"off\" first because their graphic-challenge \
   images are blocked too.\
+- projects (batch/shared cache) -> for batch registration or warming, list projects \
+  with projects_list; pass a project's id as project_id in create_profile to join it. \
+  Profiles under a project share one CDN disk cache at launch (fewer re-downloads of \
+  public JS/CSS) and, when the project is bound to a fingerprint template, the same \
+  platform+version+timezone fingerprint. Cookies, logins and localStorage stay \
+  per-profile and are never shared.\
 - troubleshooting: before guessing at a fix, call docs_search with the error \
   text / feature name to pull the exact remedy from the documentation index.\
 Report results concisely as plain text; state clearly when a profile is not \
@@ -906,6 +941,29 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
                 .collect();
             Ok(json!({ "profiles": items }))
         }
+        "projects_list" => {
+            let items = crate::projects::summary_list().map_err(|e| e.to_string())?;
+            Ok(json!({ "projects": items }))
+        }
+        "projects_delete" => {
+            let pid = args
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "project_id is required".to_string())?;
+            crate::projects::delete(pid).map_err(|e| e.to_string())?;
+            crate::notify_store_changed("projects");
+            crate::notify_store_changed("profiles");
+            Ok(json!({ "deleted": true, "project_id": pid }))
+        }
+        "projects_cache_stats" => {
+            Ok(crate::public_cache::stats())
+        }
+        "projects_cache_clear" => {
+            let freed = crate::public_cache::clear().map_err(|e| e.to_string())?;
+            crate::public_cache::reset_counters();
+            Ok(json!({ "ok": true, "freed_bytes": freed }))
+        }
         "create_profile" => {
             let name = args
                 .get("name")
@@ -917,21 +975,60 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty());
-            // Fresh fingerprint → persist → return id.
-            let created = crate::api::create_with_fingerprint(name, proxy)
-                .await
-                .map_err(|(_, e)| e)?;
-            let id = created
-                .get("id")
+            let project_id = args
+                .get("project_id")
                 .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let out_name = created
-                .get("name")
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            let project_name = args
+                .get("project_name")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            Ok(json!({ "id": id, "name": out_name }))
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            let ttl = args.get("ttl_seconds").and_then(|v| v.as_u64());
+            // Resolve the project: join an existing one, or auto-create it
+            // (project_id idempotently / project_name with a de-duped name),
+            // renewing its TTL either way.
+            let (pid, created) = crate::projects::resolve(
+                project_id.as_deref(),
+                project_name.as_deref(),
+                ttl,
+            )
+            .map_err(|e| e.to_string())?;
+            if created {
+                crate::notify_store_changed("projects");
+            }
+            let joined_project = pid.clone();
+            let (id, out_name) = if let Some(pid) = pid {
+                // In-project creation: bound template → every profile shares the
+                // platform+version+timezone fingerprint; unbound → fresh random.
+                // The profile is stamped with the project so its launch mounts
+                // the project's shared CDN disk cache.
+                let metas = crate::create_in_project_core(None, &pid, 1, name.as_deref(), proxy.as_deref())
+                    .map_err(|e| e)?;
+                let m = metas
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "project created no profile".to_string())?;
+                (m.id, m.name)
+            } else {
+                // Fresh fingerprint → persist → return id.
+                let created = crate::api::create_with_fingerprint(name, proxy)
+                    .await
+                    .map_err(|(_, e)| e)?;
+                let id = created
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let out_name = created
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (id, out_name)
+            };
+            Ok(json!({ "id": id, "name": out_name, "project_id": joined_project }))
         }
         "start_profile" => {
             let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();

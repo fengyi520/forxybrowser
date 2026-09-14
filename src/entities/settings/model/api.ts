@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Settings, ApiInfo, DataRootInfo, McpInstall, WebhookSettings, WebhookTestResult, SystemProxyGeo, AgentDoc, AgentDocList } from "./types";
+import type { Settings, ApiInfo, DataRootInfo, McpInstall, WebhookSettings, WebhookTestResult, SystemProxyGeo, AgentDoc, AgentDocList, ApiKey, ApiKeyPatch, ApiKeyWithSecret } from "./types";
 
 export const settingsGet = () => invoke<Settings>("settings_get");
 export const settingsSave = (value: Settings) => invoke("settings_save", { value });
@@ -52,3 +52,31 @@ export const docsPickAndReadFile = async () => {
 
 /** Moves the data; progress arrives as `data-migration` events. */
 export const dataRootMigrate = (path: string) => invoke<number>("data_root_migrate", { path });
+
+// ---- API Key 管理 (long-lived scoped keys) ----
+
+export const apiKeysList = () => invoke<ApiKey[]>("api_keys_list");
+export const apiKeysCreate = (input: {
+  name: string;
+  permissions?: string[];
+  project_id?: string | null;
+  expires_in_secs?: number | null;
+}) =>
+  invoke<ApiKeyWithSecret>("api_keys_create", {
+    name: input.name,
+    permissions: input.permissions ?? [],
+    project_id: input.project_id ?? null,
+    expires_in_secs: input.expires_in_secs ?? null,
+  });
+/** `undefined` in the patch keeps the value; explicit `null` clears it. */
+export const apiKeysUpdate = (id: string, patch: ApiKeyPatch) =>
+  invoke<ApiKey>("api_keys_update", {
+    id,
+    name: patch.name ?? null,
+    permissions: patch.permissions ?? null,
+    project_id: patch.project_id !== undefined ? patch.project_id : undefined,
+    expires_at: patch.expires_at !== undefined ? patch.expires_at : undefined,
+    enabled: patch.enabled ?? null,
+  });
+export const apiKeysDelete = (id: string) => invoke<boolean>("api_keys_delete", { id });
+export const apiKeysRotate = (id: string) => invoke<ApiKeyWithSecret>("api_keys_rotate", { id });

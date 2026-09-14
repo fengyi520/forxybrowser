@@ -2,6 +2,7 @@
 #![recursion_limit = "512"]
 
 mod profile_icon;
+mod api_keys;
 mod api;
 mod bookmarks;
 mod chain;
@@ -34,6 +35,10 @@ mod agent_tools;
 mod agent_docs;
 mod alerts;
 mod fingerprint_templates;
+mod projects;
+mod project_health;
+mod public_cache;
+mod ui_replay;
 mod proxy_pool;
 mod store;
 mod sync_bus;
@@ -42,7 +47,7 @@ mod trash;
 mod vault;
 mod webhook;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// App handle set in `run()` setup; lets the axum API reach a webview window.
 static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
@@ -579,6 +584,7 @@ pub fn save_profile_core(
         network: stored.meta.network,
         network_proxy: stored.meta.network_proxy,
         save_data: stored.meta.save_data,
+        project_id: stored.meta.project_id,
     })
 }
 
@@ -840,7 +846,7 @@ pub(crate) fn create_from_fingerprint_core(
 /// Template payload -> a fresh profile config map (same shape the Fingerprints
 /// page saves). Noise seeds are reset to the auto sentinel so every new profile
 /// re-derives its own canvas/audio/WebGL noise from its fresh id.
-fn build_profile_from_template(
+pub(crate) fn build_profile_from_template(
     t: &fingerprint_templates::FingerprintTemplate,
     name: Option<&str>,
 ) -> serde_json::Map<String, Value> {
@@ -906,6 +912,94 @@ pub(crate) fn create_batch_from_fingerprint_template_core(
             Value::Object(build_profile_from_template(&t, Some(&name))),
             true,
         )?;
+        crate::notify_store_changed("profiles");
+        out.push(meta);
+    }
+    Ok(out)
+}
+
+/// Mint `count` fresh profiles under a project. Bound template => every
+/// profile starts from the project's fingerprint template; unbound => each
+/// profile gets its own fresh random fingerprint. Either way every profile is
+/// stamped with the project id (its `_meta` drives the shared disk cache).
+/// An optional `proxy` string is parsed, stored and bound to every profile
+/// (same as the REST create path).
+pub(crate) fn create_in_project_core(
+    window: Option<&tauri::WebviewWindow>,
+    project_id: &str,
+    count: u32,
+    name_prefix: Option<&str>,
+    proxy: Option<&str>,
+) -> Result<Vec<profile::ProfileMeta>, String> {
+    // Resolve (auto-create when missing) and renew the project TTL; the
+    // profile is stamped below so its launches share the project cache.
+    let (resolved, created) = projects::resolve(Some(project_id), None, None)
+        .map_err(|e| e.to_string())?;
+    if created {
+        crate::notify_store_changed("projects");
+    }
+    let pid = resolved.ok_or_else(|| "project id required".to_string())?;
+    let project = projects::get(&pid)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("unknown project id: {pid}"))?;
+    // Optional shared proxy for the batch: parsed + stored, then bound to
+    // every newly created profile (launch re-probes UDP live anyway).
+    let bound_proxy_id = match proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pstr) => {
+            let entry = crate::proxy::parse_single(pstr)
+                .ok_or_else(|| format!("unparseable proxy: {pstr}"))?;
+            let stored = crate::proxy::upsert_dedup(entry).map_err(|e| e.to_string())?;
+            crate::notify_store_changed("proxies");
+            Some(stored.id)
+        }
+        None => None,
+    };
+    let count = count.clamp(1, 100) as usize;
+    let prefix = name_prefix
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| project.name.clone());
+    let mut out = Vec::with_capacity(count);
+    for i in 1..=count {
+        let name = if count == 1 {
+            prefix.clone()
+        } else {
+            format!("{prefix} {i}")
+        };
+        let mut obj = if let Some(tid) = project.fingerprint_template_id.as_deref() {
+            let t = fingerprint_templates::get(tid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("unknown fingerprint template id: {tid}"))?;
+            build_profile_from_template(&t, Some(&name))
+        } else {
+            // Unbound project: a fresh random fingerprint per profile.
+            let mut cfg = crate::api::build_fresh_fingerprint(None).map_err(|e| e.to_string())?;
+            cfg.insert("name".into(), Value::String(name.clone()));
+            cfg.insert(
+                "_meta".into(),
+                json!({
+                    "id": "",
+                    "proxy_id": null,
+                    "last_launched_at": null,
+                    "engine_id": null,
+                    "gpu_preset_id": null,
+                }),
+            );
+            cfg
+        };
+        if let Some(m) = obj.get_mut("_meta").and_then(|v| v.as_object_mut()) {
+            m.insert("project_id".into(), Value::String(pid.clone()));
+            if let Some(proxy_id) = bound_proxy_id.as_ref() {
+                m.insert("proxy_id".into(), Value::String(proxy_id.clone()));
+            }
+            // Project data-saver default only when the profile doesn't carry its own.
+            if let Some(sd) = project.save_data.as_ref().filter(|s| !s.trim().is_empty()) {
+                if !m.contains_key("save_data") {
+                    m.insert("save_data".into(), Value::String(sd.clone()));
+                }
+            }
+        }
+        let meta = save_profile_core(window, Value::Object(obj), true)?;
         crate::notify_store_changed("profiles");
         out.push(meta);
     }
@@ -1132,6 +1226,28 @@ async fn proxy_full_test_chain(
     proxy::full_test_chain(&entry, &upstream)
         .await
         .map_err(|e| e.to_string())
+}
+/// Link-layer chain diagnostic for one proxy: hop1 (Settings network env ->
+/// this proxy), hop2 (this proxy -> example.com) and the full chain with exit
+/// geo, run through a temporary loopback forwarder. Mirrors
+/// `POST /proxies/:id/test/chain` on the local HTTP API.
+#[tauri::command]
+async fn proxy_chain_test(
+    entry: proxy::ProxyEntry,
+) -> Result<chain::ChainTestOutcome, String> {
+    if !entry.use_upstream {
+        return Err(
+            "this proxy has 'use network environment as upstream' off; a chained launch would not apply"
+                .into(),
+        );
+    }
+    let Some(upstream) = api::resolve_current_upstream().map_err(|e| e.to_string())? else {
+        return Err(
+            "no upstream network environment configured (Settings -> Network); set it to System or Custom to test a chain"
+                .into(),
+        );
+    };
+    Ok(chain::test(&upstream, &entry).await)
 }
 
 #[tauri::command]
@@ -2350,6 +2466,82 @@ fn api_regenerate_token() -> Result<Value, String> {
         "token": token,
     }))
 }
+// ---- API Key 管理 (long-lived scoped keys) ----
+
+/// All stored keys, client-facing shape (no hash, no secret).
+#[tauri::command]
+fn api_keys_list() -> Result<Vec<Value>, String> {
+    let keys = api_keys::list().map_err(|e| e.to_string())?;
+    Ok(keys.iter().map(api_keys::public_view).collect())
+}
+
+/// Create a key; the reply carries the single-use plaintext secret.
+#[tauri::command]
+fn api_keys_create(
+    name: String,
+    permissions: Vec<String>,
+    project_id: Option<String>,
+    expires_in_secs: Option<u64>,
+) -> Result<Value, String> {
+    let (key, secret) = api_keys::create(api_keys::CreateReq {
+        name,
+        permissions,
+        project_id,
+        expires_in_secs,
+    })
+    .map_err(|e| e.to_string())?;
+    let mut view = api_keys::public_view(&key);
+    if let Value::Object(m) = &mut view {
+        m.insert("secret".into(), Value::String(secret));
+    }
+    Ok(view)
+}
+
+/// Patch mutable fields. Tauri passes `undefined` as the outer `None` (leave
+/// untouched) and an explicit JSON `null` as `Some(Value::Null)` (clear), so
+/// both directions are expressible from the UI.
+#[tauri::command]
+fn api_keys_update(
+    id: String,
+    name: Option<String>,
+    permissions: Option<Vec<String>>,
+    project_id: Option<Value>,
+    expires_at: Option<Value>,
+    enabled: Option<bool>,
+) -> Result<Value, String> {
+    let project_id = project_id.map(|v| match v {
+        Value::Null => None,
+        Value::String(s) => Some(s),
+        other => Some(other.to_string()),
+    });
+    let expires_at = expires_at.map(|v| match v {
+        Value::Null => None,
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.parse::<u64>().ok(),
+        _ => None,
+    });
+    let key = api_keys::update(&id, name, permissions, project_id, expires_at, enabled)
+        .map_err(|e| e.to_string())?;
+    Ok(api_keys::public_view(&key))
+}
+
+/// Delete a key row (stops working immediately).
+#[tauri::command]
+fn api_keys_delete(id: String) -> Result<bool, String> {
+    api_keys::delete(&id).map_err(|e| e.to_string())
+}
+
+/// Rotate the secret of an existing key; keeps id/name/scope. Returns the row
+/// plus the single-use plaintext secret.
+#[tauri::command]
+fn api_keys_rotate(id: String) -> Result<Value, String> {
+    let (key, secret) = api_keys::rotate(&id).map_err(|e| e.to_string())?;
+    let mut view = api_keys::public_view(&key);
+    if let Value::Object(m) = &mut view {
+        m.insert("secret".into(), Value::String(secret));
+    }
+    Ok(view)
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Bring the main window back from the tray / minimized state and focus it.
@@ -2612,6 +2804,267 @@ fn profile_create_batch_from_fingerprint_template(
     )
 }
 
+// ---- Projects (项目：共享缓存 + 绑指纹模板) ----
+
+/// Compact project list for the UI cards.
+#[tauri::command]
+fn projects_list() -> Result<Vec<serde_json::Value>, String> {
+    projects::summary_list().map_err(|e| e.to_string())
+}
+
+/// Full project list enriched with live stats (cache size, running profiles,
+/// effective shard count) so the UI can show capacity adapting to concurrency.
+#[tauri::command]
+fn projects_stats() -> Result<Vec<serde_json::Value>, String> {
+    let list = projects::list().map_err(|e| e.to_string())?;
+    Ok(list
+        .into_iter()
+        .map(|p| {
+            let cache_mb = projects::cache_bytes(&p.id) as f64 / (1024.0 * 1024.0);
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "notes": p.notes,
+                "fingerprint_template_id": p.fingerprint_template_id,
+                "save_data": p.save_data,
+                "max_concurrency": p.max_concurrency,
+                "cache_budget_mb": p.cache_budget_mb,
+                "cache_mb": (cache_mb * 100.0).round() / 100.0,
+                "running": projects::running_count(&p.id),
+                "profiles": projects::profile_count(&p.id),
+                "effective_shards": projects::effective_shards(&p.id),
+                "ttl_seconds": p.ttl_seconds,
+                "last_touched_at": p.last_touched_at,
+                "created_at": p.created_at,
+                "updated_at": p.updated_at,
+            })
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn projects_get(id: String) -> Result<Option<projects::Project>, String> {
+    projects::get(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn projects_save(entry: projects::Project) -> Result<projects::Project, String> {
+    let out = projects::save_entry(entry).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("projects");
+    Ok(out)
+}
+
+#[tauri::command]
+fn projects_delete(id: String) -> Result<(), String> {
+    projects::delete(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("projects");
+    // Detaching may have re-tagged profiles under the deleted project.
+    crate::notify_store_changed("profiles");
+    Ok(())
+}
+
+/// Global public-asset cache stats: cross-project shared disk cache for
+/// whitelisted public CDN static resources (hits/misses/saved bytes/disk size).
+#[tauri::command]
+fn projects_cache_stats() -> Result<serde_json::Value, String> {
+    Ok(public_cache::stats())
+}
+
+/// Drop the entire global public-asset cache (frees disk; does not touch any
+/// project cache). Returns the freed byte count.
+#[tauri::command]
+fn projects_cache_clear() -> Result<serde_json::Value, String> {
+    let freed = public_cache::clear().map_err(|e| e.to_string())?;
+    public_cache::reset_counters();
+    Ok(serde_json::json!({ "ok": true, "freed_bytes": freed }))
+}
+
+/// Bind/unbind a profile to a project (None clears). The profile's next launch
+/// then shares the project cache directory.
+#[tauri::command]
+fn profile_set_project(profile_id: String, project_id: Option<String>) -> Result<(), String> {
+    let (resolved, created) = projects::resolve(project_id.as_deref(), None, None)
+        .map_err(|e| e.to_string())?;
+    if created {
+        crate::notify_store_changed("projects");
+    }
+    profile::set_project(&profile_id, resolved.as_deref()).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("profiles");
+    Ok(())
+}
+
+/// One-step "add N fresh profiles to a project": applies the bound fingerprint
+/// template (or a fresh random fingerprint when unbound) + project data-saver.
+#[tauri::command]
+fn profile_create_in_project(
+    project_id: String,
+    count: u32,
+    name_prefix: Option<String>,
+) -> Result<Vec<profile::ProfileMeta>, String> {
+    create_in_project_core(None, &project_id, count, name_prefix.as_deref(), None)
+}
+/// 项目模板克隆: 把一个调好的项目 (指纹模板 + 省流默认 + 并发/缓存预算 + TTL,
+/// 可选连同其 profiles) 复制成 N 个新项目; 缓存目录不复制, 各克隆从空缓存起步.
+#[tauri::command]
+fn projects_clone(
+    id: String,
+    count: Option<u32>,
+    name_prefix: Option<String>,
+    ttl_seconds: Option<u64>,
+    clone_profiles: Option<bool>,
+) -> Result<Vec<projects::Project>, String> {
+    let out = projects::clone_project(
+        &id,
+        name_prefix.as_deref(),
+        count.unwrap_or(1),
+        ttl_seconds,
+        clone_profiles.unwrap_or(false),
+    )
+    .map_err(|e| e.to_string())?;
+    crate::notify_store_changed("projects");
+    if clone_profiles.unwrap_or(false) {
+        crate::notify_store_changed("profiles");
+    }
+    Ok(out)
+}
+/// 项目健康分快照 (最近一次指纹一致性巡检)。
+#[tauri::command]
+fn projects_health(project_id: String) -> Result<serde_json::Value, String> {
+    Ok(crate::project_health::get_snapshot(&project_id).unwrap_or_else(|| {
+        serde_json::json!({"project_id": project_id, "checked": false})
+    }))
+}
+
+/// 对项目内正在运行的 profile 实时跑一次指纹一致性巡检并更新快照。
+#[tauri::command]
+async fn projects_health_check(project_id: String) -> Result<serde_json::Value, String> {
+    crate::project_health::run_check(&project_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---- UI-level replay (UI 级操作录制回放) ----
+// Record a login / signup flow once (CDP input instrumentation), save it as a
+// reusable UI replay, then replay the identical steps in every window of a
+// project — batch registration / account warming with the shared cache
+// hitting on every run.
+
+/// All saved UI replays, newest first.
+#[tauri::command]
+fn ui_replays_list() -> Result<Vec<serde_json::Value>, String> {
+    crate::ui_replay::list()
+        .map(|v| v.iter().map(|r| crate::ui_replay::as_value(r)).collect())
+        .map_err(|e| e.to_string())
+}
+
+/// Create or update a UI replay (empty id = new).
+#[tauri::command]
+fn ui_replays_save(input: ui_replay::UiReplayInput) -> Result<ui_replay::UiReplay, String> {
+    let out = crate::ui_replay::save_entry(input).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("ui_replays");
+    Ok(out)
+}
+
+#[tauri::command]
+fn ui_replays_delete(id: String) -> Result<bool, String> {
+    let removed = crate::ui_replay::delete(&id).map_err(|e| e.to_string())?;
+    if removed {
+        crate::notify_store_changed("ui_replays");
+    }
+    Ok(removed)
+}
+
+/// Start recording a flow on a live profile (launches a headed CDP window
+/// when the profile is not running yet).
+#[tauri::command]
+async fn ui_replay_record_start(profile_id: String) -> Result<(), String> {
+    crate::ui_replay::record_start(&profile_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Recording session status for a profile (null = not recording).
+#[tauri::command]
+fn ui_replay_record_status(profile_id: String) -> Result<Option<serde_json::Value>, String> {
+    Ok(crate::ui_replay::record_status(&profile_id)
+        .map(|i| serde_json::to_value(i).unwrap_or_default()))
+}
+
+/// Stop recording and save the captured flow as a reusable UI replay.
+#[tauri::command]
+async fn ui_replay_record_stop(
+    profile_id: String,
+    name: String,
+    description: Option<String>,
+    project_id: Option<String>,
+) -> Result<ui_replay::UiReplay, String> {
+    let out = crate::ui_replay::record_stop(
+        &profile_id,
+        &name,
+        description.as_deref().unwrap_or(""),
+        project_id.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    crate::notify_store_changed("ui_replays");
+    Ok(out)
+}
+
+/// Replay a saved UI flow on one profile (starts an async run, poll status).
+#[tauri::command]
+fn ui_replay_run(
+    profile_id: String,
+    replay_id: String,
+    headless: Option<bool>,
+) -> Result<bool, String> {
+    crate::ui_replay::start(&profile_id, &replay_id, headless.unwrap_or(false))
+        .map_err(|e| e.to_string())
+}
+
+/// Latest run state for a profile (finished state kept briefly).
+#[tauri::command]
+fn ui_replay_status(profile_id: String) -> Result<Option<ui_replay::UiRunState>, String> {
+    Ok(crate::ui_replay::status(&profile_id))
+}
+
+#[tauri::command]
+fn ui_replay_stop(profile_id: String) -> Result<bool, String> {
+    Ok(crate::ui_replay::stop(&profile_id))
+}
+
+/// Replay across an explicit profile list, capped by `concurrency` (1..16).
+#[tauri::command]
+fn ui_replay_batch(
+    replay_id: String,
+    profiles: Vec<String>,
+    concurrency: Option<usize>,
+) -> Result<ui_replay::BatchRun, String> {
+    crate::ui_replay::start_batch(&replay_id, None, profiles, concurrency.unwrap_or(2))
+        .map_err(|e| e.to_string())
+}
+
+/// Live batch state for a replay id (finished state kept briefly).
+#[tauri::command]
+fn ui_replay_batch_status(replay_id: String) -> Result<Option<ui_replay::BatchRun>, String> {
+    Ok(crate::ui_replay::batch_status(&replay_id))
+}
+
+#[tauri::command]
+fn ui_replay_batch_stop(replay_id: String) -> Result<bool, String> {
+    Ok(crate::ui_replay::stop_batch(&replay_id))
+}
+
+/// Replay across every profile of a project (batch registration / 养号).
+#[tauri::command]
+fn ui_replay_project(
+    project_id: String,
+    replay_id: String,
+    concurrency: Option<usize>,
+) -> Result<ui_replay::BatchRun, String> {
+    crate::ui_replay::start_project(&project_id, &replay_id, concurrency.unwrap_or(2))
+        .map_err(|e| e.to_string())
+}
+
 // ---- Proxy pools (代理池) ----
 
 #[tauri::command]
@@ -2732,6 +3185,7 @@ pub fn run() {
             proxy_geo,
             proxy_full_test,
             proxy_full_test_chain,
+            proxy_chain_test,
             proxy_history,
             proxy_last_test,
             proxy_bulk_import,
@@ -2795,6 +3249,11 @@ pub fn run() {
             sync_tabs_enabled,
             api_info,
             api_regenerate_token,
+            api_keys_list,
+            api_keys_create,
+            api_keys_update,
+            api_keys_delete,
+            api_keys_rotate,
             cookies_export,
             cookies_export_to_file,
             cookies_import,
@@ -2843,6 +3302,31 @@ pub fn run() {
             fingerprint_template_delete,
             profile_create_from_fingerprint_template,
             profile_create_batch_from_fingerprint_template,
+            projects_list,
+            projects_stats,
+            projects_get,
+            projects_save,
+            projects_delete,
+            projects_clone,
+            projects_cache_stats,
+            projects_health,
+            projects_health_check,
+            ui_replays_list,
+            ui_replays_save,
+            ui_replays_delete,
+            ui_replay_record_start,
+            ui_replay_record_status,
+            ui_replay_record_stop,
+            ui_replay_run,
+            ui_replay_status,
+            ui_replay_stop,
+            ui_replay_batch,
+            ui_replay_batch_status,
+            ui_replay_batch_stop,
+            ui_replay_project,
+            projects_cache_clear,
+            profile_set_project,
+            profile_create_in_project,
             proxy_pool_list,
             proxy_pool_save,
             proxy_pool_delete,
@@ -2950,6 +3434,27 @@ pub fn run() {
 
             // Scheduled tasks (定时任务养号) run regardless of the API toggle.
             scheduler::ensure_running();
+
+            // Auto-project TTL reaper: API/Agent-auto-created projects are
+            // removed (together with their shared cache) once they sit idle
+            // for their TTL, unless a profile is still running.
+            tauri::async_runtime::spawn_blocking(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                match projects::sweep_expired() {
+                    Ok(ids) if !ids.is_empty() => {
+                        eprintln!("[launcher] projects: TTL reaped {}", ids.join(", "));
+                        crate::notify_store_changed("projects");
+                        crate::notify_store_changed("profiles");
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[launcher] project TTL sweep failed: {e}"),
+                }
+                match public_cache::sweep_expired() {
+                    Ok(n) if n > 0 => eprintln!("[launcher] global cache swept {n} expired entries"),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[launcher] global cache sweep failed: {e}"),
+                }
+            });
 
             // Proactive health scan: after the UI has painted, fire
             // cookie/proxy alerts once so a broken session surfaces even

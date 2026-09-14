@@ -20,6 +20,7 @@ import {
 } from "../../entities/settings";
 import { DataRootCard } from "../../features/manage-profiles/ui/DataRootCard";
 import { AgentDocsCard } from "../../features/agent-docs/ui/AgentDocsCard";
+import { ApiKeysCard } from "../../features/api-keys";
 import { useT } from "../../shared/i18n";
 import { useLang, type Lang } from "../../shared/i18n/store";
 
@@ -494,6 +495,8 @@ export function SettingsPage() {
           )}
         </div>
       </SettingsCard>
+
+      <ApiKeysCard />
 
       <SettingsCard title={t("AI Assistant preferences")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">

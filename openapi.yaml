@@ -16,18 +16,26 @@ info:
     effect after the app restarts.
 
     ## Authentication
-    Every endpoint except `GET /health` requires a **Bearer JWT** (HS256,
-    signed with the launcher's stored secret):
+    Every endpoint except `GET /health` requires a **Bearer credential** —
+    either the master **JWT** (HS256, signed with the launcher's stored
+    secret) or a long-lived **API key** (`fx_...`):
 
-        Authorization: Bearer <token>
+        Authorization: Bearer <token-or-api-key>
 
-    The permanent token is shown in *Settings → Automation API* (copy it
-    from there). Pressing **Regenerate token** rotates the signing secret
-    live — the new token works immediately and every previously issued
-    token is invalidated at once. There is no separate API key and no
-    token-minting endpoint: the token itself is the credential.
+    The master token is shown in *Settings → Automation API* (copy it from
+    there). Pressing **Regenerate token** rotates the signing secret live —
+    the new token works immediately and every previously issued token is
+    invalidated at once.
 
-    Missing/invalid token → `401` with an empty body.
+    API keys are managed under `/api-keys` (master token only). Each key has
+    read/write permissions, an optional project binding and expiry, and can be
+    revoked individually. Key secrets are shown exactly once at creation and
+    are stored only as a SHA-256 hash.
+
+    Using such a key against `/api-keys*` (management) is rejected with `403`;
+    a project-bound key only reaches profiles of its project.
+
+    Missing/invalid credential → `401` with an empty body.
 
     ## Typical flow
     1. `GET /fingerprint/new/{platform}` → a fully uniquified fingerprint
@@ -958,6 +966,128 @@ paths:
                   deleted: { type: boolean, example: true }
                   id: { type: string }
         "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Proxies]
+      summary: Test a chained proxy link
+      description: |
+        Probes each hop of a chained setup (Settings → Network upstream →
+        this proxy), then drills a full-chain SOCKS5 CONNECT through a
+        temporary loopback forwarder and reports the exit geo.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Per-hop and full-chain probe results.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChainTestOutcome" }
+        "400":
+          description: The proxy has `use_upstream` off, or no upstream network environment is configured in Settings → Network.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: No proxy with this id.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api-keys:
+    get:
+      tags: [API Keys]
+      summary: List API keys
+      description: Master JWT or master API key only. Returns metadata; secrets are never included.
+      responses:
+        "200":
+          description: Key rows (public view, no secret/hash).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ApiKeySummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [API Keys]
+      summary: Create an API key
+      description: |
+        Master only. The plaintext `secret` is returned exactly once — it is
+        stored only as a SHA-256 hash and cannot be recovered later.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ApiKeyCreateRequest" }
+      responses:
+        "200":
+          description: Created key plus the one-time secret.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiKeyCreated" }
+        "400":
+          description: Empty name or unknown permission token.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api-keys/{id}:
+    patch:
+      tags: [API Keys]
+      summary: Update an API key
+      description: |
+        Master only. All fields optional — omitted fields keep their current
+        value. Pass `project_id: null` to clear the project binding and
+        `expires_at: null` to remove the expiry.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ApiKeyPatchRequest" }
+      responses:
+        "200":
+          description: Updated key row.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiKeySummary" }
+        "400":
+          description: Unknown key or invalid fields.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    delete:
+      tags: [API Keys]
+      summary: Delete an API key
+      description: Master only. Revokes the key immediately.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  deleted: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /extensions:
     get:
@@ -1517,6 +1647,8 @@ components:
   responses:
     Unauthorized:
       description: Missing or invalid Bearer token.
+    Forbidden:
+      description: Authenticated, but this credential lacks permission (e.g. a non-master API key hitting /api-keys*).
 
   schemas:
     NetRule:
@@ -1943,12 +2075,24 @@ components:
 
     RunningProfile:
       type: object
+      description: One running profile, enriched with name, bound proxy label and chain info.
       properties:
         profile_id: { type: string }
+        name: { type: string }
         pid: { type: integer, format: int64 }
+        uptime_ms: { type: integer }
+        robot_running: { type: boolean, description: Whether the cookies robot task is active on this profile. }
+        folder: { type: string }
+        proxy: { type: string, nullable: true, description: Bound proxy label, if any. }
         cdp:
           nullable: true
           allOf: [{ $ref: "#/components/schemas/CdpInfo" }]
+        chain_port:
+          type: integer
+          nullable: true
+          description: Loopback SOCKS5 chain-bridge port when this launch applied Settings → Network upstream as the prepend hop.
+        project_id: { type: string, nullable: true, description: Project this profile belongs to, if any. }
+        engine_id: { type: string, nullable: true, description: Engine/launcher that started this profile, if any. }
 
     LibraryEntry:
       type: object
@@ -2026,6 +2170,110 @@ components:
         country: { type: string }
         notes: { type: string }
 
+
+    GeoInfo:
+      type: object
+      description: Exit-IP geolocation / reputation report (ipwho.is + optional IPQualityScore).
+      properties:
+        ip: { type: string }
+        country: { type: string }
+        country_code: { type: string, description: ISO 3166-1 alpha-2. }
+        region: { type: string }
+        city: { type: string }
+        isp: { type: string }
+        timezone: { type: string }
+        latitude: { type: number }
+        longitude: { type: number }
+        provider: { type: string }
+        proxy: { type: boolean, nullable: true }
+        proxy_type: { type: string, nullable: true, description: 'e.g. "vpn" / "tor" / "hosting" / "datacenter"' }
+        is_vpn: { type: boolean, nullable: true }
+        is_tor: { type: boolean, nullable: true }
+        is_hosting: { type: boolean, nullable: true }
+
+    HopProbe:
+      type: object
+      description: One-hop CONNECT check.
+      properties:
+        ok: { type: boolean }
+        ms: { type: integer, nullable: true, description: Handshake latency in ms on success. }
+        error: { type: string, nullable: true, description: Present when the hop failed. }
+
+    ChainProbe:
+      type: object
+      description: Full-chain SOCKS5 CONNECT through the temporary loopback forwarder.
+      properties:
+        ok: { type: boolean }
+        ms: { type: integer, nullable: true }
+        geo:
+          nullable: true
+          allOf: [{ $ref: "#/components/schemas/GeoInfo" }]
+        error: { type: string, nullable: true }
+
+    ChainTestOutcome:
+      type: object
+      description: |
+        Result of probing a chained proxy setup: each hop on its own, then
+        the whole chain (Settings → Network upstream → bound proxy) through a
+        temporary loopback forwarder.
+      properties:
+        hop1:
+          allOf: [{ $ref: "#/components/schemas/HopProbe" }]
+          description: Settings → Network upstream → bound proxy port.
+        hop2:
+          allOf: [{ $ref: "#/components/schemas/HopProbe" }]
+          description: Bound proxy → example.com:443.
+        chain:
+          allOf: [{ $ref: "#/components/schemas/ChainProbe" }]
+          description: Full chain including the exit geo.
+
+    ApiKeySummary:
+      type: object
+      description: API key row without the secret or hash.
+      properties:
+        id: { type: string }
+        name: { type: string }
+        key_prefix: { type: string, description: "First 8 chars of the secret, for display (fx_ab12…)." }
+        permissions:
+          type: array
+          description: "\"read\" = read-only; [read,write] = full access."
+          items: { type: string }
+        project_id: { type: string, nullable: true, description: Bound project id; null = any project. }
+        expires_at: { type: integer, nullable: true, description: Unix seconds; null = never expires. }
+        enabled: { type: boolean }
+        created_at: { type: integer, description: Unix seconds. }
+        last_used_at: { type: integer, nullable: true, description: Unix seconds of the last successful auth. }
+
+    ApiKeyCreateRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        permissions:
+          type: array
+          description: 'Tokens: "read" and/or "write" ("all"/"full" also accepted). Empty/omitted = read-only.'
+          items: { type: string }
+        project_id: { type: string, nullable: true, description: Bind the key to one project; profiles of other projects are refused. }
+        expires_in_secs: { type: integer, nullable: true, description: Relative lifetime in seconds; omitted/0 = never expires. }
+
+    ApiKeyCreated:
+      allOf:
+        - $ref: "#/components/schemas/ApiKeySummary"
+        - type: object
+          properties:
+            secret: { type: string, description: "One-time plaintext secret (fx_…). Not stored; never returned again." }
+
+    ApiKeyPatchRequest:
+      type: object
+      description: All fields optional; omitted fields keep their current value.
+      properties:
+        name: { type: string }
+        permissions:
+          type: array
+          items: { type: string }
+        project_id: { type: string, nullable: true, description: "Set to a project id to bind; null clears the binding." }
+        expires_at: { type: integer, nullable: true, description: "Unix seconds; null removes the expiry." }
+        enabled: { type: boolean }
 
     ReplayTemplate:
       type: object
