@@ -431,4 +431,12 @@ export { geoCheckVia } from "./geo.js";
 export type { GeoInfo, GeoProvider } from "./geo.js";
 export { hasAutoFields, resolveAutoFields } from "./autoResolve.js";
 export { SocksError, startChainBridge } from "./chain.js";
+export {
+  LauncherClient, LauncherApiError,
+} from "./launcher.js";
+export type {
+  LauncherClientOptions, CdpEndpoint, RunningProfile, ProfileSummary,
+  OpenOptions, OpenResult, BatchStartOptions, BatchStartItem,
+  BatchStartFailure, BatchStartResult, CloseResult, BatchStopResult, DeleteResult,
+} from "./launcher.js";
 export type { ChainBridge } from "./chain.js";

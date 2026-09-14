@@ -57,6 +57,21 @@ from .chain import ChainBridge, SocksError, start_chain_bridge
 from .randomize import randomize_hardware, randomize_platform_version
 from .runtime import RUNTIME_DIR, Runtime, apply_engine_version
 from .screen import apply_screen_strategy, default_mode_for
+from .launcher import (
+    LauncherApiError,
+    LauncherClient,
+    CdpEndpoint,
+    RunningProfile,
+    ProfileSummary,
+    OpenResult,
+    BatchStartItem,
+    BatchStartFailure,
+    BatchStartResult,
+    CloseResult,
+    BatchStopItem,
+    BatchStopResult,
+    DeleteResult,
+)
 
 
 @dataclass
@@ -443,5 +458,9 @@ __all__ = [
     "GeoInfo", "geo_check_via",
     "ChainBridge", "start_chain_bridge", "SocksError", "LaunchManyResult",
     "has_auto_fields", "resolve_auto_fields",
+    "LauncherClient", "LauncherApiError",
+    "CdpEndpoint", "RunningProfile", "ProfileSummary", "OpenResult",
+    "BatchStartItem", "BatchStartFailure", "BatchStartResult",
+    "CloseResult", "BatchStopItem", "BatchStopResult", "DeleteResult",
 ]
 __version__ = "2.1.0"

@@ -147,6 +147,45 @@ stopped, errors = sdk.stop_many(res.sessions)
 
 See `examples/chain_proxy.py` for a runnable walkthrough.
 
+## Desktop launcher API (open / close / delete)
+
+The sections above spawn engines **inside the current process**. When profiles
+are owned by the running desktop launcher instead, use `LauncherClient`: it
+talks to the launcher's local HTTP API (`http://127.0.0.1:40326` by default)
+and shares open/close/delete semantics with the GUI.
+
+```python
+import os
+
+from shardx import LauncherClient
+
+# Token comes from Settings -> API (master JWT), or a scoped API key.
+api = LauncherClient(token=os.environ["FORXY_API_TOKEN"])
+
+# open = POST /profiles/:id/start, close = POST /profiles/:id/stop
+opened = api.open("profile-id")
+print(opened.cdp.web_socket_debugger_url if opened.cdp else None)
+
+# Batch start: preflight + concurrency cap + 800 ms stagger between slots.
+batch = api.batch_start(["p1", "p2", "p3", "p4", "p5"],
+                        concurrency=2, stagger_ms=800, retries=1, preflight=True)
+for item in batch.started:
+    if item.cdp:
+        print(item.profile_id, item.cdp.web_socket_debugger_url)
+for bad in [*batch.preflight_failed, *batch.failed]:
+    print(bad.profile_id, bad.stage, bad.error)
+
+for running in api.list_running():          # cdps, pid, uptime_ms, chain_port, project_id
+    print(running.profile_id, running.cdp, running.uptime_ms)
+
+api.batch_stop([p.profile_id for p in batch.started])
+api.delete("profile-id")                    # moves it to the launcher trash
+api.shutdown()
+```
+
+Read-only API keys can call `list_running()` / `list_profiles()`; `open`,
+`close`, `delete` and the batch methods need a write-capable key.
+
 ## Persistent profiles
 
 

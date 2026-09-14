@@ -153,6 +153,54 @@ const [stopped, errors] = await sdk.stopMany(res.sessions);
 
 See `examples/chain-proxy.mjs` for a runnable walkthrough.
 
+## Desktop launcher API (open / close / delete)
+
+Everything above spawns engines **inside the current process**. When the
+profiles belong to the running desktop launcher instead, use `LauncherClient`:
+it talks to the launcher's local HTTP API (`http://127.0.0.1:40326` by
+default), so open/close/delete share one lifecycle with the GUI.
+
+```ts
+import { LauncherClient, LauncherApiError } from '@proxyshard/shardx';
+
+// Token comes from Settings -> API (master JWT), or a scoped API key.
+const api = new LauncherClient({ token: process.env.FORXY_API_TOKEN! });
+
+// GET /running — every engine the launcher currently owns.
+for (const r of await api.listRunning()) {
+  console.log(r.profileId, r.pid, r.uptimeMs, r.chainPort, r.projectId);
+  console.log(r.cdp?.webSocketDebuggerUrl); // feed this to chromium.connectOverCDP
+}
+
+// open = POST /profiles/:id/start, close = POST /profiles/:id/stop
+const opened = await api.open('profile-id', { headless: true, firstScreen: false });
+console.log(opened.cdp?.port);
+
+// Batch start: preflight + concurrency cap + 800 ms stagger between slots.
+const batch = await api.batchStart(['p1', 'p2', 'p3', 'p4', 'p5'], {
+  concurrency: 2,
+  staggerMs: 800,
+  retries: 1,
+  preflight: true,
+});
+for (const item of batch.started) console.log(item.profileId, item.cdp?.port);
+for (const bad of [...batch.preflightFailed, ...batch.failed]) {
+  console.log(bad.profileId, bad.stage, bad.error);
+}
+
+await api.batchStop(batch.started.map((s) => s.profileId));
+await api.delete('profile-id');       // moves it to the launcher trash
+
+try {
+  await api.open('missing');
+} catch (err) {
+  if (err instanceof LauncherApiError) console.log(err.status, err.body);
+}
+```
+
+Read-only API keys can call `listRunning()` / `listProfiles()`; `open`,
+`close`, `delete` and the batch methods need a write-capable key (and a
+project-bound key can only touch profiles in its own project).
 ## Persistent profiles
 
 `listProfiles()` / `randomProfile()` hand back **library templates** — launch

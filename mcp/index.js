@@ -207,14 +207,21 @@ server.tool(
     // Extension-library ids; see list_extensions.
     extensions: z.array(z.string()).optional(),
     fingerprint: z.any().optional(),
+    // Join an existing project (auto-created when missing, idempotent / renews its
+    // shared-cache TTL), or auto-create a NEW project by name. Profile then shares
+    // the project's CDN disk cache; a project-bound fingerprint template wins.
+    project_id: z.string().optional(),
+    project_name: z.string().optional(),
+    // Lifetime for an auto-created project in seconds; default 1800 (30 min), 0 = keep forever.
+    ttl_seconds: z.number().int().min(0).optional(),
   },
-  async ({ name, notes, folder, proxy, proxy_id, platform, color, extensions, fingerprint }) => {
+  async ({ name, notes, folder, proxy, proxy_id, platform, color, extensions, fingerprint, project_id, project_name, ttl_seconds }) => {
     if (!fingerprint) {
       const fp = await api(platform ? `/fingerprint/new/${platform}` : "/fingerprint/new");
       fingerprint = fp.fingerprint;
     }
     const path = folder ? `/folders/${encodeURIComponent(folder)}/profiles` : "/profiles";
-    const body = { name, notes, proxy, proxy_id, color, extensions, fingerprint };
+    const body = { name, notes, proxy, proxy_id, color, extensions, fingerprint, project_id, project_name, ttl_seconds };
     if (folder) delete body.folder; // folder comes from the path
     return text(await api(path, { method: "POST", body }));
   },
@@ -229,6 +236,9 @@ server.tool(
     proxy: z.string().optional(),
     name: z.string().optional(),
     folder: z.string().optional(),
+    project_id: z.string().optional(),
+    project_name: z.string().optional(),
+    ttl_seconds: z.number().int().min(0).optional(),
     // `{canvas: true}` or a full block; omitted vectors stay off.
     noise: z
       .record(
@@ -1698,6 +1708,195 @@ server.tool(
   { id: z.string() },
   async ({ id }) =>
     text(await api(`/agents/docs/${encodeURIComponent(id)}`, { method: "DELETE" })),
+);
+
+// ---------- projects (shared cache groups) ----------
+
+server.tool(
+  "projects_list",
+  "List projects (shared-cache groups for batch registration/warming). Each project has an id, name, optional bound fingerprint template, max concurrency, cache budget and profile_count.",
+  {},
+  async () => text(await api("/projects")),
+);
+
+server.tool(
+  "projects_stats",
+  "Live shared-cache geometry for every project: cache_mb used, profiles, running count and effective_shards (= clamp(running, 1, max_concurrency)). Capacity and shard count adapt to current concurrency.",
+  {},
+  async () => text(await api("/projects/stats")),
+);
+
+server.tool(
+  "projects_cache_stats",
+  "Global public-asset cache stats (cross-project shared disk cache for whitelisted public CDN static assets such as chatgpt.com/cdn/ JS/CSS): hits, misses, hit_rate, saved_mb, cache_size_mb and the whitelisted prefixes. Any profile/project reuses assets downloaded once, cutting per-account traffic.",
+  {},
+  async () => text(await api("/projects/cache-stats")),
+);
+
+server.tool(
+  "projects_cache_clear",
+  "Clear the global public-asset cache (frees disk; profile/project caches are untouched). Returns freed_bytes.",
+  {},
+  async () => text(await api("/projects/cache", { method: "DELETE" })),
+);
+
+server.tool(
+  "projects_create",
+  "Create a project. Optional bound fingerprint_template_id makes every profile in the project share the same platform+version+timezone fingerprint; omit it to keep each profile random. max_concurrency and cache_budget_mb (MB) drive the shared CDN disk cache, which adapts to live concurrency. ttl_seconds (default 1800, 0=forever) auto-deletes an idle project with its cache.",
+  {
+    name: z.string(),
+    notes: z.string().optional(),
+    fingerprint_template_id: z.string().optional(),
+    save_data: z.enum(["off", "images", "images_video", "images_video_font"]).optional(),
+    max_concurrency: z.number().int().min(1).optional(),
+    cache_budget_mb: z.number().int().min(1).optional(),
+    ttl_seconds: z.number().int().min(0).optional(),
+  },
+  async (body) => text(await api("/projects", { method: "POST", body })),
+);
+
+server.tool(
+  "projects_update",
+  "Update a project (name, notes, fingerprint_template_id, save_data, max_concurrency, cache_budget_mb, ttl_seconds). For fingerprint_template_id / save_data pass an empty string to clear; ttl_seconds 0 = keep forever.",
+  {
+    id: z.string(),
+    name: z.string().optional(),
+    notes: z.string().optional(),
+    fingerprint_template_id: z.string().optional(),
+    save_data: z.string().optional(),
+    max_concurrency: z.number().int().min(1).optional(),
+    cache_budget_mb: z.number().int().min(1).optional(),
+    ttl_seconds: z.number().int().min(0).optional(),
+  },
+  async ({ id, ...body }) => text(await api(`/projects/${id}`, { method: "PATCH", body })),
+);
+
+server.tool(
+  "projects_delete",
+  "Delete a project AND its shared cache directory. First detaches its profiles (they become standalone); running profiles inside the project cause a 409 conflict — stop them first.",
+  { id: z.string() },
+  async ({ id }) => text(await api(`/projects/${id}`, { method: "DELETE" })),
+);
+
+server.tool(
+  "create_project_profiles",
+  "Create N fresh profiles inside a project (one-step batch). Bound template applies the project fingerprint template to every profile; unbound uses a fresh random fingerprint each. All stamped with the project id so launches share the project CDN disk cache.",
+  {
+    project_id: z.string(),
+    count: z.number().int().min(1).max(100).optional(),
+    name_prefix: z.string().optional(),
+  },
+  async ({ project_id, count, name_prefix }) =>
+    text(await api(`/projects/${project_id}/profiles`, { method: "POST", body: { count, name_prefix } })),
+);
+
+server.tool(
+  "profile_set_project",
+  "Bind a profile to a project (joins its shared CDN disk cache next launch). Pass project_id to bind; omit it to unbind the profile.",
+  {
+    profile_id: z.string(),
+    project_id: z.string().optional(),
+    ttl_seconds: z.number().int().min(0).optional(),
+  },
+  async ({ profile_id, project_id, ttl_seconds }) =>
+    text(
+      project_id
+        ? await api(`/profiles/${profile_id}/project`, { method: "PUT", body: { project_id, ttl_seconds } })
+        : await api(`/profiles/${profile_id}/project`, { method: "DELETE" }),
+    ),
+);
+
+
+// ---------- data assets: profile packages, full backup, sync dir ----------
+
+server.tool(
+  "profile_export",
+  "Export one profile as a portable .fxprofile archive (fingerprint config + kept user-data files + decrypted cookies so it restores on another Windows machine). Returns the archive manifest.",
+  { profile_id: z.string(), path: z.string() },
+  async ({ profile_id, path }) =>
+    text(await api("/profiles/export", { method: "POST", body: { profile_id, path } })),
+);
+
+server.tool(
+  "profile_import",
+  "Import one or more .fxprofile archives. A source id that already exists locally is imported as a fresh copy (new id, re-derived fingerprint noise); the original is never overwritten. Returns {imported[], errors[], count}.",
+  { paths: z.array(z.string()), name_hint: z.string().optional() },
+  async ({ paths, name_hint }) =>
+    text(await api("/profiles/import", { method: "POST", body: { paths, name_hint } })),
+);
+
+server.tool(
+  "backup_create",
+  "Create one whole-data backup file (.forxybackup): every profile, kept user-data, the fingerprint template library and launcher config, with DPAPI-protected secrets carried as portable plaintext. Returns the backup manifest.",
+  { path: z.string() },
+  async ({ path }) => text(await api("/backup", { method: "POST", body: { path } })),
+);
+
+server.tool(
+  "backup_restore",
+  "Restore from a whole-data backup. Safe by design: profiles are restored only when their id is free locally, and config files only when absent, so a running/newer local state is never clobbered. Returns a RestoreReport.",
+  { path: z.string() },
+  async ({ path }) => text(await api("/backup/restore", { method: "POST", body: { path } })),
+);
+
+server.tool(
+  "cookies_export_standard",
+  "Export one profile's cookies in a standard interop format so another product can import them. format: netscape (cookies.txt) or json (EditThisCookie-style jar).",
+  {
+    profile_id: z.string(),
+    path: z.string(),
+    format: z.enum(["netscape", "json"]).optional(),
+  },
+  async ({ profile_id, path, format }) =>
+    text(await api(`/profiles/${profile_id}/cookies/export`, { method: "POST", body: { path, format } })),
+);
+
+server.tool(
+  "cookies_import_standard",
+  "Import cookies into one profile from a standard netscape or json cookie file. The profile must be stopped first (409 otherwise). Returns how many cookies were imported.",
+  {
+    profile_id: z.string(),
+    path: z.string(),
+    format: z.enum(["netscape", "json"]).optional(),
+  },
+  async ({ profile_id, path, format }) =>
+    text(await api(`/profiles/${profile_id}/cookies/import`, { method: "POST", body: { path, format } })),
+);
+
+server.tool(
+  "sync_dir_get",
+  "Read the configured backup / sync directory (null = disabled). Point several machines at the same folder to move profiles between them.",
+  {},
+  async () => text(await api("/backup/sync-dir")),
+);
+
+server.tool(
+  "sync_dir_set",
+  "Set (or clear, by passing null/omitting path) the backup / sync directory used by the sync_dir_* tools.",
+  { path: z.string().nullable().optional() },
+  async ({ path }) => text(await api("/backup/sync-dir", { method: "PUT", body: { path: path ?? null } })),
+);
+
+server.tool(
+  "sync_dir_scan",
+  "List the .fxprofile archives waiting in the sync directory, with path, size and modified time.",
+  {},
+  async () => text(await api("/backup/sync-dir/scan")),
+);
+
+server.tool(
+  "sync_dir_export",
+  "Export profiles into the sync directory (profile_ids[] empty = every profile). Each archive plugs into another machine via sync_dir_scan + sync_dir_import.",
+  { profile_ids: z.array(z.string()).optional() },
+  async ({ profile_ids }) =>
+    text(await api("/backup/sync-dir/export", { method: "POST", body: { profile_ids: profile_ids ?? [] } })),
+);
+
+server.tool(
+  "sync_dir_import",
+  "Import every .fxprofile archive currently in the sync directory. Returns {imported[], errors[], count}.",
+  {},
+  async () => text(await api("/backup/sync-dir/import", { method: "POST" })),
 );
 
 // ---------- run ----------

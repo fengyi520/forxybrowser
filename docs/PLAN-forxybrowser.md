@@ -75,17 +75,17 @@ src/features/     # manage-profiles / manage-proxies / manage-fingerprints / pro
 - [x] 批量启停：`POST /profiles/batch/start|stop`（带并发上限、错峰、失败重试）
 - [x] `/running` 增强：cdp_url/pid/启动时长 + 桥端口（chain_port）+ project_id/engine_id
 - [x] API Key 管理：多 key + 过期 + 权限位（只读 / 读写）+ 项目绑定（`src-tauri/src/api_keys.rs` + `/api-keys*` + 设置页卡片）
-- [ ] 启动预热：批量启动时错峰 stagger，防 CPU 尖峰
-- [ ] Python/Node SDK 增补以上方法 + 用法示例（参考 RoxyBrowserClient 的调用习惯：open/close/delete 语义）
+- [x] 启动预热：批量启动时错峰 stagger，防 CPU 尖峰（`stagger_ms` + `concurrency` + `preflight`，见 `api.rs` batch start）
+- [x] Python/Node SDK 增补以上方法 + 用法示例（`LauncherClient`：open/close/delete + batch start/stop + `/running`，见 `sdks/*/README.md`）
 - [ ] 借鉴 Roxy 的 automation-control-extension：做一个 forxy 自动化扩展（CDP 之外的页面级钩子），按需做
 
 ### P4 界面重构（参考 Roxy 形态）
 布局基调：左侧 Sidebar（环境/代理/扩展/书签/爬虫工作台/设置）+ 主区表格。风格延续 Tailwind 4，简洁克制、紧凑布局、无浮夸渐变。
-- [ ] 侧边栏重构 + 中文优先（i18n 可后置）
-- [ ] ProfileTable 增强：分组/标签/批量操作栏/状态徽标
-- [ ] **快捷启动码**（Roxy 特色）：每 profile 一个 code，Ctrl+K 面板秒开
-- [ ] 批量创建向导：CSV/Excel 导入（name/proxy/fingerprint 种子/分组）
-- [ ] 爬虫工作台页（新）：运行实例列表 + cdp_url 一键复制 + 实时日志 + batch 操作
+- [x] 侧边栏重构 + 中文优先（i18n 可后置）
+- [x] ProfileTable 增强：分组/标签/批量操作栏/状态徽标
+- [x] **快捷启动码**（Roxy 特色）：每 profile 一个 code，Ctrl+K 面板秒开
+- [x] 批量创建向导：CSV/Excel 导入（name/notes/folder/quick_code/proxy_id；不含 fingerprint 种子，完整指纹仍由 .fxprofile 承载）
+- [x] 运行工作台页（新）：运行实例列表 + cdp_url 一键复制 + batch 操作（实时日志与爬虫专用动作后续再做）
 - [ ] 代理页：链式代理编辑器 + 测速/健康面板
 
 ---
