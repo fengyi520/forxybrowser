@@ -23,12 +23,11 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, oneshot, watch};
-use tokio_tungstenite::tungstenite::Message;
+use tokio::sync::{broadcast, watch};
 
+use crate::cdp_conn::{CdpConn, CdpHandle, Timeout};
 use crate::packet_store::{
     FrameOutcome, FrameStore, JsonlSink, MemoryBudget, PacketStore, DEFAULT_FRAME_CAP,
     MAX_FRAME_BYTES,
@@ -41,16 +40,14 @@ use crate::process::Tracker;
 /// them through this module.
 pub use crate::packet_store::{PacketQuery, PacketRecord, PacketSummary, WsFrame};
 
-type WsStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
-type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
-
 /// In-memory ring-buffer default: 0 = unlimited (keep every captured packet
 /// for the whole profile session). Callers that care about RSS can pin a
 /// finite cap from the packet console's 缓冲上限 selector.
 const DEFAULT_BUFFER_SIZE: usize = 0;
 const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20; // 1 MiB stored per response body
+/// 单条 CDP 命令的上限。采集 worker 不能被一条不回的 `getResponseBody` 挂住
+/// （窗口在调用中途关闭就是这种情况）。
+const CAPTURE_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 // ======================= config / record model =======================
 
@@ -1260,52 +1257,6 @@ async fn run_worker(profile_id: String, mut cancel: watch::Receiver<bool>) {
 }
 // ======================= CDP worker =======================
 
-struct Shared {
-    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
-    next_id: Mutex<u64>,
-}
-
-struct Worker {
-    sink: WsSink,
-    shared: std::sync::Arc<Shared>,
-}
-
-impl Worker {
-    /// Send a CDP command on `session` (`None` = browser session) and await
-    /// its response. Bounded so a window closing mid-call cannot hang the
-    /// whole capture worker.
-    async fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
-        let id = {
-            let mut n = self.shared.next_id.lock().unwrap_or_else(|p| p.into_inner());
-            *n += 1;
-            *n
-        };
-        let (tx, rx) = oneshot::channel();
-        self.shared.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, tx);
-        let mut msg = json!({ "id": id, "method": method, "params": params });
-        if let Some(s) = session {
-            msg["sessionId"] = json!(s);
-        }
-        if let Err(e) = self.sink.send(Message::Text(msg.to_string())).await {
-            // Never leave the oneshot in `pending`: the map only gets an
-            // entry removed when a response with this id arrives, which
-            // never will after a failed send.
-            self.shared.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-            return Err(anyhow!("send {method}: {e}"));
-        }
-        let awaited = tokio::time::timeout(std::time::Duration::from_secs(10), rx).await;
-        // Same cleanup on timeout / dropped responder.
-        self.shared.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-        let resp = awaited
-            .map_err(|_| anyhow!("timeout waiting for CDP {method}"))?
-            .map_err(|_| anyhow!("no CDP response for {method}"))?;
-        if let Some(err) = resp.get("error") {
-            return Err(anyhow!("CDP {method}: {err}"));
-        }
-        Ok(resp.get("result").cloned().unwrap_or(json!({})))
-    }
-}
-
 struct Inflight {
     session: String,
     target_id: String,
@@ -1344,44 +1295,14 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
     let cdp = Tracker::shared()
         .cdp(profile_id)
         .ok_or_else(|| anyhow!("profile not running with CDP"))?;
-    let (ws, _) = tokio_tungstenite::connect_async(&cdp.web_socket_debugger_url)
-        .await
-        .map_err(|e| anyhow!("connect: {e}"))?;
-    let (sink, mut stream) = ws.split();
 
-    // Reader task: route command responses -> oneshots, events -> channel.
-    // Events (including Target.attachedToTarget emitted by setAutoAttach while
-    // we wait for responses) are always forwarded, never dropped.
-    let shared = std::sync::Arc::new(Shared {
-        pending: Mutex::new(HashMap::new()),
-        next_id: Mutex::new(0),
-    });
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
-    {
-        let shared = shared.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = stream.next().await {
-                let Ok(Message::Text(text)) = msg else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-                if let Some(idv) = v.get("id").and_then(|x| x.as_u64()) {
-                    if let Some(tx) = shared.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&idv) {
-                        let _ = tx.send(v);
-                        continue;
-                    }
-                }
-                let _ = event_tx.send(v);
-            }
-            // Socket closed: fail every still-pending call so neither the map
-            // nor the awaiting tasks leak until the worker is replaced.
-            let leftovers: Vec<oneshot::Sender<Value>> =
-                shared.pending.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, tx)| tx).collect();
-            for tx in leftovers {
-                let _ = tx.send(json!({ "error": "CDP socket closed" }));
-            }
-        });
-    }
-
-    let mut worker = Worker { sink, shared };
+    // 采集走自己独占的一条连接（不复用 fetch_intercept 或 cdp_min 的）：一个
+    // 慢的 Fetch 暂停不能拖住 Network 观测，反过来也一样。命令/事件的路由由
+    // `cdp_conn` 负责 —— 它把响应按 id 分发、事件投到广播总线。
+    let conn = CdpConn::open(&cdp.web_socket_debugger_url, Timeout::After(CAPTURE_CALL_TIMEOUT))
+        .await?;
+    let worker = conn.handle();
+    let mut events = worker.subscribe();
 
     // Auto-attach to every child target of the profile browser: all open
     // windows/tabs plus any opened later (agent open_tab / Target.createTarget
@@ -1413,8 +1334,8 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
             _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
                 sink_flush(profile_id);
             }
-            ev = event_rx.recv() => {
-                let Some(ev) = ev else { return Err(anyhow!("event channel closed")) };
+            ev = events.recv() => {
+                let Ok(ev) = ev else { return Err(anyhow!("CDP event bus closed")) };
                 let Some(m) = ev.get("method").and_then(|m| m.as_str()) else { continue };
                 match m {
                     "Target.attachedToTarget" => {
@@ -1651,14 +1572,14 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                         let pid = profile_id.to_string();
                         if let Some(p) = ev.get("params").cloned() {
                             let session = ev.get("sessionId").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            finalize(&mut worker, &mut inflight, &cfg, &pid, session, &p, false).await;
+                            finalize(&worker, &mut inflight, &cfg, &pid, session, &p, false).await;
                         }
                     }
                     "Network.loadingFailed" => {
                         let pid = profile_id.to_string();
                         if let Some(p) = ev.get("params").cloned() {
                             let session = ev.get("sessionId").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            finalize(&mut worker, &mut inflight, &cfg, &pid, session, &p, true).await;
+                            finalize(&worker, &mut inflight, &cfg, &pid, session, &p, true).await;
                         }
                     }
                     _ => {}
@@ -1881,7 +1802,7 @@ fn on_response_received(inflight: &mut HashMap<String, Inflight>, session: &str,
 }
 
 async fn finalize(
-    worker: &mut Worker,
+    worker: &CdpHandle,
     inflight: &mut HashMap<String, Inflight>,
     cfg: &PacketCaptureConfig,
     profile_id: &str,
