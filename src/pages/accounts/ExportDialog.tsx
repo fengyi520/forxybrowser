@@ -2,23 +2,12 @@ import { useState } from "react";
 import { DialogModal, Select } from "@proxyshard/shardx-ui-kit";
 import { toast } from "../../shared/lib/toast";
 import { useT } from "../../shared/i18n";
+import { saveTextAs } from "../../shared/lib/utils";
 import { useAccounts, filterAccounts } from "../../entities/account";
 
 function csvEscape(v: string): string {
   if (/[",\n]/.test(v)) return '"' + v.replace(/"/g, '""') + '"';
   return v;
-}
-
-function download(name: string, content: string, type: string) {
-  const blob = new Blob([content], { type });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /// Export the current filtered account list as CSV or JSON.
@@ -32,8 +21,10 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
 
   const rows = filterAccounts(accounts, statusFilter, platformFilter, search);
 
-  const doExport = () => {
+  const doExport = async () => {
     const stamp = new Date().toISOString().replace(/[-:T]/g, "").replace(/\.\d{3}/, "").replace("Z", "");
+    let contents: string;
+    let name: string;
     if (format === "csv") {
       const header = ["platform", "account_name", "status", "profile_id", "proxy_id", "tags", "cookie_status", "cookie_checked_at", "registered_at", "created_at", "notes"];
       const lines = [header.join(",")];
@@ -54,23 +45,29 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
           ].join(","),
         );
       }
-      download(`accounts-${stamp}.csv`, "\uFEFF" + lines.join("\n"), "text/csv;charset=utf-8");
+      contents = "\uFEFF" + lines.join("\n");
+      name = `accounts-${stamp}.csv`;
     } else {
-      download(
-        `accounts-${stamp}.json`,
-        JSON.stringify(
-          {
-            exported_at: new Date().toISOString(),
-            filter: { status: statusFilter, platform: platformFilter, search },
-            count: rows.length,
-            accounts: rows,
-          },
-          null,
-          2,
-        ),
-        "application/json;charset=utf-8",
+      contents = JSON.stringify(
+        {
+          exported_at: new Date().toISOString(),
+          filter: { status: statusFilter, platform: platformFilter, search },
+          count: rows.length,
+          accounts: rows,
+        },
+        null,
+        2,
       );
+      name = `accounts-${stamp}.json`;
     }
+    // Native save dialog + Rust write — blob downloads don't work in the
+    // Tauri WebView. Cancelled dialog = no toast, stay on the dialog.
+    const saved = await saveTextAs(
+      name,
+      contents,
+      [{ name: format === "csv" ? "CSV" : "JSON", extensions: [format] }],
+    );
+    if (!saved) return;
     toast.ok(t("Exported {n} account(s)", { n: rows.length }));
     onClose();
   };

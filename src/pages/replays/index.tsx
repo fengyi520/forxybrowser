@@ -5,6 +5,7 @@ import { Metric } from "../../shared/ui/Metric";
 import { CSSelect } from "../../shared/ui/CSSelect";
 import { confirmModal } from "../../shared/model/confirm";
 import { toast } from "../../shared/lib/toast";
+import { saveTextAs } from "../../shared/lib/utils";
 import {
   AddIcon,
   CopyIcon,
@@ -759,16 +760,13 @@ function ExportDialog({ template, onClose }: { template: ReplayTemplate; onClose
     };
   }, [lang, template.id]);
 
-  const download = () => {
-    const blob = new Blob([code], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${template.name.replace(/[^\w\u4e00-\u9fa5-]+/g, "_") || "replay"}.${lang === "python" ? "py" : "sh"}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const download = async () => {
+    // Native save dialog + Rust write — blob anchor downloads are dropped by
+    // the Tauri WebView, so the browser-style download never saved a file.
+    const name = `${template.name.replace(/[^\w\u4e00-\u9fa5-]+/g, "_") || "replay"}.${lang === "python" ? "py" : "sh"}`;
+    await saveTextAs(name, code, [
+      { name: lang === "python" ? "Python" : "Shell", extensions: [lang === "python" ? "py" : "sh"] },
+    ]);
   };
 
   return (

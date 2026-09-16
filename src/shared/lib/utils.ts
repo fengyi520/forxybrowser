@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 // Host OS of the launcher window (never spoofed) — drives default OS tab + titlebar.
 export function detectHostOs(): "macOS" | "Windows" | "Linux" {
@@ -85,3 +86,21 @@ export const isDcIsp = (name: string) => /datacenter|isp/i.test(name);
 export const availCode = (name: string) => (/datacenter/i.test(name) ? "dc" : /isp/i.test(name) ? "isp" : "");
 
 export const readTextFile = (path: string) => invoke<string>("read_text_file", { path });
+
+export type SaveFileFilter = { name: string; extensions: string[] };
+
+/// Save dialog + Rust-side file write — the one true path for every "export"
+/// in the app. The Tauri WebView silently drops browser-style blob downloads
+/// (`<a download>` + createObjectURL never lands on disk), so exports must go
+/// through the native save dialog and the `write_text_file` command instead.
+/// Returns false when the user cancelled the dialog.
+export async function saveTextAs(
+  defaultPath: string,
+  contents: string,
+  filters?: SaveFileFilter[],
+): Promise<boolean> {
+  const path = await saveDialog({ defaultPath, filters });
+  if (typeof path !== "string") return false;
+  await invoke<number>("write_text_file", { path, contents });
+  return true;
+}

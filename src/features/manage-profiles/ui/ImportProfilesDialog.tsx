@@ -3,6 +3,7 @@ import { Button, DialogModal } from "@proxyshard/shardx-ui-kit";
 import { DownloadIcon, UploadIcon } from "../../../shared/icons";
 import { useT } from "../../../shared/i18n";
 import { toast } from "../../../shared/lib/toast";
+import { saveTextAs } from "../../../shared/lib/utils";
 import { clip } from "../../../shared/lib/clipboard";
 import { storeBus } from "../../../shared/lib/storeBus";
 import { useProfile } from "../../../entities/profile";
@@ -137,16 +138,16 @@ export function ImportProfilesDialog({ open, onClose }: { open: boolean; onClose
     }
   };
 
-  const downloadTemplate = () => {
+  const downloadTemplate = async () => {
+    // Native save dialog + Rust write — blob anchor downloads are dropped by
+    // the Tauri WebView, so the browser-style download never saved a file.
     const csv = "Name,Notes,Folder,Quick code,Proxy ID\nMy first profile,,Sales,CODE01,\n";
-    const blob = new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "forxybrowser-profiles-template.csv";
-    a.click();
-    URL.revokeObjectURL(url);
-    toast.ok(t("Template CSV downloaded"));
+    const saved = await saveTextAs(
+      "forxybrowser-profiles-template.csv",
+      "\ufeff" + csv,
+      [{ name: "CSV", extensions: ["csv"] }],
+    );
+    if (saved) toast.ok(t("Template CSV downloaded"));
   };
 
   const importClipboard = async () => {
