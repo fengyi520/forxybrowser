@@ -156,12 +156,36 @@ pub fn forget_profile(profile_id: &str) {
     SELECTED_TARGET.lock().unwrap_or_else(|p| p.into_inner()).remove(profile_id);
 }
 
+/// 测试用：把某 profile 的 CDP 端点改写成指定 URL。
+///
+/// 池化之后 `attach()` 不再自己去连浏览器，集成测试要验证「多次调用只建一条
+/// 连接」就必须能把端点指到环回服务器上。与 `set_data_root` /
+/// `set_config_root_for_test` 同一个套路：**pub 而不是 `#[cfg(test)]`** ——
+/// `#[cfg(test)]` 的函数在 `tests/` 里不可见（lib 以非 test 模式编译）。
+static ENDPOINT_OVERRIDE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub fn set_cdp_endpoint_for_test(profile_id: &str, url: &str) {
+    ENDPOINT_OVERRIDE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(profile_id.to_string(), url.to_string());
+}
+
+pub fn clear_cdp_endpoint_for_test(profile_id: &str) {
+    ENDPOINT_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()).remove(profile_id);
+}
+
 /// 连上浏览器端点（不 attach 任何 target）。
 async fn open_handle(profile_id: &str) -> Result<CdpHandle> {
-    let cdp = Tracker::shared()
-        .cdp(profile_id)
-        .ok_or_else(|| anyhow!("profile {profile_id} is not running with CDP — start it first"))?;
-    let conn = CdpConn::open(&cdp.web_socket_debugger_url, Timeout::After(CALL_TIMEOUT))
+    let url = match ENDPOINT_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()).get(profile_id) {
+        Some(u) => u.clone(),
+        None => Tracker::shared()
+            .cdp(profile_id)
+            .ok_or_else(|| anyhow!("profile {profile_id} is not running with CDP — start it first"))?
+            .web_socket_debugger_url,
+    };
+    let conn = CdpConn::open(&url, Timeout::After(CALL_TIMEOUT))
         .await
         .context("connect to browser CDP")?;
     // `conn` 随作用域结束被丢掉没关系：只要还有句柄活着，socket 就活着。

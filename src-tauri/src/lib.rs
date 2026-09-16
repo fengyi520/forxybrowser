@@ -12,7 +12,10 @@ mod backup;
 mod api;
 mod bookmarks;
 mod chain;
-mod cdp_min;
+/// Minimal browser-level CDP client with a per-profile connection pool.
+/// `pub` so the integration tests can drive it against a loopback CDP server
+/// (`set_cdp_endpoint_for_test`) — `#[cfg(test)]` items are invisible there.
+pub mod cdp_min;
 /// 可复用的 CDP 连接层（长连接 + 可从任意处调用的句柄）。
 pub mod cdp_conn;
 mod captcha;

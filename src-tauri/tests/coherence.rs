@@ -1495,22 +1495,29 @@ fn test_case_evaluation_is_served_by_one_snapshot() {
 
 // ==================== CDP 连接层（cdp_conn） ====================
 
-/// 极简的环回 CDP 服务器 —— 验证连接层不需要真浏览器。
+/// 极简的环回 CDP 服务器 —— 验证连接层与连接池都不需要真浏览器。
 ///
 /// 行为由命令名驱动：
-/// - 每条命令**之前**先推一条无关事件 `Noise.fired`：用来证明事件不会
-///   被误当成命令响应。
-/// - 默认：先推一条与命令同名的事件（带上命令的 `sessionId`），再回
-///   `{"id", "result": {"echo": <method>}}`。
-/// - `Test.silent`：不回响应，保持连接（测超时）。
-/// - `Test.hangup`：不回响应，直接关 socket（测未决调用被 drain）。
-///
-/// 返回 `(ws url, 接受连接次数, 已关闭连接次数)`。
-async fn fake_cdp() -> (
-    String,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) {
+/// - 每条命令**之前**先推一条无关事件 `Noise.fired`：证明事件不会被误当成响应。
+/// - `Target.getTargets` → 两个 page（`t1`/`t2`）加一个 service_worker；
+///   `Target.attachToTarget` → `sessionId = "sess-<targetId>"`；
+///   `Runtime.evaluate` → `{"result": {"value": "ok"}}`（正好是 `raw_call` 包一层
+///   之后 `/result/result/value` 能取到的形状）。
+/// - 其余命令回 `{"echo": <method>}`。
+/// - 每条响应之前推一条与命令同名的事件（带上命令的 `sessionId`）。
+/// - `Test.silent`：不回响应、保持连接（测超时）。
+/// - `Test.hangup`：不回响应、直接关 socket（测未决调用被 drain）。
+struct FakeCdp {
+    url: String,
+    /// 接受的连接数 —— **「一次录制只建一条连接」的确定性证据**。
+    accepts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// 已关闭的连接数（验证最后一个句柄消失后 socket 真的关掉）。
+    closed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// 收到的命令顺序表，形如 `"METHOD#sessionId"`：断言命令打到了哪个 session。
+    seen: std::sync::Arc<Mutex<Vec<String>>>,
+}
+
+async fn fake_cdp() -> FakeCdp {
     use futures_util::{SinkExt, StreamExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1520,13 +1527,14 @@ async fn fake_cdp() -> (
     let addr = listener.local_addr().expect("local addr");
     let accepts = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicUsize::new(0));
-    let (a, c) = (accepts.clone(), closed.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (a, c, s) = (accepts.clone(), closed.clone(), seen.clone());
 
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else { break };
             a.fetch_add(1, Ordering::SeqCst);
-            let c = c.clone();
+            let (c, s) = (c.clone(), s.clone());
             tokio::spawn(async move {
                 let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
                 while let Some(Ok(msg)) = ws.next().await {
@@ -1534,6 +1542,8 @@ async fn fake_cdp() -> (
                     let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                     let id = v.get("id").cloned().unwrap_or(Value::Null);
                     let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
+                    let session = v.get("sessionId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    s.lock().unwrap_or_else(|p| p.into_inner()).push(format!("{method}#{session}"));
 
                     let noise = json!({ "method": "Noise.fired", "params": { "n": 1 } });
                     let _ = ws.send(Message::Text(noise.to_string())).await;
@@ -1545,12 +1555,30 @@ async fn fake_cdp() -> (
                         let _ = ws.close(None).await;
                         break;
                     }
+
                     let mut ev = json!({ "method": method, "params": {} });
-                    if let Some(s) = v.get("sessionId") {
-                        ev["sessionId"] = s.clone();
+                    if !session.is_empty() {
+                        ev["sessionId"] = json!(session);
                     }
                     let _ = ws.send(Message::Text(ev.to_string())).await;
-                    let resp = json!({ "id": id, "result": { "echo": method } });
+
+                    let payload = match method.as_str() {
+                        "Target.getTargets" => json!({ "targetInfos": [
+                            { "type": "page", "targetId": "t1", "url": "https://one.test", "title": "one" },
+                            { "type": "page", "targetId": "t2", "url": "https://two.test", "title": "two" },
+                            { "type": "service_worker", "targetId": "sw1" },
+                        ] }),
+                        "Target.attachToTarget" => {
+                            let tid = v
+                                .pointer("/params/targetId")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("none");
+                            json!({ "sessionId": format!("sess-{tid}") })
+                        }
+                        "Runtime.evaluate" => json!({ "result": { "value": "ok" } }),
+                        _ => json!({ "echo": method }),
+                    };
+                    let resp = json!({ "id": id, "result": payload });
                     let _ = ws.send(Message::Text(resp.to_string())).await;
                 }
                 c.fetch_add(1, Ordering::SeqCst);
@@ -1558,7 +1586,7 @@ async fn fake_cdp() -> (
         }
     });
 
-    (format!("ws://{addr}"), accepts, closed)
+    FakeCdp { url: format!("ws://{addr}"), accepts, closed, seen }
 }
 
 /// 连接层的核心契约：一条连接被多个句柄并发使用、命令按 id 路由、事件走总线、
@@ -1569,20 +1597,22 @@ async fn cdp_conn_routes_commands_events_and_survives_socket_death() {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    let (url, accepts, closed) = fake_cdp().await;
-    let conn = CdpConn::open(&url, Timeout::After(Duration::from_secs(5)))
+    let fake = fake_cdp().await;
+    let (accepts, closed) = (fake.accepts.clone(), fake.closed.clone());
+    let conn = CdpConn::open(&fake.url, Timeout::After(Duration::from_secs(5)))
         .await
         .expect("open loopback cdp");
     let h = conn.handle();
 
     // 1) 两个句柄并发调用，响应各归各的 id（不串台），且没有偷偷再建连接。
+    //    两条都用回显型命令（`Runtime.evaluate` 在假服务器上回的是固定形状）。
     let h2 = conn.handle();
     let (ra, rb) = tokio::join!(
         h.call(Some("sess-1"), "Page.navigate", json!({ "url": "https://a.test" })),
-        h2.call(Some("sess-2"), "Runtime.evaluate", json!({ "expression": "1" })),
+        h2.call(Some("sess-2"), "DOM.getDocument", json!({ "depth": 1 })),
     );
     assert_eq!(ra.expect("call a")["echo"], "Page.navigate");
-    assert_eq!(rb.expect("call b")["echo"], "Runtime.evaluate");
+    assert_eq!(rb.expect("call b")["echo"], "DOM.getDocument");
     assert_eq!(conn.stats().responses.load(Ordering::Relaxed), 2);
     assert_eq!(accepts.load(Ordering::SeqCst), 1, "并发调用不该多开连接");
 
@@ -1668,8 +1698,9 @@ async fn cdp_conn_closes_when_the_last_handle_drops() {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    let (url, _accepts, closed) = fake_cdp().await;
-    let conn = CdpConn::open(&url, Timeout::None).await.expect("open");
+    let fake = fake_cdp().await;
+    let closed = fake.closed.clone();
+    let conn = CdpConn::open(&fake.url, Timeout::None).await.expect("open");
 
     // 无超时模式下正常调用也要通。
     assert_eq!(
@@ -1696,4 +1727,62 @@ async fn cdp_conn_closes_when_the_last_handle_drops() {
         1,
         "最后一个句柄消失后 socket 必须关闭（否则 reader/writer 任务与 fd 都泄漏）"
     );
+}
+
+/// 连接池的验收：**多次调用只建一条连接**，`switch_tab` 之后命令打到新标签页。
+///
+/// 这是 P1 的核心承诺，所以断言必须是确定性的 —— 数环回服务器的 accept 次数，
+/// 而不是"看起来变快了"。脚本录制的 `record_poll` 是 300ms 一次的 `evaluate`，
+/// 旧实现（每条命令新建一次 WebSocket）跑 16 次就是 16 条连接。
+#[tokio::test]
+async fn cdp_pool_reuses_one_connection_and_follows_switch_tab() {
+    use forxybrowser_lib::cdp_min;
+    use std::sync::atomic::Ordering;
+
+    let fake = fake_cdp().await;
+    let pid = "prof-cdp-pool";
+    cdp_min::set_cdp_endpoint_for_test(pid, &fake.url);
+    cdp_min::forget_profile(pid);
+
+    for _ in 0..16 {
+        assert_eq!(cdp_min::evaluate(pid, "1+1").await.expect("evaluate"), json!("ok"));
+    }
+    assert_eq!(
+        fake.accepts.load(Ordering::SeqCst),
+        1,
+        "16 次 evaluate 只该建一条连接（旧实现是 16 条）"
+    );
+
+    // 首次取连接要先选 target 再 attach，这两步都只发生在建连时。
+    let seen = fake.seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert!(seen.iter().any(|s| s == "Target.getTargets#"), "{seen:?}");
+    assert!(seen.iter().any(|s| s == "Target.attachToTarget#"), "{seen:?}");
+    assert!(
+        seen.iter().any(|s| s == "Runtime.evaluate#sess-t1"),
+        "没记住选中的 target 时应挂第一个 page（t1）：{seen:?}"
+    );
+
+    // switch_tab：命令必须转到新标签页的 session，且不新建连接。
+    let res = cdp_min::switch_tab(pid, "t2").await.expect("switch_tab");
+    assert_eq!(res["switched"], true);
+    assert_eq!(cdp_min::evaluate(pid, "3+3").await.expect("evaluate"), json!("ok"));
+    assert_eq!(fake.accepts.load(Ordering::SeqCst), 1, "切页不该新建连接");
+    let seen = fake.seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let last_eval = seen
+        .iter()
+        .rev()
+        .find(|s| s.starts_with("Runtime.evaluate#"))
+        .expect("Runtime.evaluate seen");
+    assert_eq!(
+        last_eval, "Runtime.evaluate#sess-t2",
+        "切页后命令要打到新 session：{seen:?}"
+    );
+
+    // 丢弃池条目 → 下一条命令重建，而不是复用一条已经作废的连接。
+    cdp_min::forget_profile(pid);
+    cdp_min::evaluate(pid, "5+5").await.expect("evaluate after forget");
+    assert_eq!(fake.accepts.load(Ordering::SeqCst), 2, "丢弃池条目后应重建一条");
+
+    cdp_min::forget_profile(pid);
+    cdp_min::clear_cdp_endpoint_for_test(pid);
 }
