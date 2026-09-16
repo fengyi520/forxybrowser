@@ -2985,6 +2985,14 @@ fn packet_frames(
     ))
 }
 
+/// Load the tail of the profile's persisted JSONL into the in-memory buffer so
+/// history is searchable like live traffic (REST
+/// POST /profiles/:id/packets/load-persisted).
+#[tauri::command]
+fn packet_load_persisted(profile_id: String, limit: Option<usize>) -> Result<Value, String> {
+    crate::packet_capture::load_persisted(&profile_id, limit).map_err(|e| format!("{e:#}"))
+}
+
 /// Drop every captured frame (REST DELETE /profiles/:id/ws-frames).
 #[tauri::command]
 fn packet_frames_clear(profile_id: String) -> Result<Value, String> {
@@ -4017,6 +4025,7 @@ pub fn run() {
             packet_list,
             packet_get,
             packet_clear,
+            packet_load_persisted,
             packet_frames,
             packet_frames_clear,
             packet_analyze,

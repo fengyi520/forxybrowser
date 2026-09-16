@@ -738,6 +738,22 @@ server.tool(
 );
 
 server.tool(
+  "load_persisted_packets",
+  "Load the tail of a profile's persisted JSONL capture back into the in-memory buffer, so traffic captured in an EARLIER session becomes searchable / analyzable / diffable without re-running anything (same store and indexes as live capture). This is what to use for \"昨天那次注册抓的包\" — the profile does not need to be running. Note: loading is FIFO, so if the buffer is already full the oldest in-memory rows get evicted (the response reports how many).",
+  {
+    profile_id: z.string(),
+    limit: z.number().int().positive().optional().describe("rows to pull from the tail (default 2000, max 50000)"),
+  },
+  async ({ profile_id, limit }) =>
+    text(
+      await api(`/profiles/${profile_id}/packets/load-persisted`, {
+        method: "POST",
+        body: { limit: limit ?? null },
+      }),
+    ),
+);
+
+server.tool(
   "save_packet_archive",
   "Snapshot a profile's current capture (requests + socket frames) into a named, encrypted archive. Load it back later with load_packet_archive to restore the exact session view.",
   { profile_id: z.string(), name: z.string() },

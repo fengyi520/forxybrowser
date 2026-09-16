@@ -2357,6 +2357,22 @@ async fn import_har_ep(Path(id): Path<String>, Json(har): Json<Value>) -> ApiRes
 }
 
 #[derive(Deserialize)]
+struct TailLoadBody {
+    /// 装载条数（缺省 2000，上限 50000）。
+    limit: Option<usize>,
+}
+
+/// POST /profiles/:id/packets/load-persisted — pull the tail of the profile's
+/// persisted JSONL into the in-memory buffer so history is queryable like live
+/// traffic (same store, same indexes).
+async fn load_persisted_ep(Path(id): Path<String>, body: Option<Json<TailLoadBody>>) -> ApiResult {
+    let limit = body.and_then(|b| b.0.limit);
+    let out = crate::packet_capture::load_persisted(&id, limit)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
 struct ArchiveSaveBody {
     name: String,
 }
@@ -3953,6 +3969,10 @@ fn api_router() -> Router {
         )
         .route("/profiles/:id/breakpoint/holds/:key/fail", post(bp_fail_ep))
         .route("/profiles/:id/packets/import-har", post(import_har_ep))
+        .route(
+            "/profiles/:id/packets/load-persisted",
+            post(load_persisted_ep),
+        )
         .route("/profiles/:id/packet-archives", post(archive_save_ep))
         .route(
             "/profiles/:id/packet-archives/:name/load",
