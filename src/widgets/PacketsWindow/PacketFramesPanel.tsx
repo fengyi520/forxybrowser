@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import { packetFrames, type PacketRecord, type WsFrame } from "../../entities/packets";
+import { mergeOlder } from "../../entities/packets/model/merge";
 import { fmtClock } from "./format";
 
 function dirBadge(f: WsFrame): { label: string; cls: string } {
@@ -28,32 +29,50 @@ function kindColor(f: WsFrame): string {
   }
 }
 
+/// 一页取多少帧。以前「加载更多」是把 limit 越调越大（200 → 700 → 1200…），
+/// 每点一次都把已经加载的帧重传一遍；现在用 seq 游标只取下一页（P1-γ）。
+const FRAME_PAGE = 200;
+
 /// What a WebSocket / SSE connection actually carried. Scoped by URL because
 /// the CDP connection id never reaches the packet summary; frame events only
 /// carry ids, the capture worker resolves them back to URLs.
 export function PacketFramesPanel({ profileId, record }: { profileId: string; record: PacketRecord | null }) {
   const [frames, setFrames] = useState<WsFrame[]>([]);
-  const [total, setTotal] = useState(0);
+  /// 游标窗口里更早的帧还剩多少（`has_more` 时才有意义）。
+  const [older, setOlder] = useState(0);
+  const [cursor, setCursor] = useState<number | null>(null);
+  const [stale, setStale] = useState(false);
   const [loading, setLoading] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const [limit, setLimit] = useState(200);
 
-  const load = useCallback(async () => {
-    if (!profileId || !record) return;
-    setLoading(true);
-    try {
-      const r = await packetFrames(profileId, { limit, url: record.url });
-      setFrames(r.frames ?? []);
-      setTotal(r.total ?? 0);
-    } catch {
-      // Keep the previous frames; the status bar carries hard errors.
-    } finally {
-      setLoading(false);
-    }
-  }, [profileId, record, limit]);
+  /// `before` 为空 = 刷新（回到最新的一页，整表替换）；否则 = 加载更早的一页
+  /// （接在当前内容**上面** —— 帧按旧→新展示，更早的自然在上方）。
+  const load = useCallback(
+    async (before: number | null) => {
+      if (!profileId || !record) return;
+      setLoading(true);
+      try {
+        const r = await packetFrames(profileId, {
+          limit: FRAME_PAGE,
+          url: record.url,
+          ...(before != null ? { before_seq: before } : {}),
+        });
+        const rows = r.frames ?? [];
+        setFrames((prev) => (before == null ? rows : mergeOlder(prev, rows, false)));
+        setOlder(r.has_more ? Math.max(r.total - r.count, 0) : 0);
+        setCursor(r.has_more ? (r.next_cursor ?? null) : null);
+        setStale(!!r.stale);
+      } catch {
+        // Keep the previous frames; the status bar carries hard errors.
+      } finally {
+        setLoading(false);
+      }
+    },
+    [profileId, record],
+  );
 
   useEffect(() => {
-    void load();
+    void load(null);
   }, [load]);
 
   if (!record) {
@@ -73,15 +92,18 @@ export function PacketFramesPanel({ profileId, record }: { profileId: string; re
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
         <span className="text-[10.5px] text-text-soft-400">
-          共 {total} 帧，显示 {frames.length} 条
+          已加载 {frames.length} 帧{older > 0 ? `，更早的还有 ${older} 条` : ""}
         </span>
-        <Button variant="neutral" mode="ghost" size="2xsmall" isLoading={loading} onClick={() => void load()}>
+        <Button variant="neutral" mode="ghost" size="2xsmall" isLoading={loading} onClick={() => void load(null)}>
           刷新
         </Button>
-        {frames.length < total && (
-          <Button variant="neutral" mode="stroke" size="2xsmall" onClick={() => setLimit((l) => l + 500)}>
-            加载更多
+        {cursor != null && (
+          <Button variant="neutral" mode="stroke" size="2xsmall" onClick={() => void load(cursor)}>
+            加载更早的 {FRAME_PAGE} 帧
           </Button>
+        )}
+        {stale && (
+          <span className="text-[10.5px] text-warning-base">更早的帧已被上限逐出，先刷新</span>
         )}
       </div>
 

@@ -17,6 +17,7 @@ import {
 import { replayImportFromPacket } from "../../entities/replays";
 import { connectPacketStream, STREAM_KEEP, type PacketStreamStatus } from "../../entities/packets/model/stream";
 import type { PacketCaptureStatus, PacketQuery, PacketRecord, PacketSummary } from "../../entities/packets";
+import { mergeOlder } from "../../entities/packets/model/merge";
 import { PacketList } from "./PacketList";
 import { PacketDetailPanel, type DetailTab } from "./PacketDetailPanel";
 import { PacketAiPanel } from "./PacketAiPanel";
@@ -51,6 +52,11 @@ const BUFFER_OPTIONS = [
   { label: "2000 条", value: "2000" },
   { label: "10000 条", value: "10000" },
 ];
+
+/// 列表一页取多少条。以前是一次拉 2000 条（还会被后端 `limit` 截断），
+/// 现在首屏取一页，更早的用 seq 游标翻（P1-γ）—— 翻页是"只取这一页"，
+/// 不是"把 limit 越调越大再重传前面所有页"。
+const PAGE_SIZE = 300;
 
 /// Chip → server-side status syntax (see Rust status_matches).
 const KIND_STATUS: Record<StatusKind, string | undefined> = {
@@ -100,6 +106,12 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   /// List is the default; group/timeline are read-only views over the same rows.
   const [viewMode, setViewMode] = useState<"list" | "group" | "timeline">("list");
   const [streamStatus, setStreamStatus] = useState<PacketStreamStatus>("off");
+  /// 分页（P1-γ）：首屏一页，更早的用游标翻。`olderCursor` 就是"当前加载窗口
+  /// 最旧那条的 seq"，`olderStale` = 那条已经被后端内存预算逐出。
+  const [hasOlder, setHasOlder] = useState(false);
+  const [olderCursor, setOlderCursor] = useState<number | null>(null);
+  const [olderStale, setOlderStale] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const timerRef = useRef<number | null>(null);
 
   const cfg = status?.config ?? null;
@@ -137,8 +149,13 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
 
   const refreshList = useCallback(async (pid: string, extra?: PacketQuery) => {
     try {
-      const r = await packetList(pid, { limit: 2000, ...extra });
+      // 第一页：不带游标。任何筛选/环境变化都从第一页重新开始 —— 游标是
+      // "上一页最旧那条的 seq"，换了筛选条件之后它不再属于同一个结果集。
+      const r = await packetList(pid, { ...extra, limit: PAGE_SIZE });
       setPackets(r.packets);
+      setHasOlder(!!r.has_more);
+      setOlderCursor(r.has_more ? (r.next_cursor ?? null) : null);
+      setOlderStale(false);
       setError("");
       return r;
     } catch (e) {
@@ -146,6 +163,30 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       return null;
     }
   }, []);
+
+  /// 「加载更早」：拿当前窗口最旧那条的 seq 当游标，只取下一页。
+  const loadOlder = useCallback(async () => {
+    if (!profileId || olderCursor == null || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const r = await packetList(profileId, {
+        ...activeQueryRef.current,
+        limit: PAGE_SIZE,
+        before_seq: olderCursor,
+      });
+      // 追加到列表尾部（列表是新→旧）。仍然按 id 去重：实时流可能刚好把一条
+      // 边界记录推进来。
+      setPackets((prev) => mergeOlder(prev, r.packets, true));
+      setHasOlder(!!r.has_more);
+      setOlderCursor(r.has_more ? (r.next_cursor ?? null) : null);
+      setOlderStale(!!r.stale);
+      setError("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [profileId, olderCursor, loadingOlder]);
 
   const refreshAll = useCallback(
     async (pid: string) => {
@@ -215,6 +256,10 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
             // the server-side query — pause appends while filters are active.
             if (parsedRef.current.active) return;
             setPackets((prev) =>
+              // STREAM_KEEP 是"实时列表在内存里留多少条"的上限，翻出来的更早的
+              // 记录共用这个额度：到顶之后最旧的（也就是翻出来的那批）会被挤掉。
+              // 这是既有的内存边界，P1-γ 没有改它 —— 后端缓冲上限才是真正的
+              // 保留策略（「缓冲上限」选项）。
               prev.some((x) => x.id === p.id) ? prev : [p, ...prev].slice(0, STREAM_KEEP),
             );
           },
@@ -554,8 +599,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
                       : "抓包开关已关闭，打开后才会开始采集。"
                   }
                 />
-              ) : (
-                <div className="min-h-0 flex-1 overflow-y-auto p-2">
+              ) : (                <div className="min-h-0 flex-1 overflow-y-auto p-2">
                   {viewMode === "group" ? (
                     <PacketGroupedList
                       rows={filtered}
@@ -568,6 +612,29 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
                       selectedId={selected?.id ?? null}
                       onOpen={(p) => void openDetail(p.id)}
                     />
+                  )}
+                </div>
+              )}
+
+              {/* 分页（P1-γ）：列表是新→旧，更早的接在下面，所以翻页按钮放底部。
+                  游标基于 seq 而不是 offset —— 翻页期间新到的包只出现在更前面，
+                  已加载的这几页一条都不会错位。 */}
+              {(hasOlder || olderStale) && viewMode === "list" && (
+                <div className="flex shrink-0 items-center justify-center border-t border-stroke-soft-200 px-3 py-2">
+                  {hasOlder ? (
+                    <Button
+                      variant="neutral"
+                      mode="stroke"
+                      size="2xsmall"
+                      isLoading={loadingOlder}
+                      onClick={() => void loadOlder()}
+                    >
+                      加载更早的 {PAGE_SIZE} 条
+                    </Button>
+                  ) : (
+                    <span className="text-[10.5px] text-warning-base">
+                      更早的记录已被内存预算逐出（调大「缓冲上限」可保留更多）
+                    </span>
                   )}
                 </div>
               )}
