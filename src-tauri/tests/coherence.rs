@@ -6,6 +6,7 @@
 use forxybrowser_lib::coherence::{
     check_static, normalize_plat, platform_matches, platform_value_matches, score, CoherenceIssue,
 };
+use forxybrowser_lib::{http_cache_stats as hcs, set_config_root_for_test, set_data_root};
 use serde_json::{json, Map, Value};
 
 const UA_WIN: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
@@ -113,4 +114,584 @@ fn static_check_mobile_requires_touch_points() {
     assert!(issues
         .iter()
         .any(|i| i.field == "max_touch_points" && i.severity == "warning"));
+}
+
+// ======================= http_cache_stats =======================
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// 一组测试独占 data_root（store 全局位置被临时重指，必须串行）。
+static ROOT_LOCK: Mutex<()> = Mutex::new(());
+
+fn temp_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "forxy-http-stats-{tag}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// bump -> 会话视图可见 -> flush 并入累计文件 -> reset 清零的完整往返。
+#[test]
+fn http_cache_stats_bump_flush_reset_roundtrip() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("roundtrip");
+    set_data_root(Some(root.clone()));
+    fs::create_dir_all(root.join("projects").join("p1")).unwrap();
+
+    hcs::bump(Some("p1"), "profA", true, false, 1024); // 磁盘命中
+    hcs::bump(Some("p1"), "profA", false, true, 512); // 内存命中
+    hcs::bump(Some("p1"), "profA", false, false, 0); // 未命中
+
+    // 会话视图（本进程）立即可见
+    let session = hcs::session_by_project().get("p1").cloned().unwrap();
+    assert_eq!((session.hits, session.mem_hits, session.misses), (1, 1, 1));
+    assert_eq!(session.total_hits(), 2);
+    assert_eq!(session.saved_bytes, 1024 + 512);
+
+    // flush：并入累计文件，重复 flush 不重复计数；会话视图随之取走
+    hcs::flush_profile("profA");
+    hcs::flush_profile("profA");
+    assert!(!hcs::session_by_project().contains_key("p1"));
+    let v = hcs::project_stats("p1");
+    assert_eq!(v.pointer("/total/hits").and_then(|x| x.as_u64()), Some(1));
+    assert_eq!(v.pointer("/total/mem_hits").and_then(|x| x.as_u64()), Some(1));
+    assert_eq!(v.pointer("/total/misses").and_then(|x| x.as_u64()), Some(1));
+    // 合并视图 = 累计 + 会话（flush 后会话为空，只剩累计）
+    assert_eq!(v.pointer("/hits").and_then(|x| x.as_u64()), Some(1));
+    assert_eq!(v.pointer("/mem_hits").and_then(|x| x.as_u64()), Some(1));
+    assert_eq!(v.pointer("/misses").and_then(|x| x.as_u64()), Some(1));
+
+    // 无主 profile：进内存视图，flush 后不落任何项目文件
+    hcs::bump(None, "profB", true, false, 10);
+    assert!(hcs::session_by_project().contains_key("unassigned"));
+    hcs::flush_profile("profB");
+    assert!(!hcs::session_by_project().contains_key("unassigned"));
+    assert!(root.join("projects").join("p1").join("http-cache-stats.json").exists());
+    assert!(!root.join("projects").join("unassigned").exists());
+
+    // reset：累计文件删除 + 内存视图清空
+    hcs::reset_project("p1");
+    assert!(!root.join("projects").join("p1").join("http-cache-stats.json").exists());
+    assert!(!hcs::session_by_project().contains_key("p1"));
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 全局公共缓存命中（bump_public）计入项目口径：总额、命中率分母、落盘与合并视图。
+#[test]
+fn http_cache_stats_public_hits_are_attributed_to_project() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("public");
+    set_data_root(Some(root.clone()));
+    fs::create_dir_all(root.join("projects").join("p2")).unwrap();
+
+    hcs::bump_public(Some("p2"), "profP", 2_000);
+    hcs::bump(Some("p2"), "profP", false, false, 0); // 一条真实下载
+
+    let s = hcs::session_by_project().get("p2").cloned().unwrap();
+    assert_eq!(s.public_hits, 1);
+    assert_eq!(s.misses, 1);
+    // 命中总数把公共缓存算进去 → 命中率 1/2
+    assert_eq!(s.total_hits(), 1);
+    let v = hcs::project_stats("p2");
+    assert_eq!(v.pointer("/hits").and_then(|x| x.as_u64()), Some(0));
+    assert_eq!(v.pointer("/public_hits").and_then(|x| x.as_u64()), Some(1));
+    assert_eq!(v.pointer("/hit_rate").and_then(|x| x.as_f64()), Some(0.5));
+
+    // 落盘后累计视图同样保留 public_hits，且不重复计数
+    hcs::flush_profile("profP");
+    let v = hcs::project_stats("p2");
+    assert_eq!(v.pointer("/total/public_hits").and_then(|x| x.as_u64()), Some(1));
+    assert_eq!(v.pointer("/public_hits").and_then(|x| x.as_u64()), Some(1));
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 实际网络流量（bump_net）归因到项目，并在 flush 后留下 last_run 快照：
+/// 窗口关掉后 `current` 回退到该快照，仍能看到「本次运行消耗了多少流量」。
+#[test]
+fn http_cache_stats_net_bytes_and_last_run_snapshot() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("net");
+    set_data_root(Some(root.clone()));
+    fs::create_dir_all(root.join("projects").join("p3")).unwrap();
+
+    hcs::bump_net(Some("p3"), "profN", 5_000);
+    hcs::bump_net(Some("p3"), "profN", 0); // 0 不入账（缓存命中/公共缓存 fulfill）
+    hcs::bump_public(Some("p3"), "profN", 20_000);
+
+    let s = hcs::session_by_project().get("p3").cloned().unwrap();
+    assert_eq!(s.net_bytes, 5_000);
+
+    // 会话在跑：current == session；would_be = net + saved = 25_000 B ≈ 0.02 MB
+    let v = hcs::project_stats("p3");
+    assert_eq!(v.pointer("/current/net_bytes").and_then(|x| x.as_u64()), Some(5_000));
+    assert_eq!(v.pointer("/net_bytes").and_then(|x| x.as_u64()), Some(5_000));
+    assert_eq!(v.pointer("/would_be_mb").and_then(|x| x.as_f64()), Some(0.02));
+
+    // flush 后会话清空，但 last_run 快照保留这一次运行
+    hcs::flush_profile("profN");
+    assert!(!hcs::session_by_project().contains_key("p3"));
+    let v = hcs::project_stats("p3");
+    assert!(!v.pointer("/last_run").unwrap().is_null());
+    assert_eq!(v.pointer("/last_run/net_bytes").and_then(|x| x.as_u64()), Some(5_000));
+    assert_eq!(v.pointer("/current/net_bytes").and_then(|x| x.as_u64()), Some(5_000));
+    assert_eq!(v.pointer("/total/net_bytes").and_then(|x| x.as_u64()), Some(5_000));
+    assert!(v.pointer("/current/ended_at").and_then(|x| x.as_str()).is_some());
+
+    // reset：累计文件 + last_run 快照一并删除
+    hcs::reset_project("p3");
+    assert!(!root.join("projects").join("p3").join("http-cache-lastrun.json").exists());
+    let v = hcs::project_stats("p3");
+    assert_eq!(v.pointer("/current/net_bytes").and_then(|x| x.as_u64()), Some(0));
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// capture_targets 返回落盘 JSONL 的 profile id（含已删的临时 profile），
+/// 且按文件 mtime 新→旧排序。
+#[test]
+fn packet_capture_targets_includes_persisted_jsonl() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("targets");
+    set_data_root(Some(root.clone()));
+    let packets = root.join("packets");
+    fs::create_dir_all(&packets).unwrap();
+    fs::write(packets.join("temp-prof-old.jsonl"), "{}\n").unwrap();
+    // 保证 mtime 有先后
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(packets.join("temp-prof-new.jsonl"), "{}\n").unwrap();
+
+    let targets = forxybrowser_lib::packet_capture::capture_targets();
+    let pos_old = targets.iter().position(|id| id == "temp-prof-old").expect("old jsonl listed");
+    let pos_new = targets.iter().position(|id| id == "temp-prof-new").expect("new jsonl listed");
+    assert!(pos_new < pos_old, "newest first: {targets:?}");
+
+    // 非 jsonl 文件与子目录不计入
+    fs::write(packets.join("notes.txt"), "x").unwrap();
+    let targets2 = forxybrowser_lib::packet_capture::capture_targets();
+    assert!(!targets2.iter().any(|id| id == "notes"));
+
+    // 抓包默认不限制条数（0 = unlimited，不再有 500 条硬上限）
+    assert_eq!(
+        forxybrowser_lib::packet_capture::PacketCaptureConfig::default().buffer_size,
+        0
+    );
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 网络拦截的故障注入 + 规则集：校验边界、落盘加密、跨 profile 套用、限速往返。
+///
+/// Runs on a tokio runtime because the rule mutations refresh the profile's
+/// interception worker (which spawns a task); without a reactor that call
+/// panics. No browser is involved — the worker just retries in the background
+/// and is dropped with the runtime.
+#[tokio::test]
+async fn net_rules_fault_injection_and_rule_sets() {
+    use forxybrowser_lib::fetch_intercept as fi;
+
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("netrules");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.join("data")));
+
+    let pid = "prof-netrules-a";
+    let other = "prof-netrules-b";
+
+    // 只有故障注入的规则也是合法规则（以前会被「至少一个动作」拒掉）
+    let faulted = fi::NetRule {
+        id: "r-fault".into(),
+        url: "https://api.example.com/*".into(),
+        fault: Some(fi::FaultSpec {
+            delay_ms: 1500,
+            error_rate: 30,
+            error_reason: Some("TimedOut".into()),
+        }),
+        ..Default::default()
+    };
+    fi::set_rule(pid, &faulted).expect("fault-only rule accepted");
+    assert_eq!(fi::list_rules(pid).unwrap()["count"], 1);
+
+    // 失败率越界要被拒
+    let bad = fi::NetRule {
+        id: "r-bad".into(),
+        url: "*".into(),
+        fault: Some(fi::FaultSpec {
+            error_rate: 150,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(
+        fi::set_rule(pid, &bad).is_err(),
+        "error_rate > 100 must be rejected"
+    );
+
+    // 规则集：保存 → 列出 → 套用到另一个 profile → 删除
+    fi::save_rule_set("第三方全失败", vec![faulted.clone()]).expect("save rule set");
+    assert_eq!(fi::list_rule_sets().unwrap()["count"], 1);
+    let applied = fi::apply_rule_set(other, "第三方全失败").expect("apply rule set");
+    assert_eq!(applied["count"], 1);
+    assert_eq!(fi::list_rules(other).unwrap()["count"], 1);
+    assert!(fi::apply_rule_set(other, "不存在的组").is_err());
+
+    // 落盘：net-rules.json 存在，且规则内容不以明文出现（vault 加密）
+    let path = root.join("net-rules.json");
+    assert!(path.exists(), "rules must be persisted to net-rules.json");
+    let raw = fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        !raw.contains("api.example.com"),
+        "rules must be sealed at rest, got plaintext: {}",
+        &raw[..raw.len().min(120)]
+    );
+
+    // 限速：设置 → 读回 → 非法值被拒 → 清除
+    fi::set_throttle(
+        pid,
+        Some(fi::Throttle {
+            latency_ms: Some(800),
+            download_bps: Some(50 * 1024),
+            upload_bps: None,
+            offline: false,
+        }),
+    )
+    .expect("set throttle");
+    let th = fi::throttle_of(pid).expect("throttle stored");
+    assert_eq!(th.latency_ms, Some(800));
+    assert_eq!(th.download_bps, Some(50 * 1024));
+    assert!(fi::set_throttle(
+        pid,
+        Some(fi::Throttle {
+            latency_ms: Some(-5),
+            ..Default::default()
+        })
+    )
+    .is_err());
+    fi::set_throttle(pid, None).expect("clear throttle");
+    assert!(fi::throttle_of(pid).is_none());
+
+    fi::delete_rule_set("第三方全失败").expect("delete rule set");
+    assert_eq!(fi::list_rule_sets().unwrap()["count"], 0);
+    fi::clear_rules(pid).expect("clear rules");
+    fi::clear_rules(other).expect("clear rules");
+
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// HAR 基线 diff：值变化不算差异（query 值 / token），结构变化要全部报出来。
+#[test]
+fn har_baseline_diff_reports_contract_changes() {
+    use forxybrowser_lib::packet_diff as pd;
+
+    let base = json!({"log": {"entries": [
+        {
+            "request": {
+                "method": "GET",
+                "url": "https://api.example.com/v1/user?uid=123",
+                "queryString": [{ "name": "uid", "value": "********" }]
+            },
+            "response": {
+                "status": 200,
+                "content": { "mimeType": "application/json", "text": "{\"id\":1,\"name\":\"a\",\"plan\":{\"tier\":\"pro\"}}" }
+            },
+            "time": 120
+        },
+        {
+            "request": {
+                "method": "POST",
+                "url": "https://api.example.com/v1/login",
+                "queryString": [],
+                "postData": { "text": "{\"user\":\"u\",\"sign\":\"s\"}" }
+            },
+            "response": {
+                "status": 200,
+                "content": { "mimeType": "application/json", "text": "{\"token\":\"t\"}" }
+            },
+            "time": 300
+        }
+    ]}});
+
+    let cur = json!({"log": {"entries": [
+        {
+            "request": {
+                "method": "GET",
+                "url": "https://api.example.com/v1/user?uid=999",
+                "queryString": [{ "name": "uid", "value": "********" }]
+            },
+            "response": {
+                "status": 500,
+                "content": { "mimeType": "application/json", "text": "{\"error\":\"boom\"}" }
+            },
+            "time": 1500
+        },
+        {
+            "request": {
+                "method": "POST",
+                "url": "https://api.example.com/v1/login",
+                "queryString": [],
+                "postData": { "text": "{\"user\":\"u\",\"sign\":\"s\"}" }
+            },
+            "response": {
+                "status": 200,
+                "content": { "mimeType": "application/json", "text": "{\"token\":\"t\"}" }
+            },
+            "time": 310
+        },
+        {
+            "request": { "method": "GET", "url": "https://api.example.com/v1/news", "queryString": [] },
+            "response": {
+                "status": 200,
+                "content": { "mimeType": "application/json", "text": "{\"items\":[]}" }
+            },
+            "time": 80
+        }
+    ]}});
+
+    let b = pd::fingerprint_har(&base);
+    let c = pd::fingerprint_har(&cur);
+    assert_eq!(b.len(), 2);
+    assert_eq!(c.len(), 3);
+    // query 值不进身份：两次 uid 不同仍是同一个接口
+    assert!(
+        b.iter().any(|e| e.key == "GET https://api.example.com/v1/user?uid"),
+        "keys: {:?}",
+        b.iter().map(|e| e.key.clone()).collect::<Vec<_>>()
+    );
+    // 参数名与响应字段被扁平化
+    let user = b.iter().find(|e| e.url.contains("/v1/user")).unwrap();
+    assert!(user.request_keys.contains(&"uid".to_string()));
+    assert!(user.response_keys.contains(&"plan.tier".to_string()));
+    let login = b.iter().find(|e| e.url.contains("/v1/login")).unwrap();
+    assert!(login.request_keys.contains(&"sign".to_string()));
+
+    let d = pd::diff_prints(&b, &c);
+    assert_eq!(d["ok"], false);
+    assert_eq!(d["summary"]["added"], 1);
+    assert_eq!(d["summary"]["changed"], 1);
+    assert_eq!(d["summary"]["removed"], 0);
+    let changed = d["changed"].as_array().unwrap();
+    assert_eq!(changed[0]["status"]["from"], 200);
+    assert_eq!(changed[0]["status"]["to"], 500);
+    assert_eq!(changed[0]["duration_ms"]["from"], 120);
+    assert_eq!(changed[0]["duration_ms"]["to"], 1500);
+    let gone: Vec<String> = changed[0]["response_keys_removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(gone.contains(&"name".to_string()), "removed: {gone:?}");
+    assert!(gone.contains(&"plan.tier".to_string()), "removed: {gone:?}");
+    assert_eq!(d["added"][0]["url"], "api.example.com/v1/news");
+
+    // 与自身比较：无差异
+    let same = pd::diff_prints(&b, &b);
+    assert_eq!(same["ok"], true);
+    assert_eq!(same["summary"]["added"], 0);
+    assert_eq!(same["summary"]["changed"], 0);
+}
+
+/// 断言引擎：每条断言的通过与失败都要符合语义。
+#[test]
+fn test_case_assertions_pass_and_fail_as_expected() {
+    use forxybrowser_lib::test_case as tc;
+    use forxybrowser_lib::test_case::{Assertion, ObservedPacket};
+
+    let obs = vec![
+        ObservedPacket {
+            id: "p1".into(),
+            method: "POST".into(),
+            url: "https://api.example.com/v1/login".into(),
+            status: Some(200),
+            error: None,
+            duration_ms: Some(310),
+        },
+        ObservedPacket {
+            id: "p2".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/v1/profile".into(),
+            status: Some(500),
+            error: None,
+            duration_ms: Some(1400),
+        },
+        ObservedPacket {
+            id: "p3".into(),
+            method: "POST".into(),
+            url: "https://api.example.com/v1/track".into(),
+            status: None,
+            error: Some("Failed".into()),
+            duration_ms: None,
+        },
+    ];
+    let body = |id: &str| -> Option<String> {
+        match id {
+            "p1" => Some("{\"ok\":true,\"token\":\"abc\"}".to_string()),
+            _ => None,
+        }
+    };
+    let mk = |kind: &str, url: Option<&str>, value: Option<Value>| Assertion {
+        kind: kind.into(),
+        url: url.map(str::to_string),
+        method: None,
+        value,
+        label: None,
+    };
+    let run = |a: &Assertion| tc::evaluate(a, &obs, &body);
+
+    // 限定范围：命中 login 才判状态码
+    assert!(run(&mk("status_is", Some("*/v1/login"), Some(json!(200)))).passed);
+    assert!(!run(&mk("status_is", Some("*/v1/login"), Some(json!(500)))).passed);
+    // 全量无 5xx 失败（profile 500），但只盯 login 时通过
+    assert!(!run(&mk("no_server_errors", None, None)).passed);
+    assert!(run(&mk("no_server_errors", Some("*/v1/login"), None)).passed);
+    // 请求失败：track 被中断
+    assert!(!run(&mk("no_request_failures", None, None)).passed);
+    // 接口出现 / 不出现
+    assert!(run(&mk("url_present", Some("*/v1/track"), None)).passed);
+    assert!(run(&mk("url_absent", Some("*/v1/nothing"), None)).passed);
+    assert!(!run(&mk("url_absent", Some("*/v1/login"), None)).passed);
+    // 响应体关键字（走 body_lookup）
+    assert!(run(&mk("body_contains", Some("*/v1/login"), Some(json!("token")))).passed);
+    assert!(!run(&mk("body_contains", Some("*/v1/login"), Some(json!("nope")))).passed);
+    // 耗时阈值：最慢 1400ms
+    assert!(!run(&mk("max_duration_ms", None, Some(json!(1000)))).passed);
+    assert!(run(&mk("max_duration_ms", None, Some(json!(2000)))).passed);
+    // 请求数上下限（3 条 /api.example.com/v1/*）
+    assert!(run(&mk("min_requests", Some("*/v1/*"), Some(json!(3)))).passed);
+    assert!(!run(&mk("max_requests", Some("*/v1/*"), Some(json!(2)))).passed);
+    // 失败时给出可直接展示的中文说明与采样
+    let r = run(&mk("no_server_errors", None, None));
+    assert!(!r.passed && !r.label.is_empty());
+    assert!(r.detail.contains("500"), "detail: {}", r.detail);
+}
+
+/// 用例 CRUD 与校验。
+#[test]
+fn test_case_crud_and_validation() {
+    use forxybrowser_lib::test_case as tc;
+
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("testcases");
+    set_config_root_for_test(Some(root.clone()));
+
+    let input = |name: &str, kind: &str, value: Option<Value>| tc::CaseInput {
+        id: None,
+        name: name.into(),
+        description: None,
+        rule_set: None,
+        throttle: None,
+        window_ms: None,
+        script_id: None,
+        clear_before: None,
+        assertions: vec![tc::Assertion {
+            kind: kind.into(),
+            url: None,
+            method: None,
+            value,
+            label: None,
+        }],
+    };
+
+    assert!(tc::save(input("", "url_present", None)).is_err(), "name required");
+    assert!(tc::save(input("x", "nope", None)).is_err(), "unknown kind");
+    assert!(
+        tc::save(input("x", "status_is", None)).is_err(),
+        "status_is needs a value"
+    );
+    let mut short_window = input("x", "url_present", None);
+    short_window.window_ms = Some(100);
+    assert!(tc::save(short_window).is_err(), "window below minimum");
+    let mut no_assertions = input("x", "url_present", None);
+    no_assertions.assertions.clear();
+    assert!(tc::save(no_assertions).is_err(), "assertions required");
+
+    let saved = tc::save(input("登录可用", "no_server_errors", None)).expect("save case");
+    assert!(saved.id.starts_with("tc_"));
+    assert_eq!(saved.window_ms, 10_000);
+    assert_eq!(tc::list().unwrap().len(), 1);
+
+    let mut upd = input("登录可用 v2", "url_present", None);
+    upd.id = Some(saved.id.clone());
+    let saved2 = tc::save(upd).expect("update case");
+    assert_eq!(saved2.id, saved.id);
+    assert_eq!(saved2.name, "登录可用 v2");
+    assert_eq!(tc::list().unwrap().len(), 1, "update must not insert a second row");
+
+    assert!(tc::delete(&saved.id).unwrap()["removed"] == true);
+    assert_eq!(tc::list().unwrap().len(), 0);
+    assert_eq!(tc::kinds()["kinds"].as_array().unwrap().len(), 9);
+
+    set_config_root_for_test(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 抓包搜索的过滤语义：状态码语法、域名、mime、体积、耗时与全文（AND 项）。
+#[test]
+fn packet_search_filters_match_semantics() {
+    use forxybrowser_lib::packet_capture::{PacketQuery, PacketRecord};
+
+    let mk = |body: &str| -> PacketRecord {
+        serde_json::from_value(json!({
+            "id": "p1",
+            "profile_id": "prof",
+            "ts": "2026-09-16T08:00:00.000Z",
+            "url": "https://api.example.com/v1/login?uid=1",
+            "method": "POST",
+            "type": "XHR",
+            "status": 500,
+            "mime_type": "application/json",
+            "request_headers": { "content-type": "application/json" },
+            "post_data": "{\"user\":\"u\",\"sign\":\"abc\"}",
+            "response_headers": { "server": "nginx" },
+            "body_text": body,
+            "body_truncated": false,
+            "duration_ms": 1500
+        }))
+        .expect("record")
+    };
+    let r = mk("{\"error\":\"boom\"}");
+    let with = |f: &dyn Fn(&mut PacketQuery)| -> bool {
+        let mut q = PacketQuery::default();
+        f(&mut q);
+        forxybrowser_lib::packet_capture::record_matches(&r, &q)
+    };
+
+    // 全文：POST body、响应体、响应头都能命中；多个词 AND
+    assert!(with(&|q| q.q = Some("sign".into())));
+    assert!(with(&|q| q.q = Some("boom".into())));
+    assert!(with(&|q| q.q = Some("nginx".into())));
+    assert!(with(&|q| q.q = Some("nginx BOOM".into())), "terms AND together");
+    assert!(!with(&|q| q.q = Some("nginx zzz".into())));
+    assert!(!with(&|q| q.q = Some("不存在".into())));
+
+    // 状态码语法
+    assert!(with(&|q| q.status = Some("error".into())));
+    assert!(with(&|q| q.status = Some("5xx".into())));
+    assert!(with(&|q| q.status = Some(">=400".into())));
+    assert!(with(&|q| q.status = Some("500".into())));
+    assert!(!with(&|q| q.status = Some("4xx".into())));
+    assert!(!with(&|q| q.status = Some("200".into())));
+
+    // 域名 / mime / 体积 / 耗时 / 方法
+    assert!(with(&|q| q.domain = Some("api.example.com".into())));
+    assert!(!with(&|q| q.domain = Some("other.com".into())));
+    assert!(with(&|q| q.mime = Some("json".into())));
+    assert!(!with(&|q| q.mime = Some("html".into())));
+    assert!(with(&|q| q.min_size = Some(10)));
+    assert!(!with(&|q| q.min_size = Some(100)));
+    assert!(with(&|q| q.slower_than = Some(1000)));
+    assert!(!with(&|q| q.slower_than = Some(2000)));
+    assert!(with(&|q| q.method = Some("post".into())));
+    assert!(!with(&|q| q.method = Some("GET".into())));
 }

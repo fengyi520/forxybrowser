@@ -1,0 +1,132 @@
+#!/usr/bin/env node
+// forxy CLI: run test cases / baselines from a terminal or CI pipeline.
+//
+// Exit codes: 0 = passed, 1 = failed, 2 = usage/connection error — so a
+// pipeline can gate on `node mcp/cli.js run-case ...` directly.
+//
+// Usage:
+//   FORXY_TOKEN=<jwt> node mcp/cli.js list-cases
+//   FORXY_TOKEN=<jwt> node mcp/cli.js run-case --profile <id> --case <id>
+//   FORXY_TOKEN=<jwt> node mcp/cli.js run-matrix --case <id> --profiles <id1,id2>
+//
+// Options: --base http://127.0.0.1:40326 (default), --token <jwt>
+// (or env FORXY_TOKEN), --timeout <secs> (default 300).
+
+const args = process.argv.slice(2);
+const flag = (name, fallback) => {
+  const i = args.indexOf(`--${name}`);
+  return i >= 0 && args[i + 1] && !args[i + 1].startsWith("--") ? args[i + 1] : fallback;
+};
+const command = args[0];
+const BASE = flag("base", "http://127.0.0.1:40326").replace(/\/+$/, "");
+const TOKEN = flag("token", process.env.FORXY_TOKEN || "");
+const TIMEOUT_SECS = Number(flag("timeout", "300")) || 300;
+
+function die(msg, code = 2) {
+  console.error(`error: ${msg}`);
+  process.exit(code);
+}
+
+async function api(path, init) {
+  if (!TOKEN) die("missing token: pass --token <jwt> or set FORXY_TOKEN (copy it from the API page)");
+  let resp;
+  try {
+    resp = await fetch(`${BASE}${path}`, {
+      ...init,
+      headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json", ...(init?.headers || {}) },
+      signal: AbortSignal.timeout(TIMEOUT_SECS * 1000),
+    });
+  } catch (e) {
+    die(`cannot reach ${BASE}: ${e.message}`);
+  }
+  const text = await resp.text();
+  let body = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = { raw: text };
+  }
+  if (!resp.ok) {
+    const detail = body?.error || body?.message || text.slice(0, 200);
+    die(`HTTP ${resp.status} on ${path}: ${detail}`, 2);
+  }
+  return body;
+}
+
+function printRun(run, profileId) {
+  const head = profileId ? `[${profileId}]` : "";
+  console.log(`${head} ${run.passed ? "PASS" : "FAIL"} · ${run.total} assertions · ${run.failed} failed · observed ${run.observed} packets · ${run.duration_ms} ms`);
+  if (run.note) console.log(`  note: ${run.note}`);
+  for (const r of run.results || []) {
+    console.log(`  ${r.passed ? "  ok " : "  FAIL"} ${r.label} — ${r.detail}`);
+  }
+}
+
+async function main() {
+  switch (command) {
+    case "list-cases": {
+      const { cases } = await api("/test-cases");
+      if (!cases.length) {
+        console.log("no test cases saved");
+        return;
+      }
+      for (const c of cases) {
+        const last = c.last_run ? (c.last_run.passed ? "PASS" : "FAIL") : "never run";
+        console.log(`${c.id}  ${c.name}  (${c.assertions.length} assertions, ${c.window_ms / 1000}s window, last: ${last})`);
+      }
+      break;
+    }
+    case "run-case": {
+      const profile = flag("profile");
+      const caseId = flag("case");
+      if (!profile || !caseId) die("usage: run-case --profile <id> --case <id>");
+      const cid = await resolveCase(caseId);
+      const out = await api(`/profiles/${encodeURIComponent(profile)}/test-cases/${encodeURIComponent(cid)}/run`, { method: "POST" });
+      printRun(out.run, out.profile_id);
+      process.exit(out.run.passed ? 0 : 1);
+      break;
+    }
+    case "run-matrix": {
+      const caseId = flag("case");
+      const profiles = (flag("profiles") || "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (!caseId || profiles.length === 0) die("usage: run-matrix --case <id> --profiles <id1,id2,...>");
+      const cid = await resolveCase(caseId);
+      const out = await api(`/test-cases/${encodeURIComponent(cid)}/run-matrix`, {
+        method: "POST",
+        body: JSON.stringify({ profile_ids: profiles }),
+      });
+      console.log(`${out.case_name}: ${out.passed}/${out.total} environments passed`);
+      for (const r of out.results) {
+        if (r.run) printRun(r.run, r.profile_id);
+        else console.log(`[${r.profile_id}] FAIL · ${r.error || "no result"}`);
+      }
+      process.exit(out.all_passed ? 0 : 1);
+      break;
+    }
+    case "diff-baseline": {
+      const profile = flag("profile");
+      const name = flag("name");
+      if (!profile || !name) die("usage: diff-baseline --profile <id> --name <baseline>");
+      const d = await api(`/profiles/${encodeURIComponent(profile)}/har-baselines/${encodeURIComponent(name)}/diff`);
+      console.log(`${d.ok ? "NO CHANGES" : "CHANGES"} · baseline ${d.summary.baseline_endpoints} → current ${d.summary.current_endpoints} endpoints (+${d.summary.added} -${d.summary.removed} ~${d.summary.changed})`);
+      for (const e of d.added || []) console.log(`  + ${e.key}`);
+      for (const e of d.removed || []) console.log(`  - ${e.key}`);
+      for (const e of d.changed || []) console.log(`  ~ ${e.key}${e.status ? ` status ${e.status.from}→${e.status.to}` : ""}`);
+      process.exit(d.ok ? 0 : 1);
+      break;
+    }
+    default:
+      die(`usage: cli.js <list-cases | run-case | run-matrix | diff-baseline> [options]`);
+  }
+}
+
+// A case may be referenced by id (tc_...) or by its human name.
+async function resolveCase(idOrName) {
+  if (/^tc_/.test(idOrName)) return idOrName;
+  const { cases } = await api("/test-cases");
+  const hit = (cases || []).find((c) => c.name === idOrName || c.id === idOrName);
+  if (!hit) die(`no test case \`${idOrName}\``);
+  return hit.id;
+}
+
+main().catch((e) => die(e.message));

@@ -1853,10 +1853,12 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
                 return Err("key is required".into());
             }
             let value = args.get("value").cloned().unwrap_or(Value::Null);
-            let mut s = settings::load().map_err(|e| e.to_string())?;
-            let map = s.agent_memory.get_or_insert_with(Default::default);
-            map.insert(key.to_string(), value.clone());
-            settings::save(&s).map_err(|e| e.to_string())?;
+            settings::update(|s| {
+                let map = s.agent_memory.get_or_insert_with(Default::default);
+                map.insert(key.to_string(), value.clone());
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
             Ok(json!({ "key": key, "stored": value }))
         }
         "memory_get" => {
@@ -2245,19 +2247,26 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
             if scope.is_empty() { return Err("scope is required".into()); }
             let key = args.get("key").and_then(|v| v.as_str()).filter(|k| !k.is_empty());
             let value = args.get("value").and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty());
-            let mut s = settings::load().map_err(|e| e.to_string())?;
-            let map = s.agent_memory.get_or_insert_with(Default::default);
             let store_key = format!("agent:{}", scope);
-            let mut scoped: serde_json::Map<String, serde_json::Value> = map
-                .get(&store_key)
+            // Read-only snapshot for the read arms; the write arm re-loads
+            // under the settings lock so it cannot clobber a concurrent writer.
+            let scoped: serde_json::Map<String, serde_json::Value> = settings::load()
+                .ok()
+                .and_then(|s| s.agent_memory)
+                .and_then(|m| m.get(&store_key).cloned())
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_default();
             let out = match (key, value) {
                 (Some(k), Some(v)) => {
-                    scoped.insert(k.to_string(), json!(v));
-                    map.insert(store_key.clone(), json!(scoped));
-                    settings::save(&s).map_err(|e| e.to_string())?;
-                    json!({ "scope": scope, "key": k, "stored": v, "memory": scoped })
+                    let mut stored_scoped = scoped.clone();
+                    stored_scoped.insert(k.to_string(), json!(v));
+                    settings::update(|s| {
+                        let map = s.agent_memory.get_or_insert_with(Default::default);
+                        map.insert(store_key.clone(), json!(stored_scoped.clone()));
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+                    json!({ "scope": scope, "key": k, "stored": v, "memory": stored_scoped })
                 }
                 (Some(k), None) => {
                     let v = scoped.get(k).cloned().unwrap_or(Value::Null);
@@ -2567,9 +2576,11 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
                 return Ok(request_confirm("sync_dir_set", args, "确认修改备份/同步目录吗？"));
             }
             let path = args.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let mut s = crate::settings::load().map_err(|e| e.to_string())?;
-            s.sync_backup_dir = path.clone();
-            crate::settings::save(&s).map_err(|e| e.to_string())?;
+            crate::settings::update(|s| {
+                s.sync_backup_dir = path.clone();
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
             Ok(json!({ "ok": true, "path": path }))
         }
         "sync_dir_scan" => {
@@ -3447,6 +3458,97 @@ pub(crate) fn gateway_status() -> Value {
     })
 }
 
+// ---- gateway diagnostics (settings page: test + model discovery) ----
+
+/// Probe result: upstream round-trip latency and the model ids its
+/// OpenAI-compatible `GET /models` endpoint exposes.
+#[derive(Debug, serde::Serialize)]
+pub struct GatewayTestResult {
+    pub latency_ms: u64,
+    /// Sorted, de-duplicated model ids. Empty when the upstream replied
+    /// without a usable `data` array (the caller decides whether that is
+    /// fatal — for a pure connection test it is not).
+    pub models: Vec<String>,
+}
+
+/// Truncate an upstream error body to something alert-sized.
+fn short(s: String) -> String {
+    if s.chars().count() <= 300 {
+        s
+    } else {
+        let cut: String = s.chars().take(300).collect();
+        format!("{cut}… [truncated]")
+    }
+}
+
+/// Resolve the upstream to probe. Explicit overrides (what the user typed in
+/// the form, possibly not yet auto-saved) win; empty override or `None`
+/// falls back to the saved settings. The API key override follows the same
+/// "empty means keep the saved key" rule as `settings_save`.
+fn effective_gateway(
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<(String, String), String> {
+    let saved = settings::load()
+        .map_err(|e| e.to_string())?
+        .ai_gateway;
+    let base = base_url
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+        .or_else(|| saved.as_ref().map(|g| g.base_url.clone()))
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| "AI gateway base URL is not configured".to_string())?;
+    let key = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .or_else(|| saved.as_ref().map(|g| g.api_key.clone()))
+        .unwrap_or_default();
+    Ok((base, key))
+}
+
+/// Probe the configured upstream: `GET {base_url}/models` with the bearer
+/// key. One call serves both the settings-page connection test (latency +
+/// HTTP status) and model discovery (the `data[].id` list). Some relays do
+/// not implement `/models`; their HTTP error is surfaced verbatim so the
+/// user knows to fall back to typing the model id manually.
+pub async fn gateway_test(
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<GatewayTestResult, String> {
+    let (base, key) = effective_gateway(base_url, api_key)?;
+    let client = upstream_client(&base);
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let started = std::time::Instant::now();
+    let resp = client
+        .get(&url)
+        .bearer_auth(&key)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("upstream {status}: {}", short(text)));
+    }
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|_| format!("upstream returned non-JSON: {}", short(text)))?;
+    let mut models: Vec<String> = v
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models.dedup();
+    Ok(GatewayTestResult { latency_ms, models })
+}
+
 fn internal(e: String) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e)
 }
@@ -3454,6 +3556,58 @@ fn internal(e: String) -> (StatusCode, String) {
 // ---- router ----
 // Auth is applied by the caller: this router is nested under /v1 inside the
 // protected (Bearer JWT) router in api.rs.
+
+/// One-shot, tool-free completion for features that only want the model's
+/// text (protocol analysis of captured packets, ...). No tool loop, no session
+/// state: one request in, one answer out.
+pub async fn simple_completion(system: &str, user: &str) -> Result<String, String> {
+    let gw = settings::load()
+        .map_err(|e| e.to_string())?
+        .ai_gateway
+        .ok_or_else(|| "AI 网关未配置".to_string())?;
+    if !gw.enabled {
+        return Err("AI 网关已关闭".to_string());
+    }
+    if gw.base_url.trim().is_empty() {
+        return Err("AI 网关 base URL 未配置".to_string());
+    }
+    let url = format!("{}/chat/completions", gw.base_url.trim_end_matches('/'));
+    let body = json!({
+        "model": gw.model,
+        "temperature": 0.2,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
+        ],
+    });
+    let client = upstream_client(&gw.base_url);
+    let resp = client
+        .post(&url)
+        .bearer_auth(&gw.api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("upstream request failed: {e:?}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("upstream {status}: {}", cap(text)));
+    }
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("upstream returned invalid JSON: {e}"))?;
+    let content = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    if content.trim().is_empty() {
+        return Err("upstream returned an empty completion".to_string());
+    }
+    Ok(content)
+}
 
 pub fn router() -> axum::Router {
     use axum::routing::post;
