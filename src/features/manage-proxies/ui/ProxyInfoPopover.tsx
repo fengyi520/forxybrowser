@@ -22,9 +22,13 @@ export function ProxyInfoPopover({
 }) {
   const [history, setHistory] = useState<ProxyTestSnapshot[]>([]);
   useEffect(() => {
+    // Stale-response guard: switching to another proxy must not be
+    // overwritten by the slower history response of the previous one.
+    let cancelled = false;
     proxyHistory(proxy.id)
-      .then((h) => setHistory([...h].reverse()))
-      .catch((e) => toast.err(String(e)));
+      .then((h) => { if (!cancelled) setHistory([...h].reverse()); })
+      .catch((e) => { if (!cancelled) toast.err(String(e)); });
+    return () => { cancelled = true; };
   }, [proxy.id]);
   useEffect(() => {
     const onDoc = (e: MouseEvent) => {

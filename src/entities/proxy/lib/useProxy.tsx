@@ -11,6 +11,9 @@ import { ProfileMeta } from '../../profile/model/types';
 
 export type ProxyInfoTarget = { proxy: ProxyEntry; anchor: { x: number; y: number } };
 
+/** storeBus listeners are registered once per session, not once per init(). */
+let busWired = false;
+
 /// Shared by the table and by shift-click, so a range covers what is visible.
 export function filterProxies(
     proxies: ProxyEntry[],
@@ -103,11 +106,13 @@ export const useProxy = create<ProxyStore>((set, get) => ({
             set({ snapshots: { ...get().snapshots, [p.id]: snap } });
             // Refresh: backend may have just populated the country tag.
             get().reload();
+            return 'ok';
         } catch (e) {
             return 'error';
         } finally {
+            // Only side effects here: a return inside finally would override
+            // the try/catch results (and silently report failures as success).
             set({ proxyTesting: { ...get().proxyTesting, [p.id]: false } });
-            return 'ok';
         }
     },
     init: async () => {
@@ -121,8 +126,13 @@ export const useProxy = create<ProxyStore>((set, get) => ({
             // A profile bound elsewhere changes the count in the Profiles column,
             // and a proxy added from the profile editor belongs in this table.
             // Reload never emits, so the two stores cannot ping-pong.
-            storeBus.on('profiles', () => { void get().reload(); });
-            storeBus.on('proxies', () => { void get().reload(); });
+            // Wired once per session: two racing init() calls (two mounts) or a
+            // retry after a failed load used to stack duplicate listeners.
+            if (!busWired) {
+                busWired = true;
+                storeBus.on('profiles', () => { void get().reload(); });
+                storeBus.on('proxies', () => { void get().reload(); });
+            }
 
             if (proxies.length === 0) return;
             const entries = await Promise.all(

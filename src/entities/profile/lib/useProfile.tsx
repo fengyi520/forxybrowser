@@ -22,6 +22,12 @@ import { defaultForm, fromStored, toStored } from "../model/form";
 
 const FOLDERS_KEY = "forxybrowser-folders";
 
+/** Monotonic counter for expand(): only the newest click may paint the draft. */
+let expandSeq = 0;
+
+/** storeBus listeners are registered once per session, not once per init(). */
+let profileBusWired = false;
+
 const loadFolderRegistry = (): string[] => {
   try { return JSON.parse(localStorage.getItem(FOLDERS_KEY) || "[]"); }
   catch { return []; }
@@ -175,8 +181,13 @@ export const useProfile = create<ProfileStore>((set, get) => ({
       set({ profiles, proxies, fingerprints, status: "ready" });
       // A proxy added on the Proxies page has to reach the editor's select, and
       // a proxy bound there — by the distribute dialog — has to reach the table.
-      storeBus.on("proxies", () => { void get().reload(); });
-      storeBus.on("profiles", () => { void get().reload(); });
+      // Wired once per session: a retry after a failed load (or two racing
+      // mounts) used to stack duplicate listeners and multi-fire reload().
+      if (!profileBusWired) {
+        profileBusWired = true;
+        storeBus.on("proxies", () => { void get().reload(); });
+        storeBus.on("profiles", () => { void get().reload(); });
+      }
     } catch (e) {
       set({ status: "error", error: (e as Error).message });
       toast.err(String(e));
@@ -279,8 +290,16 @@ export const useProfile = create<ProfileStore>((set, get) => ({
 
   expand: async (id) => {
     if (get().expanded === id) { set({ expanded: null, draft: null }); return; }
-    const stored = await profileGet(id);
-    set({ draft: fromStored(stored), expanded: id });
+    // Stale-response guard: a slow fetch for a previously clicked row must
+    // not win over a later click on another row.
+    const mySeq = ++expandSeq;
+    try {
+      const stored = await profileGet(id);
+      if (mySeq !== expandSeq) return;
+      set({ draft: fromStored(stored), expanded: id });
+    } catch (e) {
+      if (mySeq === expandSeq) toast.err(String(e));
+    }
   },
   newProfile: async () => {
     // New profiles start from a freshly generated random fingerprint instead of
