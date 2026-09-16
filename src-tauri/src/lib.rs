@@ -2978,20 +2978,18 @@ fn packet_clear(profile_id: String) -> Result<Value, String> {
 
 /// Captured WebSocket / SSE frames, oldest first
 /// (REST GET /profiles/:id/ws-frames).
+///
+/// 参数收敛成 `FrameQuery`（与 `packet_list` 一致）：REST 与 Tauri 两个入口
+/// 共用同一个结构，`before_seq` / `limit` / `ws_id` / `direction` / `url` 的
+/// 字段名不可能漂移。
 #[tauri::command]
 fn packet_frames(
     profile_id: String,
-    limit: Option<usize>,
-    ws_id: Option<String>,
-    direction: Option<String>,
-    url: Option<String>,
+    query: Option<crate::packet_capture::FrameQuery>,
 ) -> Result<Value, String> {
     Ok(crate::packet_capture::list_frames(
         &profile_id,
-        limit,
-        ws_id.as_deref(),
-        direction.as_deref(),
-        url.as_deref(),
+        &query.unwrap_or_default(),
     ))
 }
 

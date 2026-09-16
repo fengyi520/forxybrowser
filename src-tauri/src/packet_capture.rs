@@ -39,6 +39,9 @@ use crate::process::Tracker;
 /// move — the REST layer (`api.rs`), `test_case` and `packet_replay` all reach
 /// them through this module.
 pub use crate::packet_store::{PacketQuery, PacketRecord, PacketSummary, WsFrame};
+/// 帧的查询条件同样 re-export：REST(`api.rs`) 与 Tauri 命令都从这里取，
+/// 两个入口的字段名不可能漂移（同 `PacketQuery`）。
+pub use crate::packet_store::FrameQuery;
 
 /// In-memory ring-buffer default: 0 = unlimited (keep every captured packet
 /// for the whole profile session). Callers that care about RSS can pin a
@@ -360,31 +363,43 @@ fn push_frame(profile_id: &str, mut frame: WsFrame) {
 }
 
 /// Captured frames in arrival order (oldest first, like a socket log).
-pub fn list_frames(
-    profile_id: &str,
-    limit: Option<usize>,
-    ws_id: Option<&str>,
-    direction: Option<&str>,
-    url: Option<&str>,
-) -> Value {
-    // 除 ws_id 外还有过滤条件时，`total` 必须扫完候选集才算得准（见 FrameStore::query）。
-    let has_other_filters = direction.is_some() || url.is_some();
-    let (rows, total) = {
+///
+/// P1-γ：`FrameQuery::before_seq` 是"加载更早"的游标 —— 返回体带
+/// `has_more` / `next_cursor` / `stale`（语义与抓包列表完全一致，前端可以共用
+/// 一套翻页逻辑）。`total` 是**游标窗口内**忽略 limit 的命中数：不带游标时就是
+/// 历史语义（全集总数）。
+pub fn list_frames(profile_id: &str, q: &FrameQuery) -> Value {
+    let (rows, total, has_more, next_cursor, stale) = {
         let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         match st.captures.get(profile_id) {
             Some(c) => {
-                let FrameOutcome { rows, total, .. } = c.frames.query(limit, ws_id, has_other_filters, |f| {
-                    if direction.map(|d| f.direction != d).unwrap_or(false) {
+                let FrameOutcome {
+                    rows,
+                    total,
+                    has_more,
+                    next_cursor,
+                    stale,
+                    ..
+                } = c.frames.query(q, |f| {
+                    if q.direction.as_deref().map(|d| f.direction != d).unwrap_or(false) {
                         return false;
                     }
-                    if url.map(|u| !url_match(u, &f.url)).unwrap_or(false) {
-                        return false;
+                    if let Some(u) = q.url.as_deref() {
+                        if !url_match(u, &f.url) {
+                            return false;
+                        }
                     }
                     true
                 });
-                (rows.into_iter().cloned().collect::<Vec<WsFrame>>(), total)
+                (
+                    rows.into_iter().cloned().collect::<Vec<WsFrame>>(),
+                    total,
+                    has_more,
+                    next_cursor,
+                    stale,
+                )
             }
-            None => (Vec::new(), 0),
+            None => (Vec::new(), 0, false, None, false),
         }
     };
     json!({
@@ -392,6 +407,9 @@ pub fn list_frames(
         "count": rows.len(),
         "total": total,
         "frames": rows,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "stale": stale,
     })
 }
 

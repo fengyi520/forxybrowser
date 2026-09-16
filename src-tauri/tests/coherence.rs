@@ -936,7 +936,8 @@ fn packet_cursor_pages_without_gaps_or_duplicates() {
     let mut got: Vec<String> = Vec::new();
     let mut cursor: Option<u64> = None;
     let mut pages = 0;
-    let mut last_has_more = true;
+    // 循环体一定先赋值再可能 break，所以这里不写初始值（写了必是死赋值）。
+    let mut last_has_more;
     loop {
         pages += 1;
         assert!(pages < 20, "分页不收敛");
@@ -1253,10 +1254,80 @@ fn frame_value(ws_id: &str, url: &str, direction: &str, kind: &str, payload: &st
     })
 }
 
+/// P1-γ：帧的"加载更早"游标。帧按旧→新返回、`limit` 截的是**最新**的 N 条，
+/// 所以游标取本页**最旧**那一帧 —— 翻页方向与抓包列表相反，两个边界都要钉住。
+#[test]
+fn frame_cursor_pages_older_frames_and_flags_eviction() {
+    use forxybrowser_lib::packet_store::{FrameQuery, FrameStore, WsFrame};
+
+    let mk = |i: usize| -> WsFrame {
+        serde_json::from_value(frame_value(
+            "w1",
+            "wss://a.example.com/s",
+            "recv",
+            "text",
+            &format!("m{i}"),
+        ))
+        .unwrap()
+    };
+    let q = |limit: usize, before: Option<u64>| FrameQuery {
+        limit: Some(limit),
+        before_seq: before,
+        ws_id: Some("w1".into()),
+        ..Default::default()
+    };
+    let ids = |o: &forxybrowser_lib::packet_store::FrameOutcome| -> Vec<String> {
+        o.rows.iter().map(|f| f.id.clone()).collect()
+    };
+
+    let mut s = FrameStore::new(500);
+    for i in 0..10 {
+        s.insert(mk(i)); // seq 1..10
+    }
+    // 每页 4 帧，从最新往旧翻
+    let p1 = s.query(&q(4, None), |f| f.ws_id == "w1");
+    assert_eq!(ids(&p1), vec!["f-w1-m6", "f-w1-m7", "f-w1-m8", "f-w1-m9"]);
+    assert_eq!(p1.total, 10, "窗口内忽略 limit 的命中数");
+    assert!(p1.has_more);
+    // 帧的 seq 按插入顺序 1..10，本页最旧是 m6 → 游标 7（行里不带 seq，
+    // 游标只在返回体里出现一次）
+    assert_eq!(p1.next_cursor, Some(7), "游标 = 本页最旧那一帧的 seq");
+
+    let p2 = s.query(&q(4, p1.next_cursor), |f| f.ws_id == "w1");
+    assert_eq!(ids(&p2), vec!["f-w1-m2", "f-w1-m3", "f-w1-m4", "f-w1-m5"]);
+    assert_eq!(p2.total, 6, "窗口缩小到 m0..m5");
+    assert!(p2.has_more);
+    assert!(!p2.stale);
+
+    let p3 = s.query(&q(4, p2.next_cursor), |f| f.ws_id == "w1");
+    assert_eq!(ids(&p3), vec!["f-w1-m0", "f-w1-m1"]);
+    assert_eq!(p3.total, 2);
+    assert!(!p3.has_more);
+    assert!(p3.next_cursor.is_none(), "到底了就不给游标");
+
+    // 游标那条被逐出：空结果 + stale（不是"没有更早的了"）
+    let mut t = FrameStore::new(5);
+    for i in 0..5 {
+        t.insert(mk(i)); // seq 1..5
+    }
+    let first = t.query(&q(2, None), |f| f.ws_id == "w1");
+    let cursor = first.next_cursor.expect("有更早的帧 → 给游标");
+    assert!(first.has_more);
+    for i in 5..10 {
+        t.insert(mk(i)); // seq 6..10，把 1..5 挤掉
+    }
+    assert_eq!(t.oldest_seq(), Some(6));
+    assert_eq!(t.evicted(), 5);
+    let gone = t.query(&q(2, Some(cursor)), |f| f.ws_id == "w1");
+    assert!(gone.rows.is_empty(), "游标之前的帧已被上限逐出");
+    assert!(!gone.has_more);
+    assert!(gone.stale, "游标那一帧没了 → 必须标记 stale");
+}
+
 /// 帧存储：`by_ws_id` 索引、上限逐出（含索引同步）、查询的 limit/total/scanned 语义。
 #[test]
 fn frame_store_by_ws_id_index_eviction_and_query() {
-    use forxybrowser_lib::packet_store::{FrameStore, WsFrame};
+    use forxybrowser_lib::packet_store::{FrameQuery, FrameStore, WsFrame};
 
     let mk = |i: usize| -> WsFrame {
         let ws = if i < 4 { "w1" } else { "w2" };
@@ -1270,6 +1341,12 @@ fn frame_store_by_ws_id_index_eviction_and_query() {
         ))
         .unwrap()
     };
+    let q = |limit: Option<usize>, ws_id: Option<&str>, direction: Option<&str>| FrameQuery {
+        limit,
+        ws_id: ws_id.map(str::to_string),
+        direction: direction.map(str::to_string),
+        ..Default::default()
+    };
 
     // 查询语义：rows 升序、total 是忽略 limit 的命中数、scanned 证明索引生效
     let mut s = FrameStore::new(100);
@@ -1279,7 +1356,7 @@ fn frame_store_by_ws_id_index_eviction_and_query() {
     assert_eq!(s.len(), 6);
 
     // 按连接筛：候选集 = 该连接的 4 条，不再全表扫
-    let out = s.query(None, Some("w1"), false, |x| x.ws_id == "w1");
+    let out = s.query(&q(None, Some("w1"), None), |x| x.ws_id == "w1");
     assert_eq!(out.total, 4);
     assert_eq!(out.rows.len(), 4);
     assert_eq!(out.scanned, 4, "索引把候选集压到 w1 的 4 条");
@@ -1290,14 +1367,18 @@ fn frame_store_by_ws_id_index_eviction_and_query() {
     );
 
     // limit 截的是**最新的** N 条，但 rows 仍按升序给；total 不受 limit 影响
-    let out2 = s.query(Some(2), Some("w1"), false, |x| x.ws_id == "w1");
+    let out2 = s.query(&q(Some(2), Some("w1"), None), |x| x.ws_id == "w1");
     assert_eq!(out2.rows.len(), 2);
     assert_eq!(out2.total, 4, "total 必须忽略 limit");
     assert_eq!(out2.rows[0].id, "f-w1-m2");
     assert_eq!(out2.rows[1].id, "f-w1-m3");
+    // 这一页之外还有 2 条更旧的 → has_more，游标 = 本页最旧那一帧（w1 的 seq 1..4
+    // 里，本页是 m2/m3 → 游标 3）
+    assert!(out2.has_more);
+    assert_eq!(out2.next_cursor, Some(3));
 
     // 无 ws_id、无其他条件 → total 直接用 len，并且能提前终止
-    let out3 = s.query(Some(2), None, false, |_| true);
+    let out3 = s.query(&q(Some(2), None, None), |_| true);
     assert_eq!(out3.total, 6);
     assert_eq!(out3.rows.len(), 2);
     assert_eq!(out3.scanned, 2, "无过滤 + limit 2 → 只扫 2 条");
@@ -1305,15 +1386,17 @@ fn frame_store_by_ws_id_index_eviction_and_query() {
     assert_eq!(out3.rows[1].id, "f-w2-m5");
 
     // 有额外过滤条件（direction）时不能免计数：要扫完才能给出准确的 total
-    let out4 = s.query(None, None, true, |x| x.direction == "send");
+    let out4 = s.query(&q(None, None, Some("send")), |x| x.direction == "send");
     assert_eq!(out4.total, 3);
     assert_eq!(out4.rows.len(), 3);
     assert_eq!(out4.scanned, 6, "有过滤条件时必须扫全量才能算 total");
 
     // 未知 ws_id：空集，不 panic
-    let miss = s.query(None, Some("nope"), false, |_| true);
+    let miss = s.query(&q(None, Some("nope"), None), |_| true);
     assert_eq!(miss.total, 0);
     assert!(miss.rows.is_empty());
+    assert!(!miss.has_more);
+    assert!(miss.next_cursor.is_none());
 
     // 逐出：上限 2 条，最旧的被丢，by_ws_id 里不能留悬挂 seq
     let mut e = FrameStore::new(2);
@@ -1537,6 +1620,7 @@ fn tail_load_reads_last_n_records() {
 #[test]
 fn archive_load_then_list_frames_keeps_limit_and_total_semantics() {
     use forxybrowser_lib::packet_capture as pc;
+    use forxybrowser_lib::packet_capture::FrameQuery;
 
     // 重指全局 data_root：必须与其他同类测试串行（见 ROOT_LOCK）。
     let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -1584,35 +1668,122 @@ fn archive_load_then_list_frames_keeps_limit_and_total_semantics() {
     };
 
     // 全量：升序（最旧在前）
-    let all = pc::list_frames(pid, None, None, None, None);
+    let all = pc::list_frames(pid, &FrameQuery::default());
     assert_eq!(all["count"], 6);
     assert_eq!(all["total"], 6);
+    assert_eq!(all["has_more"], false, "一次拿全量就没有下一页");
+    assert!(all["next_cursor"].is_null());
 
     // 按连接筛
-    let w1 = pc::list_frames(pid, None, Some("w1"), None, None);
+    let w1 = pc::list_frames(
+        pid,
+        &FrameQuery {
+            ws_id: Some("w1".into()),
+            ..Default::default()
+        },
+    );
     assert_eq!(w1["count"], 4);
     assert_eq!(w1["total"], 4);
     assert!(w1["frames"].as_array().unwrap().iter().all(|f| f["ws_id"] == "w1"));
 
     // limit 截最新 N 条，total 不变
-    let tail = pc::list_frames(pid, Some(2), Some("w1"), None, None);
+    let tail = pc::list_frames(
+        pid,
+        &FrameQuery {
+            limit: Some(2),
+            ws_id: Some("w1".into()),
+            ..Default::default()
+        },
+    );
     assert_eq!(tail["count"], 2);
     assert_eq!(tail["total"], 4, "total 是忽略 limit 的命中数");
     assert_eq!(ids(&tail), ids(&w1)[2..].to_vec(), "留下的是最新的 2 条，且仍按升序");
 
     // direction 过滤
-    let sends = pc::list_frames(pid, None, None, Some("send"), None);
+    let sends = pc::list_frames(
+        pid,
+        &FrameQuery {
+            direction: Some("send".into()),
+            ..Default::default()
+        },
+    );
     assert_eq!(sends["count"], 3);
     assert_eq!(sends["total"], 3);
 
     // url glob 过滤（只按 URL 收窄，不跨连接）
-    let by_url = pc::list_frames(pid, None, None, None, Some("*b.example.com*"));
+    let by_url = pc::list_frames(
+        pid,
+        &FrameQuery {
+            url: Some("*b.example.com*".into()),
+            ..Default::default()
+        },
+    );
     assert_eq!(by_url["count"], 2);
     assert_eq!(by_url["total"], 2);
 
+    // P1-γ：游标分页 —— w1 的 4 帧，每页 2 条，两页拿全且顺序不变
+    let p1 = pc::list_frames(
+        pid,
+        &FrameQuery {
+            limit: Some(2),
+            ws_id: Some("w1".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(ids(&p1), vec!["f-w1-m2", "f-w1-m3"]);
+    assert_eq!(p1["has_more"], true);
+    assert_eq!(p1["total"], 4, "窗口内忽略 limit 的命中数");
+    let c1 = p1["next_cursor"].as_u64().expect("第一页给出游标");
+    let p2 = pc::list_frames(
+        pid,
+        &FrameQuery {
+            limit: Some(2),
+            ws_id: Some("w1".into()),
+            before_seq: Some(c1),
+            ..Default::default()
+        },
+    );
+    assert_eq!(ids(&p2), vec!["f-w1-m0", "f-w1-m1"], "第二页是更早的两帧");
+    assert_eq!(p2["has_more"], false);
+    assert_eq!(p2["stale"], false);
+    assert!(p2["next_cursor"].is_null(), "到底了就不给游标");
+    assert_eq!(
+        ids(&p2).into_iter().chain(ids(&p1)).collect::<Vec<_>>(),
+        ids(&w1),
+        "两页拼起来必须等于整条连接的全量"
+    );
+    // 翻到底之后再要一页：空、没有更多、且不是 stale（游标比最旧的还老，
+    // 但"更早的帧被逐出"才是 stale —— 这里只是被翻完了）
+    let p3 = pc::list_frames(
+        pid,
+        &FrameQuery {
+            limit: Some(2),
+            ws_id: Some("w1".into()),
+            before_seq: Some(1), // w1 最旧那一帧（m0）的 seq
+            ..Default::default()
+        },
+    );
+    assert_eq!(p3["count"], 0);
+    assert_eq!(p3["total"], 0);
+    assert_eq!(p3["has_more"], false);
+    assert_eq!(p3["stale"], false, "「翻完了」不是「被逐出」");
+    // 不筛连接时走的是"窗口长度直接给 total"的那条路，同样要给空页 + 不给游标
+    let p4 = pc::list_frames(
+        pid,
+        &FrameQuery {
+            limit: Some(2),
+            before_seq: Some(1),
+            ..Default::default()
+        },
+    );
+    assert_eq!(p4["count"], 0);
+    assert_eq!(p4["total"], 0);
+    assert_eq!(p4["has_more"], false);
+    assert!(p4["next_cursor"].is_null());
+
     // 清空
     assert_eq!(pc::clear_frames(pid)["removed"], 6);
-    assert_eq!(pc::list_frames(pid, None, None, None, None)["count"], 0);
+    assert_eq!(pc::list_frames(pid, &FrameQuery::default())["count"], 0);
 
     set_data_root(None);
     let _ = fs::remove_dir_all(&root);

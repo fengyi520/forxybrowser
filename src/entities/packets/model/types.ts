@@ -79,6 +79,12 @@ export type PacketListResult = {
   profile_id: string;
   count: number;
   packets: PacketSummary[];
+  /** 更早的一页还有命中（P1-γ 分页游标）。 */
+  has_more?: boolean;
+  /** 下一页游标 = 本页最旧一条的 seq；只在 has_more 时给出。 */
+  next_cursor?: number | null;
+  /** 游标那条已被内存预算逐出 —— 要提示「更早的记录已被逐出」，而不是「没有更多了」。 */
+  stale?: boolean;
 };
 
 /** Structured result of an AI protocol analysis (see Rust packet_ai.rs). */

@@ -744,13 +744,54 @@ pub struct WsFrame {
     pub target_title: Option<String>,
 }
 
-/// `FrameStore::query` 的结果。`total` = 忽略 limit 的命中总数（UI 的"显示 N / 共 M"）。
+/// 帧列表的结构化查询条件。与 [`PacketQuery`] 同构：REST（`api.rs`）与 Tauri
+/// 命令共用同一个结构，字段名不可能在两个入口之间漂移。
+///
+/// `ws_id` 能翻译成索引候选（`by_ws_id`）；`direction` / `url` **刻意不进索引**
+/// —— url 是 glob / host 子串语义，按 host 建索引一定会漏（同 `PacketQuery::domain`），
+/// 所以它们仍由调用方通过 `matches` 判定，本模块只知道"还有别的条件"。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FrameQuery {
+    pub limit: Option<usize>,
+    /// 分页游标：**只取 `seq < before_seq` 的帧**（语义同 `PacketQuery::before_seq`）。
+    ///
+    /// 帧按"旧→新"返回、`limit` 截的是**最新**的 N 条，所以「加载更早」= 拿本页
+    /// 最旧那一帧的 seq 当游标再取一页；`before_seq` 缺省 = 最新的一页。
+    pub before_seq: Option<u64>,
+    /// 只取这条连接（CDP request id）的帧。
+    pub ws_id: Option<String>,
+    /// "send" | "recv" | "lifecycle"
+    pub direction: Option<String>,
+    /// URL glob（与 net-rules 同语义）。
+    pub url: Option<String>,
+}
+
+impl FrameQuery {
+    /// 除 `ws_id` 外是否还有过滤条件 —— 有则 `total` 必须扫完窗口才算得准。
+    pub fn has_other_filters(&self) -> bool {
+        self.direction.is_some() || self.url.is_some()
+    }
+}
+
+/// `FrameStore::query` 的结果。
+///
+/// `total` = 游标窗口（`seq < before_seq`）内**忽略 limit** 的命中数（UI 的
+/// "显示 N / 共 M"）。不带游标时窗口就是全集，也就是历史语义 —— 所以老调用方
+/// 读到的 `total` 一字不变；带游标时它表示"这个窗口里还有 M 条"。
 pub struct FrameOutcome<'a> {
     /// 命中的帧，**升序**（旧→新），与 `list_frames` 的历史返回顺序一致。
     pub rows: Vec<&'a WsFrame>,
     pub total: usize,
     /// 实际跑过谓词的帧数（索引是否生效的确定性证据）。
     pub scanned: usize,
+    /// 更早的窗口里还有命中（`total > rows.len()`，两条分支都是精确值）。
+    pub has_more: bool,
+    /// 下一页游标 = 本页**最旧**那一帧的 `seq`；只在 `has_more == true` 时给出
+    /// （`next_cursor.is_some()` 恒等于 `has_more`）。
+    pub next_cursor: Option<u64>,
+    /// 游标失效：`before_seq` 指向的那一帧已被上限逐出。含义与
+    /// `QueryOutcome::stale` 一致 —— 是「更早的帧已经被丢了」，不是「没有更早的了」。
+    pub stale: bool,
 }
 
 /// 帧的主存储：与 `PacketStore` 同构 —— seq 稳定主键 + `by_ws_id` 索引 + 上限逐出。
@@ -799,6 +840,12 @@ impl FrameStore {
 
     pub fn evicted(&self) -> u64 {
         self.evicted
+    }
+
+    /// 缓冲里最旧的 `seq`（`None` = 空）。与 `PacketStore::oldest_seq` 同义：
+    /// 逐出只从最旧端发生，所以「游标 < 最旧」= 游标那一帧已被逐出。
+    pub fn oldest_seq(&self) -> Option<u64> {
+        self.frames.keys().next().copied()
     }
 
     /// 升序（最旧在前）——归档与落盘用的方向。
@@ -850,53 +897,74 @@ impl FrameStore {
 
     /// 帧的列表查询：`ws_id` 走索引；`matches` 由调用方给出（direction / url 语义）。
     ///
-    /// 返回语义和旧 `list_frames` 完全一致：
+    /// 返回语义和旧 `list_frames` 完全一致（不带游标时）：
     /// - `limit` 截的是**最新的** limit 条（`rows` 仍按升序返回）；
     /// - `total` 是忽略 limit 的命中数（UI 的"共 M 条"）。
     ///
-    /// `has_other_filters` = 除 `ws_id` 外还有过滤条件。只有「无 ws_id 且无其他
-    /// 条件」时 `total` 才能直接用 `len()` —— 那时也就能提前终止（凑够 limit 即停）。
-    pub fn query<F>(
-        &self,
-        limit: Option<usize>,
-        ws_id: Option<&str>,
-        has_other_filters: bool,
-        matches: F,
-    ) -> FrameOutcome<'_>
+    /// P1-γ 加游标 `before_seq`：把遍历窗口裁到 `seq < before_seq` 之后，上述
+    /// 两条语义**原样**成立，只是"全集"变成了"游标窗口"。因此「加载更早」不再
+    /// 需要把 limit 越调越大（旧前端是 200 → 700 → 1200，每翻一次重传全部已加载
+    /// 的帧，O(n²) 流量），而是每次只取新窗口的那一页。
+    ///
+    /// `count_free`（无 ws_id 且无其他条件）时 `total` 可以直接由窗口长度得到，
+    /// 于是凑够 limit 就能提前终止；带游标时窗口长度要现数一遍 —— 这是唯一为
+    /// 游标多付的一次遍历，且只发生在「既不筛连接也不筛方向/URL」的调用上。
+    pub fn query<F>(&self, q: &FrameQuery, matches: F) -> FrameOutcome<'_>
     where
         F: Fn(&WsFrame) -> bool,
     {
-        let limit = limit.unwrap_or(usize::MAX);
+        let limit = q.limit.unwrap_or(usize::MAX);
         let mut rows: Vec<&WsFrame> = Vec::new();
         let mut total = 0usize;
         let mut scanned = 0usize;
+        // `WsFrame` 里**没有** `seq` 字段（seq 是存储的主键，不是帧的属性），
+        // 所以本页最旧那一帧的 seq 只能在遍历时顺手记下来：收集方向是"新→旧"，
+        // 最后一次 push 进去的就是本页最旧的一条。
+        let mut page_oldest_seq: Option<u64> = None;
         if self.frames.is_empty() {
-            return FrameOutcome { rows, total, scanned };
+            return FrameOutcome {
+                rows,
+                total,
+                scanned,
+                has_more: false,
+                next_cursor: None,
+                stale: false,
+            };
         }
-        // 只有"全集 + 无其他条件"才能免去计数遍历（此时 total 就是 len）。
-        let count_free = ws_id.is_none() && !has_other_filters;
+        let stale = match (q.before_seq, self.oldest_seq()) {
+            (Some(b), Some(oldest)) => b < oldest,
+            _ => false,
+        };
+        let before = q.before_seq.unwrap_or(u64::MAX);
+        // 只有"全集 + 无其他条件"才能免去计数遍历（此时 total 就是窗口长度）。
+        let count_free = q.ws_id.is_none() && !q.has_other_filters();
         if count_free {
-            total = self.frames.len();
+            total = if q.before_seq.is_none() {
+                self.frames.len()
+            } else {
+                self.frames.range(..before).count()
+            };
         }
 
         let empty = BTreeSet::new();
-        match ws_id.map(|w| self.by_ws_id.get(w).unwrap_or(&empty)) {
+        match q.ws_id.as_deref().map(|w| self.by_ws_id.get(w).unwrap_or(&empty)) {
             Some(cands) => {
-                // 按连接筛：候选集很小，但 total 必须扫完候选集才能算准
+                // 按连接筛：候选集很小，但 total 必须扫完窗口才能算准
                 //（`count_free` 不可能为真：ws_id 就是过滤条件之一）。
-                for seq in cands.iter().rev() {
+                for seq in cands.range(..before).rev() {
                     let Some(f) = self.frames.get(seq) else { continue };
                     scanned += 1;
                     if matches(f) {
                         total += 1;
                         if rows.len() < limit {
                             rows.push(f);
+                            page_oldest_seq = Some(*seq);
                         }
                     }
                 }
             }
             None => {
-                for f in self.frames.values().rev() {
+                for (seq, f) in self.frames.range(..before).rev() {
                     scanned += 1;
                     if matches(f) {
                         if !count_free {
@@ -904,6 +972,7 @@ impl FrameStore {
                         }
                         if rows.len() < limit {
                             rows.push(f);
+                            page_oldest_seq = Some(*seq);
                         }
                     }
                     if count_free && rows.len() >= limit {
@@ -913,7 +982,19 @@ impl FrameStore {
             }
         }
         rows.reverse(); // 收集方向是"新→旧"，对外统一成"旧→新"
-        FrameOutcome { rows, total, scanned }
+        // 窗口里还有更旧的命中 → "加载更多"才有意义。两条分支的 total 都是精确值，
+        // 所以这个判断不会出现"点了加载却什么都没有"。
+        let has_more = total > rows.len();
+        // 游标 = 本页最旧那一帧的 seq（`page_oldest_seq` 是最后一次 push 的那条）。
+        let next_cursor = if has_more { page_oldest_seq } else { None };
+        FrameOutcome {
+            rows,
+            total,
+            scanned,
+            has_more,
+            next_cursor,
+            stale,
+        }
     }
 
     fn evict_to_cap(&mut self) -> usize {

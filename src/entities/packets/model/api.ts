@@ -31,10 +31,33 @@ export type PacketQuery = {
   mime?: string;
   min_size?: number;
   slower_than?: number;
+  /** 分页游标：只取 seq 小于它的记录（用上一页返回的 next_cursor）。 */
+  before_seq?: number;
 };
 
 export const packetList = (profileId: string, query: PacketQuery = {}) =>
   invoke<PacketListResult>("packet_list", { profileId, query });
+
+/** 帧列表的查询条件（与 Rust `FrameQuery` 一一对应）。 */
+export type FrameQuery = {
+  limit?: number;
+  /** 只取 seq 小于它的帧 —— 「加载更早」的游标。 */
+  before_seq?: number;
+  ws_id?: string;
+  direction?: "send" | "recv" | "lifecycle";
+  url?: string;
+};
+
+export type FrameListResult = {
+  profile_id: string;
+  count: number;
+  /** 游标窗口内忽略 limit 的命中数（不带游标时就是全集总数）。 */
+  total: number;
+  frames: WsFrame[];
+  has_more?: boolean;
+  next_cursor?: number | null;
+  stale?: boolean;
+};
 
 export const packetGet = (profileId: string, id: string) =>
   invoke<PacketRecord>("packet_get", { profileId, id });
@@ -58,17 +81,8 @@ export type WsFrame = {
   target_title?: string | null;
 };
 
-export const packetFrames = (
-  profileId: string,
-  opts: { limit?: number; ws_id?: string; direction?: string; url?: string } = {},
-) =>
-  invoke<{ profile_id: string; count: number; total: number; frames: WsFrame[] }>("packet_frames", {
-    profileId,
-    limit: opts.limit,
-    wsId: opts.ws_id ?? null,
-    direction: opts.direction ?? null,
-    url: opts.url ?? null,
-  });
+export const packetFrames = (profileId: string, query: FrameQuery = {}) =>
+  invoke<FrameListResult>("packet_frames", { profileId, query });
 
 export const packetFramesClear = (profileId: string) =>
   invoke<{ ok: boolean; removed: number }>("packet_frames_clear", { profileId });

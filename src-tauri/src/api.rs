@@ -2251,27 +2251,17 @@ async fn clear_net_rules(Path(id): Path<String>) -> ApiResult {
 
 // ---- WebSocket / SSE frames ----
 
-#[derive(Debug, Deserialize)]
-struct FrameQuery {
-    limit: Option<usize>,
-    /// Only frames of this connection (CDP request id).
-    ws_id: Option<String>,
-    /// "send" | "recv" | "lifecycle"
-    direction: Option<String>,
-    /// URL glob to scope to one socket.
-    url: Option<String>,
-}
-
 /// GET /profiles/:id/ws-frames — captured WebSocket / SSE frames, oldest
 /// first. Without this the only trace of a socket is its HTTP upgrade.
-async fn list_frames_ep(Path(id): Path<String>, Query(q): Query<FrameQuery>) -> ApiResult {
-    Ok(Json(crate::packet_capture::list_frames(
-        &id,
-        q.limit,
-        q.ws_id.as_deref(),
-        q.direction.as_deref(),
-        q.url.as_deref(),
-    )))
+///
+/// 查询参数直接用 `packet_capture::FrameQuery`（REST 与 Tauri 命令共用一个
+/// 结构，字段名不会漂移）：`limit` / `ws_id` / `direction` / `url`，P1-γ 起
+/// 多一个 `before_seq` 游标用于"加载更早"。
+async fn list_frames_ep(
+    Path(id): Path<String>,
+    Query(q): Query<crate::packet_capture::FrameQuery>,
+) -> ApiResult {
+    Ok(Json(crate::packet_capture::list_frames(&id, &q)))
 }
 
 /// DELETE /profiles/:id/ws-frames — drop every captured frame.
