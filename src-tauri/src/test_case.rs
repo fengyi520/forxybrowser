@@ -12,6 +12,7 @@
 //!
 //! Storage: `<config_root>/test-cases.json` (vault-sealed, like net-rules.json).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -285,9 +286,15 @@ pub struct ObservedPacket {
     pub duration_ms: Option<i64>,
 }
 
-fn collect_observed(profile_id: &str) -> Vec<ObservedPacket> {
-    let list = crate::packet_capture::list(profile_id, Some(MAX_OBSERVED), None, None, None, None);
-    list.get("packets")
+/// 观测快照：断言引擎要看的包摘要 + `id -> 响应体`。
+///
+/// P0：摘要与响应体一次取齐（`packet_capture::observe`，只抢一次全局锁）。
+/// 旧实现是「`list()` 拿摘要 + 断言阶段逐条回调 `get()`」，n 个断言 × 每条
+/// 锁 + 全量反序列化 = O(n²)，还会和采集 worker 抢锁。
+fn collect_observed(profile_id: &str) -> (Vec<ObservedPacket>, HashMap<String, String>) {
+    let (list, bodies) = crate::packet_capture::observe(profile_id, MAX_OBSERVED);
+    let observed = list
+        .get("packets")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -301,7 +308,8 @@ fn collect_observed(profile_id: &str) -> Vec<ObservedPacket> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (observed, bodies)
 }
 
 fn scope(a: &Assertion) -> String {
@@ -541,12 +549,9 @@ pub async fn run(profile_id: &str, case_id: &str) -> Result<Value> {
     }
 
     // 3) observe + assert
-    let observed = collect_observed(profile_id);
-    let body_lookup = |id: &str| -> Option<String> {
-        crate::packet_capture::get(profile_id, id)
-            .ok()
-            .and_then(|rec| rec.get("body_text").and_then(|v| v.as_str()).map(str::to_string))
-    };
+    let (observed, bodies) = collect_observed(profile_id);
+    // 断言侧只读这份快照，不再逐条回 `packet_capture::get()`（见 collect_observed）。
+    let body_lookup = |id: &str| -> Option<String> { bodies.get(id).cloned() };
     let results: Vec<AssertionResult> = case
         .assertions
         .iter()
