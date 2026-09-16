@@ -18,7 +18,7 @@
 //! lives in backend memory for the process lifetime (default: capture ON,
 //! in-memory only).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -29,14 +29,17 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::packet_store::{MemoryBudget, PacketStore};
+use crate::packet_store::{
+    FrameOutcome, FrameStore, JsonlSink, MemoryBudget, PacketStore, DEFAULT_FRAME_CAP,
+    MAX_FRAME_BYTES,
+};
 use crate::process::Tracker;
 
 /// Re-exported so every existing `crate::packet_capture::PacketQuery` /
-/// `PacketRecord` / `PacketSummary` path keeps working after the P0 move — the
-/// REST layer (`api.rs`), `test_case` and `packet_replay` all reach them
-/// through this module.
-pub use crate::packet_store::{PacketQuery, PacketRecord, PacketSummary};
+/// `PacketRecord` / `PacketSummary` / `WsFrame` path keeps working after the P0
+/// move — the REST layer (`api.rs`), `test_case` and `packet_replay` all reach
+/// them through this module.
+pub use crate::packet_store::{PacketQuery, PacketRecord, PacketSummary, WsFrame};
 
 type WsStream = tokio_tungstenite::WebSocketStream<
     tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -144,8 +147,8 @@ struct ProfileCapture {
     store: PacketStore,
     /// WebSocket / SSE frames, interleaved in arrival order. Frames vastly
     /// outnumber requests (a chatty socket sends hundreds per page), hence the
-    /// larger default cap.
-    frames: VecDeque<WsFrame>,
+    /// larger default cap. P0：与记录同构的 seq 主存储 + `by_ws_id` 索引。
+    frames: FrameStore,
     worker: Option<WorkerHandle>,
 }
 
@@ -211,37 +214,82 @@ fn frames_jsonl(profile_id: &str) -> Option<PathBuf> {
     Some(dir.join(format!("{profile_id}.frames.jsonl")))
 }
 
-/// Max payload kept per frame: one large binary frame must not blow up the
-/// buffer, and frames are far more numerous than requests.
-const MAX_FRAME_BYTES: usize = 8 * 1024;
-const DEFAULT_FRAME_CAP: usize = 5_000;
+// ======================= 长驻 JSONL sink（P0 / S3） =======================
 
-/// A WebSocket / SSE frame, or a connection lifecycle marker. Without this the
-/// console can only show the HTTP upgrade (101) and everything the socket
-/// actually carries stays invisible.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WsFrame {
-    pub id: String,
-    pub ts: String,
-    /// CDP request id of the connection the frame belongs to.
-    pub ws_id: String,
-    pub url: String,
-    /// "send" | "recv" | "lifecycle"
-    pub direction: String,
-    /// "text" | "binary" | "ping" | "pong" | "sse" | "open" | "close" | "error"
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opcode: Option<i64>,
-    pub payload: String,
-    /// Payload length in bytes as received, before any truncation.
-    pub len: usize,
-    pub truncated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_title: Option<String>,
+/// 长驻 sink 的注册表：一个 profile 一个 `JsonlSink`。
+///
+/// 旧实现每写一条记录就 `OpenOptions::new().append(true).open()` 一次：抓包高频时
+/// 这是"每条一次建句柄 + 一次 write syscall"，而且序列化是在状态锁内做的。
+/// `JsonlSink` 本体（`BufWriter` + flush 时机）在 `packet_store`，这里只管句柄的
+/// 生命周期：什么时候开、什么时候 flush、什么时候必须先关（删文件前）。
+#[derive(Clone, Copy)]
+enum SinkKind {
+    Packets,
+    Frames,
 }
 
+#[derive(Default)]
+struct ProfileSink {
+    packets: Option<JsonlSink>,
+    frames: Option<JsonlSink>,
+}
+
+/// 落盘句柄独立于 `STATE`：写入不再需要抢抓包状态锁，磁盘 IO 也不会拖住采集循环。
+static SINKS: std::sync::LazyLock<Mutex<HashMap<String, ProfileSink>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn sink_append(profile_id: &str, kind: SinkKind, line: &str) {
+    let path = match kind {
+        SinkKind::Packets => packets_jsonl(profile_id),
+        SinkKind::Frames => frames_jsonl(profile_id),
+    };
+    let Some(path) = path else { return };
+    let mut sinks = SINKS.lock().unwrap_or_else(|p| p.into_inner());
+    let entry = sinks.entry(profile_id.to_string()).or_default();
+    let slot = match kind {
+        SinkKind::Packets => &mut entry.packets,
+        SinkKind::Frames => &mut entry.frames,
+    };
+    if slot.is_none() {
+        *slot = JsonlSink::open(&path);
+    }
+    if let Some(s) = slot.as_mut() {
+        if !s.append_line(line) {
+            *slot = None;
+        }
+    }
+}
+
+/// flush 该 profile 的 sink（不关句柄）。worker 定时调用，保证低频 profile 的行
+/// 不会一直卡在 `BufWriter` 里；也供「读回历史」之前调用。
+pub fn sink_flush(profile_id: &str) {
+    let mut sinks = SINKS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(s) = sinks.get_mut(profile_id) {
+        if let Some(p) = s.packets.as_mut() {
+            p.flush();
+        }
+        if let Some(f) = s.frames.as_mut() {
+            f.flush();
+        }
+    }
+}
+
+/// flush 并丢弃该 profile 的 sink。**删 JSONL 之前必须调用**：Windows 上文件还被
+/// 句柄打开时 `remove_file` 会失败（共享冲突）—— 旧实现没有长驻句柄，所以没这个问题。
+fn sink_close(profile_id: &str) {
+    let mut sinks = SINKS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mut s) = sinks.remove(profile_id) {
+        if let Some(mut p) = s.packets.take() {
+            p.flush();
+        }
+        if let Some(mut f) = s.frames.take() {
+            f.flush();
+        }
+    }
+}
+
+/// Max payload kept per frame: one large binary frame must not blow up the
+/// buffer, and frames are far more numerous than requests.
 fn cap_frame_payload(payload: &str) -> (String, bool) {
     if payload.len() <= MAX_FRAME_BYTES {
         return (payload.to_string(), false);
@@ -252,6 +300,15 @@ fn cap_frame_payload(payload: &str) -> (String, bool) {
         end -= 1;
     }
     (payload[..end].to_string(), true)
+}
+
+/// 帧上限：有缓冲上限时按比例给（帧远多于请求），不限制时用默认天花板。
+fn frames_cap(buffer_size: usize) -> usize {
+    if buffer_size > 0 {
+        (buffer_size * 4).max(DEFAULT_FRAME_CAP)
+    } else {
+        DEFAULT_FRAME_CAP
+    }
 }
 
 fn push_frame(profile_id: &str, mut frame: WsFrame) {
@@ -265,34 +322,24 @@ fn push_frame(profile_id: &str, mut frame: WsFrame) {
     if frame.ts.is_empty() {
         frame.ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     }
-    let persist_line = {
+    // P0：序列化与配置读取挪到锁外（与 push_record 同款）。
+    let (persist, cap_size) = with_capture(profile_id, |c| (c.config.persist, c.config.buffer_size));
+    let persist_line = if persist {
+        serde_json::to_string(&frame).ok()
+    } else {
+        None
+    };
+    {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         let cap = st.captures.entry(profile_id.to_string()).or_default();
-        // A capped profile gets a proportional frame budget (frames outnumber
-        // requests by a lot); uncapped keeps a sane ceiling.
-        let cap_frames = if cap.config.buffer_size > 0 {
-            (cap.config.buffer_size * 4).max(DEFAULT_FRAME_CAP)
-        } else {
-            DEFAULT_FRAME_CAP
-        };
-        let line = if cap.config.persist {
-            serde_json::to_string(&frame).ok()
-        } else {
-            None
-        };
-        cap.frames.push_back(frame);
-        while cap.frames.len() > cap_frames {
-            cap.frames.pop_front();
+        let want = frames_cap(cap_size);
+        if cap.frames.cap() != want {
+            cap.frames.set_cap(want);
         }
-        line
-    };
+        cap.frames.insert(frame);
+    }
     if let Some(line) = persist_line {
-        if let Some(path) = frames_jsonl(profile_id) {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                let _ = writeln!(f, "{line}");
-            }
-        }
+        sink_append(profile_id, SinkKind::Frames, &line);
     }
 }
 
@@ -304,30 +351,31 @@ pub fn list_frames(
     direction: Option<&str>,
     url: Option<&str>,
 ) -> Value {
-    let frames: Vec<WsFrame> = {
+    // 除 ws_id 外还有过滤条件时，`total` 必须扫完候选集才算得准（见 FrameStore::query）。
+    let has_other_filters = direction.is_some() || url.is_some();
+    let (rows, total) = {
         let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        st.captures
-            .get(profile_id)
-            .map(|c| c.frames.iter().cloned().collect())
-            .unwrap_or_default()
-    };
-    let mut out: Vec<WsFrame> = frames
-        .into_iter()
-        .filter(|f| ws_id.map(|w| f.ws_id == w).unwrap_or(true))
-        .filter(|f| direction.map(|d| f.direction == d).unwrap_or(true))
-        .filter(|f| url.map(|u| url_match(u, &f.url)).unwrap_or(true))
-        .collect();
-    let total = out.len();
-    if let Some(l) = limit {
-        if out.len() > l {
-            out.drain(0..out.len() - l);
+        match st.captures.get(profile_id) {
+            Some(c) => {
+                let FrameOutcome { rows, total, .. } = c.frames.query(limit, ws_id, has_other_filters, |f| {
+                    if direction.map(|d| f.direction != d).unwrap_or(false) {
+                        return false;
+                    }
+                    if url.map(|u| !url_match(u, &f.url)).unwrap_or(false) {
+                        return false;
+                    }
+                    true
+                });
+                (rows.into_iter().cloned().collect::<Vec<WsFrame>>(), total)
+            }
+            None => (Vec::new(), 0),
         }
-    }
+    };
     json!({
         "profile_id": profile_id,
-        "count": out.len(),
+        "count": rows.len(),
         "total": total,
-        "frames": out,
+        "frames": rows,
     })
 }
 
@@ -343,6 +391,8 @@ pub fn clear_frames(profile_id: &str) -> Value {
             })
             .unwrap_or(0)
     };
+    // 先关 sink（Windows 上被打开的文件删不掉），再删文件。
+    sink_close(profile_id);
     if let Some(path) = frames_jsonl(profile_id) {
         let _ = std::fs::remove_file(path);
     }
@@ -553,7 +603,7 @@ pub fn archive_load(profile_id: &str, name: &str) -> Result<Value> {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         let c = st.captures.entry(profile_id.to_string()).or_default();
         c.store.replace_all(records);
-        c.frames = frames.into_iter().collect();
+        c.frames.replace_all(frames);
     }
     Ok(json!({
         "ok": true,
@@ -640,14 +690,7 @@ fn push_record(profile_id: &str, rec: PacketRecord) {
         cap.store.insert(rec);
     }
     if let Some(line) = persist_line {
-        if let Some(path) = packets_jsonl(profile_id) {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                if writeln!(f, "{line}").is_err() {
-                    eprintln!("[packet-capture] append {profile_id} failed");
-                }
-            }
-        }
+        sink_append(profile_id, SinkKind::Packets, &line);
     }
     // Fan out to live consumers (GET /ws/packets). Deliberately outside the
     // state lock: `send` only takes the bus lock, so a slow websocket client
@@ -988,6 +1031,8 @@ pub fn clear(profile_id: &str) -> Value {
         c.frames.clear();
         n
     });
+    // 先关 sink 再删文件：长驻句柄没关掉时 Windows 会拒绝删除（共享冲突）。
+    sink_close(profile_id);
     if let Some(path) = packets_jsonl(profile_id) {
         if path.exists() {
             let _ = std::fs::remove_file(&path);
@@ -1038,6 +1083,8 @@ pub fn stop_worker(profile_id: &str) {
         let _ = h.cancel.send(true);
         h.task.abort();
     }
+    // worker 停了就没人再做定时 flush，这里把最后几行落盘（句柄留着，重开时不丢）。
+    sink_flush(profile_id);
 }
 
 async fn run_worker(profile_id: String, mut cancel: watch::Receiver<bool>) {
@@ -1212,6 +1259,11 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
     loop {
         tokio::select! {
             _ = cancel.changed() => return Ok(()),
+            // 低频 profile 的 JSONL 行长可能一直卡在 BufWriter 里（按行数触发不了），
+            // 用这个 500ms tick 兜底落盘。事件密集时该分支被反复重建、自然让位给事件。
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                sink_flush(profile_id);
+            }
             ev = event_rx.recv() => {
                 let Some(ev) = ev else { return Err(anyhow!("event channel closed")) };
                 let Some(m) = ev.get("method").and_then(|m| m.as_str()) else { continue };

@@ -15,6 +15,9 @@
 //! flaky）。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -131,14 +134,15 @@ pub struct PacketQuery {
 /// 逐出阈值。`PacketCaptureConfig::buffer_size`（UI「缓冲上限」）仍然是唯一口径：
 /// `> 0` → `max_records` 就等于它；`== 0` → [`MemoryBudget::UNLIMITED`]，一条不逐。
 /// 这个结构存在的意义是「把逐出决策集中到一处、可单测」，而不是偷偷加一层上限。
+///
+/// 帧（`FrameStore`）不在这里：它的上限按**条数**独立给（`FrameStore::cap`），
+/// 由同一个 `buffer_size` 派生出比例值，混进这个结构只会让两个语义纠缠。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct MemoryBudget {
     /// 记录的硬上限。
     pub max_records: usize,
     /// body / post_data / headers 的粗略总字节上限。
     pub max_total_bytes: usize,
-    /// 保留字段：frames 的逐出仍由采集侧按 `buffer_size` 控制。
-    pub max_frames: usize,
 }
 
 impl MemoryBudget {
@@ -147,7 +151,6 @@ impl MemoryBudget {
     pub const UNLIMITED: Self = Self {
         max_records: usize::MAX,
         max_total_bytes: usize::MAX,
-        max_frames: usize::MAX,
     };
 }
 
@@ -156,7 +159,6 @@ impl Default for MemoryBudget {
         Self {
             max_records: 20_000,
             max_total_bytes: 64 << 20, // 64 MiB
-            max_frames: 5_000,
         }
     }
 }
@@ -582,5 +584,302 @@ fn merge(acc: Option<BTreeSet<u64>>, next: BTreeSet<u64>) -> BTreeSet<u64> {
     match acc {
         Some(a) => a.intersection(&next).copied().collect(),
         None => next,
+    }
+}
+
+// ======================= 落盘 sink =======================
+
+/// 攒够这么多行就强制 flush。
+const FLUSH_LINES: usize = 64;
+/// 距上次 flush 超过这么久，下一次写入时顺带 flush（兜底；采集侧另有定时 tick）。
+const FLUSH_MS: u128 = 250;
+
+/// 长驻的 JSONL 追加器：一次 open 长期持有，写入进 `BufWriter`、按行数/时间 flush。
+///
+/// 旧实现是"每条记录 `OpenOptions::open` + write"——高频抓包时每条一次建句柄与
+/// 一次 syscall，且每条都单独 flush（无法合并）。这里把句柄与缓冲都做成长期对象，
+/// 生命周期由调用方（采集侧）管理。
+pub struct JsonlSink {
+    writer: BufWriter<std::fs::File>,
+    lines: usize,
+    last_flush: Instant,
+}
+
+impl JsonlSink {
+    /// 以追加模式打开（不存在则创建）。
+    pub fn open(path: &Path) -> Option<Self> {
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        Some(Self {
+            writer: BufWriter::with_capacity(64 * 1024, f),
+            lines: 0,
+            last_flush: Instant::now(),
+        })
+    }
+
+    /// 追加一行。返回 `false` = 句柄已经坏了 —— 调用方应丢弃它，下次写入重开。
+    pub fn append_line(&mut self, line: &str) -> bool {
+        if writeln!(self.writer, "{line}").is_err() {
+            return false;
+        }
+        self.lines += 1;
+        if self.lines >= FLUSH_LINES || self.last_flush.elapsed().as_millis() >= FLUSH_MS {
+            return self.flush();
+        }
+        true
+    }
+
+    /// 把缓冲区刷到磁盘。
+    pub fn flush(&mut self) -> bool {
+        let ok = self.writer.flush().is_ok();
+        self.lines = 0;
+        self.last_flush = Instant::now();
+        ok
+    }
+
+    /// 自上次 flush 以来攒在缓冲里的行数（可观测性 / 测试用）。
+    pub fn pending_lines(&self) -> usize {
+        self.lines
+    }
+}
+
+// ======================= 帧（WebSocket / SSE） =======================
+
+/// 单帧 payload 的保留上限：一个大的二进制帧不能把缓冲撑爆，而且帧的条数
+/// 远多于请求。
+pub const MAX_FRAME_BYTES: usize = 8 * 1024;
+/// 默认帧上限（`buffer_size == 0` 时用它）。
+pub const DEFAULT_FRAME_CAP: usize = 5_000;
+
+/// A WebSocket / SSE frame, or a connection lifecycle marker. Without this the
+/// console can only show the HTTP upgrade (101) and everything the socket
+/// actually carries stays invisible.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WsFrame {
+    pub id: String,
+    pub ts: String,
+    /// CDP request id of the connection the frame belongs to.
+    pub ws_id: String,
+    pub url: String,
+    /// "send" | "recv" | "lifecycle"
+    pub direction: String,
+    /// "text" | "binary" | "ping" | "pong" | "sse" | "open" | "close" | "error"
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opcode: Option<i64>,
+    pub payload: String,
+    /// Payload length in bytes as received, before any truncation.
+    pub len: usize,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_title: Option<String>,
+}
+
+/// `FrameStore::query` 的结果。`total` = 忽略 limit 的命中总数（UI 的"显示 N / 共 M"）。
+pub struct FrameOutcome<'a> {
+    /// 命中的帧，**升序**（旧→新），与 `list_frames` 的历史返回顺序一致。
+    pub rows: Vec<&'a WsFrame>,
+    pub total: usize,
+    /// 实际跑过谓词的帧数（索引是否生效的确定性证据）。
+    pub scanned: usize,
+}
+
+/// 帧的主存储：与 `PacketStore` 同构 —— seq 稳定主键 + `by_ws_id` 索引 + 上限逐出。
+///
+/// 帧的条数远多于请求（一个话痨 socket 每页几百条），所以「按连接筛帧」必须有
+/// 索引：旧实现是「锁内把全部帧 clone 一遍再 filter」，UI 一点开「帧」Tab 就是
+/// 一次全量拷贝。
+///
+/// 上限按**条数**给（帧只留 payload，且逐出策略就是"丢最旧的"），不用字节预算。
+pub struct FrameStore {
+    next_seq: u64,
+    frames: BTreeMap<u64, WsFrame>,
+    by_ws_id: HashMap<String, BTreeSet<u64>>,
+    cap: usize,
+    evicted: u64,
+}
+
+impl Default for FrameStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_FRAME_CAP)
+    }
+}
+
+impl FrameStore {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            next_seq: 0,
+            frames: BTreeMap::new(),
+            by_ws_id: HashMap::new(),
+            cap,
+            evicted: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub fn evicted(&self) -> u64 {
+        self.evicted
+    }
+
+    /// 升序（最旧在前）——归档与落盘用的方向。
+    pub fn iter(&self) -> impl Iterator<Item = &WsFrame> + '_ {
+        self.frames.values()
+    }
+
+    /// 插入一帧：统一发号、写主存储、更新 `by_ws_id` 索引，最后按上限逐出。
+    /// 返回本次逐出的条数。
+    pub fn insert(&mut self, frame: WsFrame) -> usize {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        if !frame.ws_id.is_empty() {
+            self.by_ws_id.entry(frame.ws_id.clone()).or_default().insert(seq);
+        }
+        self.frames.insert(seq, frame);
+        self.evict_to_cap()
+    }
+
+    /// 调整上限并按需逐出，返回本次逐出的条数。
+    pub fn set_cap(&mut self, cap: usize) -> usize {
+        self.cap = cap;
+        self.evict_to_cap()
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.by_ws_id.clear();
+    }
+
+    /// 整体替换（归档装载）。按给定顺序重新发号。
+    pub fn replace_all(&mut self, frames: Vec<WsFrame>) -> usize {
+        self.clear();
+        let mut evicted = 0;
+        for f in frames {
+            evicted += self.insert(f);
+        }
+        evicted
+    }
+
+    /// 按连接 id 取帧（升序）。索引直接给出候选，不再全表扫。
+    pub fn by_ws(&self, ws_id: &str) -> impl Iterator<Item = &WsFrame> + '_ {
+        self.by_ws_id
+            .get(ws_id)
+            .into_iter()
+            .flat_map(|set| set.iter())
+            .filter_map(|seq| self.frames.get(seq))
+    }
+
+    /// 帧的列表查询：`ws_id` 走索引；`matches` 由调用方给出（direction / url 语义）。
+    ///
+    /// 返回语义和旧 `list_frames` 完全一致：
+    /// - `limit` 截的是**最新的** limit 条（`rows` 仍按升序返回）；
+    /// - `total` 是忽略 limit 的命中数（UI 的"共 M 条"）。
+    ///
+    /// `has_other_filters` = 除 `ws_id` 外还有过滤条件。只有「无 ws_id 且无其他
+    /// 条件」时 `total` 才能直接用 `len()` —— 那时也就能提前终止（凑够 limit 即停）。
+    pub fn query<F>(
+        &self,
+        limit: Option<usize>,
+        ws_id: Option<&str>,
+        has_other_filters: bool,
+        matches: F,
+    ) -> FrameOutcome<'_>
+    where
+        F: Fn(&WsFrame) -> bool,
+    {
+        let limit = limit.unwrap_or(usize::MAX);
+        let mut rows: Vec<&WsFrame> = Vec::new();
+        let mut total = 0usize;
+        let mut scanned = 0usize;
+        if self.frames.is_empty() {
+            return FrameOutcome { rows, total, scanned };
+        }
+        // 只有"全集 + 无其他条件"才能免去计数遍历（此时 total 就是 len）。
+        let count_free = ws_id.is_none() && !has_other_filters;
+        if count_free {
+            total = self.frames.len();
+        }
+
+        let empty = BTreeSet::new();
+        match ws_id.map(|w| self.by_ws_id.get(w).unwrap_or(&empty)) {
+            Some(cands) => {
+                // 按连接筛：候选集很小，但 total 必须扫完候选集才能算准
+                //（`count_free` 不可能为真：ws_id 就是过滤条件之一）。
+                for seq in cands.iter().rev() {
+                    let Some(f) = self.frames.get(seq) else { continue };
+                    scanned += 1;
+                    if matches(f) {
+                        total += 1;
+                        if rows.len() < limit {
+                            rows.push(f);
+                        }
+                    }
+                }
+            }
+            None => {
+                for f in self.frames.values().rev() {
+                    scanned += 1;
+                    if matches(f) {
+                        if !count_free {
+                            total += 1;
+                        }
+                        if rows.len() < limit {
+                            rows.push(f);
+                        }
+                    }
+                    if count_free && rows.len() >= limit {
+                        break; // 无过滤 + 只要最新 limit 条 → 提前终止
+                    }
+                }
+            }
+        }
+        rows.reverse(); // 收集方向是"新→旧"，对外统一成"旧→新"
+        FrameOutcome { rows, total, scanned }
+    }
+
+    fn evict_to_cap(&mut self) -> usize {
+        let mut n = 0;
+        while self.frames.len() > self.cap {
+            let Some(seq) = self.frames.keys().next().copied() else {
+                break;
+            };
+            if !self.remove_seq(seq) {
+                break;
+            }
+            n += 1;
+        }
+        self.evicted += n as u64;
+        n
+    }
+
+    /// 删一帧并同步清索引。索引与主存储的唯一删除出口。
+    fn remove_seq(&mut self, seq: u64) -> bool {
+        let Some(f) = self.frames.remove(&seq) else {
+            return false;
+        };
+        if !f.ws_id.is_empty() {
+            let empty = match self.by_ws_id.get_mut(&f.ws_id) {
+                Some(set) => {
+                    set.remove(&seq);
+                    set.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                self.by_ws_id.remove(&f.ws_id);
+            }
+        }
+        true
     }
 }
