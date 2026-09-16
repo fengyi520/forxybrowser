@@ -17,6 +17,10 @@ mod extensions;
 pub mod fetch_intercept;
 pub mod packet_capture;
 pub mod packet_diff;
+/// P0 数据面：抓包记录的主存储与索引。`packet_capture` 通过它持有记录，
+/// 并 re-export `PacketRecord` / `PacketSummary` / `PacketQuery` 以保持
+/// 既有的 `crate::packet_capture::*` 引用路径不变。
+pub mod packet_store;
 pub mod test_case;
 mod packet_ai;
 mod packet_replay;
