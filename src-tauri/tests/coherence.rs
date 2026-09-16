@@ -1514,6 +1514,97 @@ fn packet_summary_carries_ws_id_for_socket_records() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// P2：`redirectResponse` 到来时，上一跳被收尾成**完整记录**（旧实现在 inflight
+/// 上原地覆盖，链从此消失）。字段映射、id 规则与链回溯都收在
+/// `redirect_hop_record` 纯函数里，直接构造输入测，不依赖 CDP worker。
+#[test]
+fn redirect_hops_become_first_class_records() {
+    use forxybrowser_lib::packet_capture::{redirect_hop_record, HopSnapshot};
+
+    let snap = HopSnapshot {
+        session: "s1",
+        request_id: "req7",
+        hop_index: 0,
+        redirect_of: None,
+        key: "s1::req7".into(),
+        url: "https://a.example.com/one".into(),
+        method: "GET".into(),
+        r#type: "Document".into(),
+        ts: "2026-09-17T00:00:00.000Z".into(),
+        start_ts: Some(100.0),
+        resp_ts: Some(100.2),
+        request_headers: json!({"cookie": "secret", "accept": "*/*"}),
+        post_data: None,
+        timing: None,
+        protocol: Some("http/1.1".into()),
+        remote_ip: Some("1.2.3.4".into()),
+        remote_port: Some(443),
+        target_id: None,
+        target_title: None,
+    };
+    let rr = json!({
+        "status": 302,
+        "mimeType": "text/html",
+        "headers": {"location": "https://a.example.com/two", "set-cookie": "sid=abc"},
+        "timing": {
+            "dnsStart": -1.0, "dnsEnd": -1.0, "connectStart": -1.0, "connectEnd": -1.0,
+            "sslStart": -1.0, "sslEnd": -1.0, "sendStart": 0.0, "sendEnd": 1.0,
+            "receiveHeadersEnd": 20.0
+        },
+        "protocol": "h2",
+    });
+    let hop = redirect_hop_record("prof", snap, &rr, Some(100.25), true);
+    // id 规则：最终记录保持 `{session}::{requestId}` 不变，hop 记录加 `#r{n}`
+    assert_eq!(hop.id, "s1::req7#r0");
+    // 请求侧字段来自**上一跳**（p.request 已经是下一跳的了）
+    assert_eq!(hop.url, "https://a.example.com/one");
+    assert_eq!(hop.method, "GET");
+    // 响应侧字段来自 redirectResponse（重定向那一刻的权威快照）
+    assert_eq!(hop.status, Some(302));
+    assert_eq!(hop.mime_type.as_deref(), Some("text/html"));
+    assert_eq!(hop.protocol.as_deref(), Some("h2"));
+    assert_eq!(hop.duration_ms, Some(250), "p.timestamp 是上一跳的终点");
+    assert_eq!(hop.ttfb_ms, Some(200));
+    assert_eq!(hop.timings.as_ref().unwrap()["wait"], 19, "sendEnd→receiveHeadersEnd");
+    // 3xx 响应已经交还浏览器，getResponseBody 拿不到 → hop 记录刻意无 body
+    assert!(hop.body_text.is_none());
+    assert!(hop.response_body_b64.is_none());
+    // 脱敏口径与抓包路径一致
+    assert_eq!(hop.request_headers["cookie"], "********");
+    assert_eq!(hop.response_headers["set-cookie"], "********");
+    assert_eq!(hop.request_headers["accept"], "*/*");
+    assert_eq!(hop.redirect_of, None, "首跳没有上一跳");
+    assert!(hop.ws_id.is_none(), "Document 记录没有连接 id");
+
+    // 两跳链：hop1 接在 hop0 后面 —— 最终记录 → #r1 → #r0，可倒序回溯
+    let snap1 = HopSnapshot {
+        session: "s1",
+        request_id: "req7",
+        hop_index: 1,
+        redirect_of: Some("s1::req7#r0".into()),
+        key: "s1::req7".into(),
+        url: "https://a.example.com/two".into(),
+        method: "GET".into(),
+        r#type: "Document".into(),
+        ts: "2026-09-17T00:00:00.250Z".into(),
+        start_ts: Some(100.25),
+        resp_ts: None,
+        request_headers: json!({"accept": "*/*"}),
+        post_data: None,
+        timing: None,
+        protocol: None,
+        remote_ip: None,
+        remote_port: None,
+        target_id: None,
+        target_title: None,
+    };
+    let hop1 = redirect_hop_record("prof", snap1, &rr, Some(100.5), false);
+    assert_eq!(hop1.id, "s1::req7#r1");
+    assert_eq!(hop1.redirect_of.as_deref(), Some("s1::req7#r0"));
+    assert_eq!(hop1.status, Some(302));
+    assert_eq!(hop1.request_headers["accept"], "*/*", "redact=false 时原样保留");
+}
+
 /// 历史装载：只从 JSONL **尾部**读 N 条（不整文件读入），读回来与实时抓包共用
 /// 同一份索引，因此搜索 / get / status 一视同仁。
 #[test]

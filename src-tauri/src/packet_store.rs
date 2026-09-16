@@ -84,6 +84,11 @@ pub struct PacketRecord {
     /// 旧 JSONL / HAR 导入没有这个字段 → `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_id: Option<String>,
+    /// P2：重定向链。该记录的**上一跳**记录 id（hop 记录形如 `"{id}#r{n}"`，
+    /// 首跳为 `None`）。链可以倒着 `get()` 回溯；逐出时链会断（记录是环形缓冲，
+    /// 这是语义的一部分，不做补偿）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_of: Option<String>,
 }
 
 /// One row in the capture list (no body payload). Deliberately without `seq`:

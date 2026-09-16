@@ -667,6 +667,7 @@ fn har_entry_to_record(e: &Value) -> Option<PacketRecord> {
         remote_ip: None,
         remote_port: None,
         ws_id: None,
+        redirect_of: None,
     })
 }
 
@@ -1296,6 +1297,9 @@ async fn run_worker(profile_id: String, mut cancel: watch::Receiver<bool>) {
 
 struct Inflight {
     session: String,
+    /// CDP requestId（裸的，不带 session 前缀）。P2：握手记录的 `ws_id` 与
+    /// 重定向 hop 记录的 id 规则都要用它。
+    request_id: String,
     target_id: String,
     target_title: Option<String>,
     url: String,
@@ -1319,6 +1323,69 @@ struct Inflight {
     protocol: Option<String>,
     remote_ip: Option<String>,
     remote_port: Option<i64>,
+    /// P2：已经收尾的重定向跳数。第 n 次 `redirectResponse` 会把当前 inflight
+    /// 收尾成 `"{key}#r{n}"` 的完整记录，然后 hops+1 继续下一跳。
+    hops: u32,
+    /// 当前这一跳的上一条记录 id（hop 记录或 None）。最终记录带着它出存储，
+    /// 整条链可以倒着 `get()` 回溯。
+    redirect_of: Option<String>,
+}
+
+/// 一次重定向发生时，"上一跳"已经确定的全部信息。从 [`Inflight`] 拷出来的纯
+/// 数据（不含任何 CDP 状态），`redirect_hop_record` 据此组装上一跳的完整记录；
+/// 独立成 pub 结构是为了让集成测试能不走 CDP worker 直接构造输入。
+pub struct HopSnapshot<'a> {
+    pub session: &'a str,
+    pub request_id: &'a str,
+    /// 本跳的序号（第一条 3xx 是 0）。
+    pub hop_index: u32,
+    /// 上一跳记录的 id（首跳为 None）。
+    pub redirect_of: Option<String>,
+    pub key: String,
+    pub url: String,
+    pub method: String,
+    pub r#type: String,
+    pub ts: String,
+    pub start_ts: Option<f64>,
+    pub resp_ts: Option<f64>,
+    pub request_headers: Value,
+    pub post_data: Option<String>,
+    pub timing: Option<Value>,
+    pub protocol: Option<String>,
+    pub remote_ip: Option<String>,
+    pub remote_port: Option<i64>,
+    pub target_id: Option<String>,
+    pub target_title: Option<String>,
+}
+
+impl Inflight {
+    fn snapshot(&self) -> HopSnapshot<'_> {
+        HopSnapshot {
+            session: &self.session,
+            request_id: &self.request_id,
+            hop_index: self.hops,
+            redirect_of: self.redirect_of.clone(),
+            key: format!("{}::{}", self.session, self.request_id),
+            url: self.url.clone(),
+            method: self.method.clone(),
+            r#type: self.r#type.clone(),
+            ts: self.ts.clone(),
+            start_ts: self.start_ts,
+            resp_ts: self.resp_ts,
+            request_headers: self.request_headers.clone(),
+            post_data: self.post_data.clone(),
+            timing: self.timing.clone(),
+            protocol: self.protocol.clone(),
+            remote_ip: self.remote_ip.clone(),
+            remote_port: self.remote_port,
+            target_id: if self.target_id.is_empty() {
+                None
+            } else {
+                Some(self.target_id.clone())
+            },
+            target_title: self.target_title.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1435,7 +1502,7 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                                 req_urls.insert(format!("{session}::{rid}"), u.to_string());
                             }
                             let meta = sessions.get(session).cloned();
-                            on_request_will_be_sent(&mut inflight, &cfg, session, meta, p);
+                            on_request_will_be_sent(profile_id, &mut inflight, &cfg, session, meta, p);
                         }
                     }
                     // ---- WebSocket / SSE frames ----
@@ -1671,7 +1738,9 @@ fn har_timings(timing: Option<&Value>, duration_ms: Option<i64>) -> Option<Value
         if v < 0.0 {
             None
         } else {
-            Some((v * 1000.0).round() as i64)
+            // CDP ResourceTiming 除 requestTime（秒基线）外本身就是毫秒，
+            // 旧实现再 ×1000 把所有阶段放大了 1000 倍。
+            Some(v.round() as i64)
         }
     };
     let span = |a: &str, b: &str| -> i64 {
@@ -1685,7 +1754,9 @@ fn har_timings(timing: Option<&Value>, duration_ms: Option<i64>) -> Option<Value
     let ssl = span("sslStart", "sslEnd");
     let send = span("sendStart", "sendEnd");
     // Time to first byte: from the last send milestone to the response headers.
-    let wait = match (ms("sendEnd").or_else(|| ms("sendStart")), ms("receiveHeadersStart")) {
+    // CDP ResourceTiming 只有 receiveHeadersEnd（没有 receiveHeadersStart）——
+    // 旧实现找错字段名，wait 恒为 -1。
+    let wait = match (ms("sendEnd").or_else(|| ms("sendStart")), ms("receiveHeadersEnd")) {
         (Some(s), Some(e)) if e >= s => e - s,
         _ => -1,
     };
@@ -1720,6 +1791,7 @@ fn har_timings(timing: Option<&Value>, duration_ms: Option<i64>) -> Option<Value
 }
 
 fn on_request_will_be_sent(
+    profile_id: &str,
     inflight: &mut HashMap<String, Inflight>,
     cfg: &PacketCaptureConfig,
     session: &str,
@@ -1731,8 +1803,21 @@ fn on_request_will_be_sent(
     // so multiple windows/tabs never collide.
     let key = format!("{session}::{request_id}");
     if p.get("redirectResponse").is_some() {
-        // Redirect hop for an existing request: update in place.
+        // P2：redirectResponse 到来 = 上一跳（那条 3xx）已经**完整结束** —— 它有
+        // 自己的 URL/method/headers/status/timing。旧实现在 inflight 上原地覆盖，
+        // 上一跳从此消失（列表/HAR 都只剩最后一跳）。现在把上一跳收尾成一条完整
+        // 记录落进存储，inflight 重置后继续下一跳；最终记录的 id 保持不变。
         if let Some(inf) = inflight.get_mut(&key) {
+            let hop = redirect_hop_record(
+                profile_id,
+                inf.snapshot(),
+                p.get("redirectResponse").unwrap_or(&Value::Null),
+                p.get("timestamp").and_then(|x| x.as_f64()),
+                cfg.redact_sensitive,
+            );
+            push_record(profile_id, hop);
+            // 请求侧换成本跳的；响应侧全部归零 —— 它们属于已收尾的上一跳，
+            // 不归零会漏到最终记录里（旧实现正是这样把 3xx 状态带进 200 记录的）。
             if let Some(req) = p.get("request") {
                 inf.url = req
                     .get("url")
@@ -1745,21 +1830,21 @@ fn on_request_will_be_sent(
                     .unwrap_or("GET")
                     .to_string();
                 inf.request_headers = req.get("headers").cloned().unwrap_or(json!({}));
-                if let Some(pd) = req.get("postData").and_then(|x| x.as_str()) {
-                    inf.post_data = Some(pd.to_string());
-                }
+                inf.post_data = req.get("postData").and_then(|x| x.as_str()).map(str::to_string);
             }
-            if let Some(resp) = p.get("redirectResponse") {
-                inf.status = resp
-                    .get("status")
-                    .and_then(|x| x.as_u64())
-                    .map(|x| x as u16);
-                inf.mime_type = resp
-                    .get("mimeType")
-                    .and_then(|x| x.as_str())
-                    .map(str::to_string);
-                inf.response_headers = resp.get("headers").cloned().unwrap_or(json!({}));
-            }
+            inf.status = None;
+            inf.mime_type = None;
+            inf.response_headers = json!({});
+            inf.error = None;
+            inf.encoded_data_length = None;
+            inf.resp_ts = None;
+            inf.timing = None;
+            inf.protocol = None;
+            inf.remote_ip = None;
+            inf.remote_port = None;
+            inf.start_ts = p.get("timestamp").and_then(|x| x.as_f64());
+            inf.hops += 1;
+            inf.redirect_of = Some(format!("{key}#r{}", inf.hops - 1));
         }
         return;
     }
@@ -1783,6 +1868,7 @@ fn on_request_will_be_sent(
         key,
         Inflight {
             session: session.to_string(),
+            request_id: request_id.to_string(),
             target_id,
             target_title,
             url,
@@ -1806,8 +1892,91 @@ fn on_request_will_be_sent(
             protocol: None,
             remote_ip: None,
             remote_port: None,
+            hops: 0,
+            redirect_of: None,
         },
     );
+}
+
+/// P2：把一次 `redirectResponse` 折叠成"上一跳"的完整记录。
+///
+/// 3xx 响应早已交还浏览器，`Network.getResponseBody` 拿不到它的 body —— 所以
+/// hop 记录刻意 `has_body = false`。status/mime/headers/timing 取
+/// `redirectResponse`（重定向那一刻的权威快照），请求侧字段取 snapshot（也就是
+/// **上一跳**的请求，不是 `p.request` —— 那已经是下一跳的了）。
+///
+/// 抽成 pub 纯函数：worker 事件循环与集成测试走同一份字段映射，不靠 CDP 环境。
+pub fn redirect_hop_record(
+    profile_id: &str,
+    snap: HopSnapshot<'_>,
+    redirect_response: &Value,
+    new_request_ts: Option<f64>,
+    redact: bool,
+) -> PacketRecord {
+    let get_str = |v: &Value, k: &str| -> Option<String> {
+        v.get(k).and_then(|x| x.as_str()).map(str::to_string)
+    };
+    let status = redirect_response.get("status").and_then(|x| x.as_u64()).map(|x| x as u16);
+    let mime_type = get_str(redirect_response, "mimeType");
+    let response_headers = redirect_response.get("headers").cloned().unwrap_or(json!({}));
+    let timing = redirect_response
+        .get("timing")
+        .cloned()
+        .or_else(|| snap.timing.clone());
+    let protocol = get_str(redirect_response, "protocol").or_else(|| snap.protocol.clone());
+    let remote_ip = get_str(redirect_response, "remoteIPAddress").or_else(|| snap.remote_ip.clone());
+    let remote_port = redirect_response.get("remotePort").and_then(|x| x.as_i64()).or(snap.remote_port);
+
+    // CDP 时间戳是单调秒：`p.timestamp`（新请求的起点）= 上一跳的终点。
+    let duration_ms = match (snap.start_ts, new_request_ts) {
+        (Some(s), Some(e)) if e >= s => Some(((e - s) * 1000.0).round() as i64),
+        _ => None,
+    };
+    let ttfb_ms = match (snap.start_ts, snap.resp_ts) {
+        (Some(s), Some(e)) if e >= s => Some(((e - s) * 1000.0).round() as i64),
+        _ => None,
+    };
+    let timings = har_timings(timing.as_ref(), duration_ms);
+
+    let (request_headers, response_headers) = if redact {
+        (redact_headers(&snap.request_headers), redact_headers(&response_headers))
+    } else {
+        (snap.request_headers, response_headers)
+    };
+
+    // ws_id 依赖 r#type / request_id，二者随后被 move 进字面量，必须先算。
+    let ws_id = ws_id_of(&snap.r#type, &snap.request_id);
+    PacketRecord {
+        seq: 0, // 由 store 统一发号
+        // 最终记录的 id 保持 `{session}::{requestId}` 不变（下游全兼容）；
+        // hop 记录加 `#r{n}` 后缀，链可以倒着 get() 回溯。
+        id: format!("{}#r{}", snap.key, snap.hop_index),
+        profile_id: profile_id.to_string(),
+        target_id: snap.target_id,
+        target_title: snap.target_title,
+        ts: snap.ts,
+        url: snap.url,
+        method: snap.method,
+        r#type: snap.r#type,
+        request_headers,
+        post_data: snap.post_data,
+        status,
+        mime_type,
+        response_headers,
+        body_text: None,
+        response_body_b64: None,
+        body_truncated: false,
+        error: None,
+        encoded_data_length: None,
+        duration_ms,
+        ttfb_ms,
+        timings,
+        protocol,
+        remote_ip,
+        remote_port,
+        ws_id,
+        redirect_of: snap.redirect_of,
+    }
 }
 
 fn on_response_received(inflight: &mut HashMap<String, Inflight>, session: &str, p: &Value) {
@@ -1947,6 +2116,7 @@ async fn finalize(
             remote_ip: inf.remote_ip,
             remote_port: inf.remote_port,
             ws_id,
+            redirect_of: inf.redirect_of,
         },
     );
 }
@@ -2298,6 +2468,11 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
     }
     if let Some(tid) = &r.target_id {
         entry["_targetId"] = json!(tid);
+    }
+    // P2：重定向链（Chrome DevTools 的 _redirect* 扩展字段风格）。hop 记录本身
+    // 也是一条 entry（_redirectOf 指向它的上一跳）。
+    if let Some(prev) = &r.redirect_of {
+        entry["_redirectOf"] = json!(prev);
     }
     if let Some(t) = &r.target_title {
         entry["_targetTitle"] = json!(t);
