@@ -138,6 +138,14 @@ async fn launch_profile_synced_inner(
     bus_token: &str,
     opts: LaunchOptions,
 ) -> Result<LaunchOutcome> {
+    // Double-launch guard: two engines on one user-data-dir corrupt each
+    // other's session state, and the tracker would mis-attribute exits. The
+    // Tauri command layer checks this too; the inner entry point is the last
+    // line of defence for API/scheduler callers. (track() additionally kills
+    // a duplicate that races through this check.)
+    if crate::is_profile_running(profile_id) {
+        anyhow::bail!("profile {profile_id} is already running");
+    }
     // Read the profile first: it may pin a specific engine.
     let stored = profile::load_raw(profile_id)?;
     let bin = resolve_binary_for(stored.meta.engine_id.as_deref())?;

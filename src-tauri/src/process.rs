@@ -37,16 +37,31 @@ impl Tracker {
 
     /// Take a spawned child + monitor it; entry removed on exit/kill.
     pub fn track(self: &'static Self, profile_id: String, mut child: Child, temporary: bool) -> u32 {
-        let pid = child.id().unwrap_or(0);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
 
-        {
-            let mut g = self.inner.lock().unwrap();
+        // Duplicate-launch guard, atomic with the insert: two engines on one
+        // user-data-dir corrupt each other's session state, and an
+        // unconditional insert made the first exit drop the second
+        // instance's entry (kill/uptime/temporary cleanup then mis-fired).
+        // A duplicate that raced past the launch-entry check is killed here;
+        // the tracked (older) engine keeps the user-data-dir.
+        let pid = {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = g.get(&profile_id).map(|e| e.pid) {
+                let _ = child.start_kill();
+                eprintln!(
+                    "[launcher] track({profile_id}): engine already tracked (pid {prev}); killed the duplicate spawn"
+                );
+                return 0;
+            }
+            let pid = child.id().unwrap_or(0);
             g.insert(
                 profile_id.clone(),
                 ChildEntry { pid, killer: tx, cdp: None, started_at: Instant::now() },
             );
-        }
+            pid
+        };
+        let tracked_pid = pid;
 
         // Graceful shutdown (SIGTERM / taskkill WM_CLOSE) → 5s → hard kill.
         // Graceful path flushes session state so next launch skips the restore prompt.
@@ -104,8 +119,14 @@ impl Tracker {
                 started_at.elapsed().as_millis() as u64,
                 reason,
             );
-            if let Ok(mut g) = Self::shared().inner.lock() {
-                g.remove(&profile_id);
+            {
+                let mut g = Self::shared().inner.lock().unwrap_or_else(|p| p.into_inner());
+                // Conditional removal: only drop the entry this task owns. A
+                // blind remove would delete a newer instance's record should
+                // one ever replace ours.
+                if g.get(&profile_id).map(|e| e.pid) == Some(tracked_pid) {
+                    g.remove(&profile_id);
+                }
             }
             // The chain bridge port is tied to the running engine; forget it
             // once that engine exits so a stopped profile stops appearing as
@@ -160,7 +181,7 @@ impl Tracker {
     }
 
     pub fn running(&self) -> Vec<RunningProfile> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.iter()
             .map(|(id, e)| RunningProfile {
                 profile_id: id.clone(),
@@ -173,7 +194,7 @@ impl Tracker {
 
     pub async fn kill(&self, profile_id: &str) -> Result<bool> {
         let killer = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.get(profile_id).map(|e| e.killer.clone())
         };
         if let Some(k) = killer {
@@ -258,7 +279,7 @@ pub fn sweep_orphaned_engines() -> usize {
 #[cfg(windows)]
 pub fn kill_all_sync() {
     let pids: Vec<u32> = {
-        let g = Tracker::shared().inner.lock().unwrap();
+        let g = Tracker::shared().inner.lock().unwrap_or_else(|p| p.into_inner());
         g.values().map(|e| e.pid).collect()
     };
     for pid in pids {
