@@ -19,8 +19,13 @@ struct Member {
     profile: String,
     /// Held out without leaving: neither sends nor receives while excluded.
     excluded: bool,
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::Sender<String>,
 }
+
+/// Per-member outbound queue depth. A browser that stops reading must not
+/// grow the launcher's memory without bound: when a queue is full the
+/// stale line is dropped (sync semantics tolerate loss better than lag).
+const MEMBER_QUEUE: usize = 256;
 
 #[derive(Default)]
 struct State {
@@ -38,6 +43,9 @@ struct State {
     /// profile -> the field set the panel was dismissed for. Closing the panel
     /// answers about THIS page; a different field set is a different question.
     helper_dismissed: HashMap<String, String>,
+    /// Lines dropped because a member's outbound queue was full (slow or
+    /// stuck browser). Logged occasionally; diagnostic only.
+    dropped_lines: u64,
     next_id: u64,
 }
 
@@ -134,9 +142,9 @@ impl Bus {
         }
         let group = hello.hello;
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::channel::<String>(MEMBER_QUEUE);
         let id = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.next_id += 1;
             let id = st.next_id;
             st.groups.entry(group.clone()).or_default().push(Member {
@@ -149,7 +157,7 @@ impl Bus {
             if *st.paused.get(&group).unwrap_or(&false) {
                 let members = st.groups.get(&group).unwrap();
                 if let Some(m) = members.iter().find(|m| m.id == id) {
-                    let _ = m.tx.send("{\"suspended\":true}\n".to_string());
+                    let _ = m.tx.try_send("{\"suspended\":true}\n".to_string());
                 }
             }
             id
@@ -184,7 +192,7 @@ impl Bus {
             if line.contains("\"helper\"") {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                     if let Some(h) = v.get("helper") {
-                        let mut st = self.state.lock().unwrap();
+                        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                         st.helper.insert(hello.profile.clone(), h.clone());
                     }
                     continue;
@@ -195,7 +203,7 @@ impl Bus {
 
         // EOF: the browser closed or died. No heartbeats, no stale entries.
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(members) = st.groups.get_mut(&group) {
                 members.retain(|m| m.id != id);
                 if members.is_empty() {
@@ -209,7 +217,7 @@ impl Bus {
     }
 
     fn fan_out(&self, group: &str, from: u64, line: &str) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if *st.paused.get(group).unwrap_or(&false) {
             return;
         }
@@ -222,10 +230,26 @@ impl Bus {
             return;
         }
         let framed = format!("{line}\n");
+        let mut dropped_now = 0u64;
         for m in members {
             // Never back to the sender — that is the echo to avoid.
             if m.id != from && !m.excluded {
-                let _ = m.tx.send(framed.clone());
+                // try_send: a full queue means the member stopped reading —
+                // drop the line instead of buffering without bound.
+                if let Err(e) = m.tx.try_send(framed.clone()) {
+                    if matches!(e, mpsc::error::TrySendError::Full(_)) {
+                        dropped_now += 1;
+                    }
+                }
+            }
+        }
+        if dropped_now > 0 {
+            st.dropped_lines += dropped_now;
+            if st.dropped_lines % 1000 < dropped_now {
+                eprintln!(
+                    "[bus] member queues full — dropping lines (total {})",
+                    st.dropped_lines
+                );
             }
         }
     }
@@ -234,7 +258,7 @@ impl Bus {
     /// launcher assigns slots; each window then moves itself — moving them from
     /// here would need an Accessibility grant on macOS.
     pub fn arrange(&self, group: &str, layout: Layout, area: (i32, i32, i32, i32)) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.arranged.insert(group.to_string(), (layout, area));
         let Some(members) = st.groups.get(group) else {
             return;
@@ -270,7 +294,7 @@ impl Bus {
     /// Asks every window to close — a browser asked to close writes out its
     /// session and cookies; a killed process does not.
     pub fn stop(&self, group: &str) {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(members) = st.groups.get(group) {
             for m in members {
                 let _ = m.tx.send("{\"close\":true}\n".to_string());
@@ -280,7 +304,7 @@ impl Bus {
 
     /// What the page helper last found in `profile`, if anything.
     pub fn helper_fields(&self, profile: &str) -> Option<serde_json::Value> {
-        self.state.lock().unwrap().helper.get(profile).cloned()
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).helper.get(profile).cloned()
     }
 
     /// The kinds on offer, comparable between reports. Kinds, not positions —
@@ -299,7 +323,7 @@ impl Bus {
 
     /// The operator closed the panel. Remember what it was offering.
     pub fn helper_dismiss(&self, profile: &str) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let key = st.helper.get(profile).map(Self::helper_key).unwrap_or_default();
         st.helper_dismissed.insert(profile.to_string(), key);
     }
@@ -307,7 +331,7 @@ impl Bus {
     /// Every profile with something fillable on screen. `triggers` narrows it to
     /// the kinds wanted (empty = all); filtered here so the setting is live.
     pub fn helper_profiles(&self, triggers: &[String]) -> Vec<String> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.helper
             .iter()
             .filter(|(profile, v)| {
@@ -331,13 +355,13 @@ impl Bus {
     /// Tells every window in a group to fill: a command each, so each fills with
     /// its own person. Returns how many were told.
     pub fn fill_group(&self, group: &str) -> usize {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let Some(members) = st.groups.get(group) else {
             return 0;
         };
         let mut told = 0;
         for m in members {
-            if !m.excluded && m.tx.send("{\"fill\":true}\n".to_string()).is_ok() {
+            if !m.excluded && m.tx.try_send("{\"fill\":true}\n".to_string()).is_ok() {
                 told += 1;
             }
         }
@@ -346,7 +370,7 @@ impl Bus {
 
     /// Which group a profile belongs to, if any.
     pub fn group_of(&self, profile: &str) -> Option<String> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for (group, members) in &st.groups {
             if members.iter().any(|m| m.profile == profile) {
                 return Some(group.clone());
@@ -357,7 +381,7 @@ impl Bus {
 
     /// Tells one profile's window to fill what its helper found.
     pub fn fill(&self, profile: &str) {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for members in st.groups.values() {
             for m in members {
                 if m.profile == profile {
@@ -368,7 +392,7 @@ impl Bus {
     }
 
     pub fn set_excluded(&self, group: &str, profile: &str, excluded: bool) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(members) = st.groups.get_mut(group) {
             for m in members.iter_mut() {
                 if m.profile == profile {
@@ -381,7 +405,7 @@ impl Bus {
     }
 
     pub fn status(&self, group: &str) -> GroupStatus {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let driving = st.driving.get(group).copied().unwrap_or(0);
         GroupStatus {
             group: group.to_string(),
@@ -404,7 +428,7 @@ impl Bus {
 
     /// Every live group, most recently driven first. The sync page lists these.
     pub fn groups(&self) -> Vec<GroupStatus> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut names: Vec<&String> = st.groups.keys().collect();
         names.sort();
         names
@@ -415,7 +439,7 @@ impl Bus {
 
     /// Suspends or resumes a whole group at once.
     pub fn set_paused(&self, group: &str, paused: bool) {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = st;
         st.paused.insert(group.to_string(), paused);
         if let Some(members) = st.groups.get(group) {

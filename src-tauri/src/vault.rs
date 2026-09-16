@@ -93,10 +93,21 @@ mod win {
 }
 
 /// Load or mint the master key. Cached after the first successful call.
+/// Minting is serialized behind a one-shot mutex: two threads racing on a
+/// missing vault.key would each mint a different key and every file sealed
+/// by the loser becomes permanently undecryptable after restart.
 pub fn master_key() -> Result<Vec<u8>> {
     static CACHE: std::sync::OnceLock<std::sync::RwLock<Option<Vec<u8>>>> =
         std::sync::OnceLock::new();
     let cell = CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(g) = cell.read() {
+        if let Some(k) = g.as_ref() {
+            return Ok(k.clone());
+        }
+    }
+    static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INIT.lock().unwrap_or_else(|p| p.into_inner());
+    // Re-check the cache: a concurrent caller may have minted while we waited.
     if let Ok(g) = cell.read() {
         if let Some(k) = g.as_ref() {
             return Ok(k.clone());
@@ -125,10 +136,7 @@ fn load_or_mint_key() -> Result<Vec<u8>> {
     let wrapped = unsafe { win::dpapi(&key, true)? };
     let mut blob = KEY_MAGIC.to_vec();
     blob.extend_from_slice(&wrapped);
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).ok();
-    }
-    std::fs::write(&path, blob)
+    store::atomic_write(&path, &blob)
         .with_context(|| format!("write {}", path.display()))?;
     Ok(key.to_vec())
 }
@@ -198,15 +206,10 @@ pub fn read_text(path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Seal and write a sensitive text file (JSON).
+/// Seal and write a sensitive text file (JSON), atomically.
 pub fn write_text(path: &Path, text: &str) -> Result<()> {
     let key = master_key()?;
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).ok();
-    }
-    std::fs::write(path, seal(&key, text.as_bytes()))
-        .with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    store::atomic_write(path, &seal(&key, text.as_bytes()))
 }
 
 /// Upgrade one legacy plaintext file to the sealed format. No-op when the

@@ -106,6 +106,12 @@ pub struct Settings {
     #[serde(default)]
     pub ai_gateway: Option<AiGateway>,
 
+    /// Opt-in for sending captured request/response data to the AI gateway for
+    /// protocol analysis (抓包 → AI 分析). Off by default: enabling it means
+    /// packet payloads leave this machine, so it must be a deliberate choice.
+    #[serde(default)]
+    pub ai_packet_analysis: bool,
+
     // ---- Outbound webhook notifications ----
     /// POST JSON envelopes to a URL when profiles launch/fail/exit, the
     /// cookies robot runs, or an engine finishes installing. Full payload
@@ -463,6 +469,28 @@ fn default_api_token_ttl() -> u64 {
     30 * 24 * 60 * 60 // 30 days
 }
 
+/// Serializes load→mutate→save sequences on settings.json. Concurrent
+/// writers (the UI settings form, engine install/remove callbacks, agent
+/// tools, SMS prefs) each did unlocked load-modify-save, so a writer working
+/// from a stale snapshot could revert another writer's field.
+static SETTINGS_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Hold this across bespoke merge sequences (e.g. the UI settings_save, which
+/// needs the stored copy for its "empty means keep" contract).
+pub fn io_lock() -> std::sync::MutexGuard<'static, ()> {
+    SETTINGS_IO.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Locked load→mutate→save for simple field updates; the closure mutates the
+/// freshly-loaded settings and the result is persisted atomically.
+pub fn update<T>(f: impl FnOnce(&mut Settings) -> Result<T>) -> Result<T> {
+    let _g = io_lock();
+    let mut s = load()?;
+    let out = f(&mut s)?;
+    save(&s)?;
+    Ok(out)
+}
+
 pub fn load() -> Result<Settings> {
     let path = store::settings_path()?;
     if !path.exists() {
@@ -490,6 +518,7 @@ pub fn load() -> Result<Settings> {
             network_proxy: None,
             engine_id: None,
             ai_gateway: None,
+            ai_packet_analysis: false,
             webhook: None,
             agent_memory: None,
             agent_prefs: None,
@@ -499,7 +528,7 @@ pub fn load() -> Result<Settings> {
         });
     }
     let body = vault::read_text(&path).or_else(|_| fs::read_to_string(&path)).unwrap_or_default();
-    Ok(serde_json::from_str(&body).unwrap_or_default())
+    store::parse_json_or_backup(&path, &body)
 }
 
 /// Load settings, generating + persisting the API JWT secret if it's
@@ -543,7 +572,6 @@ pub fn parse_extra_args(raw: &str) -> Vec<String> {
 
 pub fn save(s: &Settings) -> Result<()> {
     let body = serde_json::to_string_pretty(s)?;
-    vault::write_text(&store::settings_path()?, &body)?;
-    Ok(())
+    vault::write_text(&store::settings_path()?, &body)
 }
 

@@ -90,29 +90,29 @@ fn generate_secret() -> String {
 
 // ---- store ----
 
+/// Serializes load→mutate→save on api_keys.json. Every API request's auth
+/// middleware runs `verify` (a read-modify-write for last_used_at); without
+/// the lock, a concurrent create/rotate/save based on a stale snapshot could
+/// drop the new or rotated key row.
+static KEYS_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn keys_io_lock() -> std::sync::MutexGuard<'static, ()> {
+    KEYS_IO.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 fn load_raw() -> Result<Vec<ApiKey>> {
     let path = store::api_keys_path()?;
     if !path.exists() {
         return Ok(Vec::new());
     }
     let body = fs::read_to_string(&path)?;
-    if body.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(serde_json::from_str(&body)?)
+    store::parse_json_or_backup(&path, &body)
 }
 
 fn save_raw(keys: &[ApiKey]) -> Result<()> {
     let path = store::api_keys_path()?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    // Temporary file + rename: readers never see a half-written file.
-    let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(keys)?;
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    store::atomic_write(&path, body.as_bytes())
 }
 
 pub fn list() -> Result<Vec<ApiKey>> {
@@ -176,6 +176,7 @@ pub fn create(req: CreateReq) -> Result<(ApiKey, String)> {
         created_at: now(),
         last_used_at: None,
     };
+    let _g = keys_io_lock();
     let mut keys = load_raw()?;
     keys.push(key.clone());
     save_raw(&keys)?;
@@ -184,6 +185,7 @@ pub fn create(req: CreateReq) -> Result<(ApiKey, String)> {
 
 /// Rotate an existing key's secret; the row keeps id/name/scope.
 pub fn rotate(id: &str) -> Result<(ApiKey, String)> {
+    let _g = keys_io_lock();
     let mut keys = load_raw()?;
     let idx = keys
         .iter()
@@ -211,6 +213,7 @@ pub fn update(
     expires_at: Option<Option<u64>>,
     enabled: Option<bool>,
 ) -> Result<ApiKey> {
+    let _g = keys_io_lock();
     let mut keys = load_raw()?;
     let idx = keys
         .iter()
@@ -242,6 +245,7 @@ pub fn update(
 }
 
 pub fn delete(id: &str) -> Result<bool> {
+    let _g = keys_io_lock();
     let mut keys = load_raw()?;
     let before = keys.len();
     keys.retain(|k| k.id != id);
@@ -256,6 +260,9 @@ pub fn delete(id: &str) -> Result<bool> {
 /// `last_used_at` on success. Returns None for unknown/disabled/expired keys.
 pub fn verify(secret: &str) -> Option<VerifiedKey> {
     let hash = hash_key(secret);
+    // Lock spans load→mutate→save: this runs on every API request and would
+    // otherwise race create/rotate (stale-snapshot save can drop rows).
+    let _g = keys_io_lock();
     let mut keys = load_raw().ok()?;
     let idx = keys.iter().position(|k| k.key_hash == hash)?;
     if !keys[idx].enabled {
@@ -300,7 +307,7 @@ mod tests {
         // `set_config_root_for_test` is process-global; share the store test
         // lock so this cannot race a `set_data_root` test (or another
         // config-root test) that is running in parallel.
-        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap();
+        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "forxy-api-keys-{}",
             uuid::Uuid::new_v4().simple()

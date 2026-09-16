@@ -156,7 +156,8 @@ pub fn list_all() -> Result<Vec<ProfileMeta>> {
             if let Some(ts) = mtime {
                 stored.meta.created_at = Some(ts);
                 if let Ok(body) = serde_json::to_string_pretty(&stored) {
-                    let _ = fs::write(&path, body);
+                    let _g = profile_io_lock();
+                    let _ = store::atomic_write(&path, body.as_bytes());
                 }
             }
         }
@@ -230,6 +231,19 @@ pub fn purge_temporary() -> Result<usize> {
     Ok(n)
 }
 
+/// Serializes read-modify-write sequences on profile JSON files. Every save
+/// merges owned fields (created_at, pinned, runtime counter, …) from the
+/// stored copy, so two concurrent RMW sequences — e.g. an engine-exit
+/// `add_runtime` racing a UI edit save — can drop one side's changes. One
+/// global lock is sufficient: these are rare, short, local-file operations.
+/// `save_raw` takes it internally; `save_raw_locked` is for callers that
+/// already hold it (std Mutex is not reentrant).
+static PROFILE_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn profile_io_lock() -> std::sync::MutexGuard<'static, ()> {
+    PROFILE_IO.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 pub fn load_raw(id: &str) -> Result<StoredProfile> {
     let path = path_for(id)?;
     let body = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
@@ -294,6 +308,12 @@ pub(crate) fn clear_noise_seeds(config: &mut serde_json::Map<String, serde_json:
 }
 
 pub fn save_raw(stored: &mut StoredProfile) -> Result<()> {
+    let _g = profile_io_lock();
+    save_raw_locked(stored)
+}
+
+/// Merge + persist; caller must hold `profile_io_lock()`.
+fn save_raw_locked(stored: &mut StoredProfile) -> Result<()> {
     let is_new = stored.meta.id.is_empty();
     if is_new {
         stored.meta.id = uuid::Uuid::new_v4().to_string();
@@ -338,7 +358,9 @@ pub fn save_raw(stored: &mut StoredProfile) -> Result<()> {
     fill_noise_seeds(&mut stored.config, &stored.meta.id);
     let path = path_for(&stored.meta.id)?;
     let body = serde_json::to_string_pretty(stored)?;
-    fs::write(path, body)?;
+    // Atomic replace: a crash mid-write must not leave a truncated profile
+    // (which list_all would then silently skip — data loss by invisibility).
+    store::atomic_write(&path, body.as_bytes())?;
     Ok(())
 }
 
@@ -358,20 +380,25 @@ pub fn delete(id: &str) -> Result<()> {
 /// Add `ms` to the persisted total_runtime_ms counter.  Called by the
 /// process Tracker when the engine exits — totals survive launcher restarts.
 pub fn add_runtime(id: &str, ms: u64) -> Result<()> {
+    // The lock spans load→mutate→save: without it a concurrent UI edit's
+    // save_raw could resurrect a stale counter (the merge only carries the
+    // field through when the incoming value is 0).
+    let _g = profile_io_lock();
     let mut p = load_raw(id)?;
     p.meta.total_runtime_ms = p.meta.total_runtime_ms.saturating_add(ms);
-    save_raw(&mut p)?;
+    save_raw_locked(&mut p)?;
     Ok(())
 }
 
 /// Touch last_launched_at; optionally switch bound proxy.
 pub fn touch_launched(id: &str, proxy_id: Option<String>) -> Result<()> {
+    let _g = profile_io_lock();
     let mut p = load_raw(id)?;
     p.meta.last_launched_at = Some(chrono_now_iso());
     if proxy_id.is_some() {
         p.meta.proxy_id = proxy_id;
     }
-    save_raw(&mut p)?;
+    save_raw_locked(&mut p)?;
     Ok(())
 }
 
@@ -428,33 +455,36 @@ pub fn clone_profile(id: &str) -> Result<ProfileMeta> {
 
 /// Flip pin flag.
 pub fn set_pin(id: &str, pinned: bool) -> Result<()> {
+    let _g = profile_io_lock();
     let mut p = load_raw(id)?;
     p.meta.pinned = pinned;
     let path = path_for(&p.meta.id)?;
     let body = serde_json::to_string_pretty(&p)?;
-    fs::write(path, body)?;
+    store::atomic_write(&path, body.as_bytes())?;
     Ok(())
 }
 
 /// Assign folder tag (empty string clears).
 pub fn set_folder(id: &str, folder: &str) -> Result<()> {
+    let _g = profile_io_lock();
     let mut p = load_raw(id)?;
     p.meta.folder = folder.trim().to_string();
     let path = path_for(&p.meta.id)?;
     let body = serde_json::to_string_pretty(&p)?;
-    fs::write(path, body)?;
+    store::atomic_write(&path, body.as_bytes())?;
     Ok(())
 }
 
 /// Assign (or clear, with None) the owning project of a profile.
 pub fn set_project(id: &str, project_id: Option<&str>) -> Result<()> {
+    let _g = profile_io_lock();
     let mut p = load_raw(id)?;
     p.meta.project_id = project_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let path = path_for(&p.meta.id)?;
     let body = serde_json::to_string_pretty(&p)?;
-    fs::write(path, body)?;
+    store::atomic_write(&path, body.as_bytes())?;
     Ok(())
 }
 
@@ -463,6 +493,7 @@ pub fn set_project(id: &str, project_id: Option<&str>) -> Result<()> {
 /// dead project id through a later edit.
 pub fn clear_project(project_id: &str) -> Result<usize> {
     let dir = store::profiles_dir()?;
+    let _g = profile_io_lock();
     let mut n = 0;
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
@@ -477,7 +508,7 @@ pub fn clear_project(project_id: &str) -> Result<usize> {
         if stored.meta.project_id.as_deref() == Some(project_id) {
             stored.meta.project_id = None;
             if let Ok(out) = serde_json::to_string_pretty(&stored) {
-                let _ = fs::write(entry.path(), out);
+                let _ = store::atomic_write(&entry.path(), out.as_bytes());
                 n += 1;
             }
         }
@@ -501,6 +532,7 @@ pub fn count_in_project(project_id: &str) -> usize {
 pub fn rename_folder(old: &str, new: &str) -> Result<usize> {
     let dir = store::profiles_dir()?;
     let new = new.trim();
+    let _g = profile_io_lock();
     let mut n = 0;
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
@@ -515,7 +547,7 @@ pub fn rename_folder(old: &str, new: &str) -> Result<usize> {
         if stored.meta.folder == old {
             stored.meta.folder = new.to_string();
             if let Ok(out) = serde_json::to_string_pretty(&stored) {
-                let _ = fs::write(entry.path(), out);
+                let _ = store::atomic_write(&entry.path(), out.as_bytes());
             }
             n += 1;
         }
@@ -526,6 +558,7 @@ pub fn rename_folder(old: &str, new: &str) -> Result<usize> {
 /// Delete folder; `delete_profiles` true removes, false unfiles. Returns count.
 pub fn delete_folder(name: &str, delete_profiles: bool) -> Result<usize> {
     let dir = store::profiles_dir()?;
+    let _g = profile_io_lock();
     let mut n = 0;
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
@@ -547,7 +580,7 @@ pub fn delete_folder(name: &str, delete_profiles: bool) -> Result<usize> {
             } else {
                 stored.meta.folder = String::new();
                 if let Ok(out) = serde_json::to_string_pretty(&stored) {
-                    let _ = fs::write(entry.path(), out);
+                    let _ = store::atomic_write(&entry.path(), out.as_bytes());
                 }
             }
             n += 1;
