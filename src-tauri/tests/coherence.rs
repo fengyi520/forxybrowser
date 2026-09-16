@@ -695,3 +695,468 @@ fn packet_search_filters_match_semantics() {
     assert!(with(&|q| q.method = Some("post".into())));
     assert!(!with(&|q| q.method = Some("GET".into())));
 }
+
+// ======================= P0 数据面：PacketStore / observe =======================
+
+/// 造一条抓包记录的 JSON（形状与落盘一致）。除 `seq` 外所有字段都要给全：
+/// 只有 `seq` 带 `#[serde(default)]`，其余 `Option` 字段缺 key 会直接反序列化失败。
+fn pkt_value(
+    id: &str,
+    url: &str,
+    method: &str,
+    status: Option<u16>,
+    error: Option<&str>,
+    body: Option<&str>,
+) -> Value {
+    json!({
+        "id": id,
+        "profile_id": "prof",
+        "ts": "2026-09-16T08:00:00.000Z",
+        "url": url,
+        "method": method,
+        "type": "XHR",
+        "status": status,
+        "mime_type": "application/json",
+        "request_headers": {},
+        "post_data": null,
+        "response_headers": {},
+        "body_text": body,
+        "response_body_b64": null,
+        "body_truncated": false,
+        "error": error,
+        "encoded_data_length": null,
+    })
+}
+
+/// `seq` 由 store 统一发号（传入值被忽略），`get` 走 by_id 索引，且 `clear`
+/// 不回退 seq —— 保证 seq 在 profile 生命周期内单调，旧 id 不会"复活"。
+#[test]
+fn packet_store_seq_is_monotonic_and_get_is_indexed() {
+    use forxybrowser_lib::packet_store::{PacketRecord, PacketStore};
+
+    let mk = |id: &str| -> PacketRecord {
+        serde_json::from_value(pkt_value(
+            id,
+            &format!("https://api.example.com/{id}"),
+            "GET",
+            Some(200),
+            None,
+            None,
+        ))
+        .unwrap()
+    };
+
+    let mut s = PacketStore::new();
+    assert!(s.is_empty());
+    for id in ["a", "b", "c"] {
+        s.insert(mk(id));
+    }
+    assert_eq!(s.len(), 3);
+    assert_eq!(s.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert_eq!(s.iter_rev().map(|r| r.seq).collect::<Vec<_>>(), vec![3, 2, 1]);
+
+    // by_id 索引：命中给出记录，未命中直接 None（不需要扫全表）
+    assert_eq!(s.get("a").map(|r| r.seq), Some(1));
+    assert_eq!(s.get("c").map(|r| r.seq), Some(3));
+    assert!(s.get("missing").is_none());
+
+    // clear 不动 next_seq
+    s.clear();
+    assert!(s.is_empty() && s.get("a").is_none());
+    assert_eq!(s.next_seq(), 3);
+    s.insert(mk("d"));
+    assert_eq!(s.get("d").map(|r| r.seq), Some(4));
+}
+
+/// 索引要同时满足两件事：**结果与全扫逐条一致**（超集，绝不漏），以及
+/// **候选集真的被压小**（`scanned` 远小于总条数，且凑够 limit 立刻停）。
+#[test]
+fn packet_store_query_uses_index_and_terminates_early() {
+    use forxybrowser_lib::packet_capture::{record_matches, PacketQuery};
+    use forxybrowser_lib::packet_store::{PacketRecord, PacketStore};
+
+    let mk = |i: usize| -> PacketRecord {
+        let status = match i % 5 {
+            0 => Some(200u16),
+            1 => Some(301),
+            2 => Some(404),
+            3 => Some(500),
+            _ => None,
+        };
+        let error = if i % 11 == 0 { Some("net::ERR_FAILED") } else { None };
+        let method = if i % 20 == 0 { "POST" } else { "GET" };
+        serde_json::from_value(pkt_value(
+            &format!("r{i}"),
+            &format!("https://api.example.com/v1/item/{i}"),
+            method,
+            status,
+            error,
+            Some(&format!("{{\"i\":{i}}}")),
+        ))
+        .unwrap()
+    };
+    let mut s = PacketStore::new();
+    for i in 0..200 {
+        s.insert(mk(i));
+    }
+
+    // (1) 方法索引：POST 只有 10 条候选，limit=3 → 只扫 3 条；索引 key 大小写归一
+    let q = PacketQuery {
+        limit: Some(3),
+        method: Some("post".into()),
+        ..Default::default()
+    };
+    let out = s.query(&q, |r| record_matches(r, &q));
+    assert_eq!(out.rows.len(), 3);
+    assert_eq!(out.scanned, 3, "索引把候选集压到 10 条，取 3 条只该扫 3 条");
+    assert_eq!(
+        out.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["r180", "r160", "r140"]
+    );
+
+    // (2) 状态码索引：5xx 候选就是那 40 条
+    let q5 = PacketQuery {
+        status: Some("5xx".into()),
+        ..Default::default()
+    };
+    let out5 = s.query(&q5, |r| record_matches(r, &q5));
+    assert!(out5.rows.iter().all(|r| r.status == Some(500)));
+    assert_eq!(out5.rows.len(), 40);
+    assert_eq!(out5.scanned, out5.rows.len(), "5xx 桶即候选集，一条不漏也不多扫");
+
+    // (3) 两个索引求交：POST 全是 200，5xx 全是 GET → 交集为空，一个谓词都不用跑
+    let qboth = PacketQuery {
+        status: Some("5xx".into()),
+        method: Some("POST".into()),
+        ..Default::default()
+    };
+    let outboth = s.query(&qboth, |r| record_matches(r, &qboth));
+    assert!(outboth.rows.is_empty());
+    assert_eq!(outboth.scanned, 0, "候选集交集为空 → 不该再跑任何谓词");
+
+    // (4) 无索引条件（全文）退化为全扫，但凑够 limit 必须立刻停
+    let qq = PacketQuery {
+        limit: Some(5),
+        q: Some("api.example.com".into()),
+        ..Default::default()
+    };
+    let outq = s.query(&qq, |r| record_matches(r, &qq));
+    assert_eq!(outq.rows.len(), 5);
+    assert_eq!(outq.scanned, 5, "全扫路径也必须提前终止");
+
+    // (5) 最硬的一条：索引只准"多给候选"，结果必须与暴力全扫逐条一致。
+    let brute = |q: &PacketQuery| -> Vec<String> {
+        let mut v: Vec<String> = s
+            .iter_rev()
+            .filter(|r| record_matches(r, q))
+            .map(|r| r.id.clone())
+            .collect();
+        if let Some(l) = q.limit {
+            v.truncate(l);
+        }
+        v
+    };
+    let statuses = [
+        "", "error", "1xx", "2xx", "3xx", "4xx", "5xx", "0xx", "6xx", "5XX", ">=100", ">=400",
+        ">=599", ">=999", ">500", "<500", "<300", "<101", "<50", "200", "404", "500", "999", "0",
+        "abc",
+    ];
+    for status in statuses {
+        for method in [None, Some("GET"), Some("post"), Some("DELETE")] {
+            let q = PacketQuery {
+                status: Some(status.to_string()),
+                method: method.map(str::to_string),
+                ..Default::default()
+            };
+            let got: Vec<String> = s
+                .query(&q, |r| record_matches(r, &q))
+                .rows
+                .iter()
+                .map(|r| r.id.clone())
+                .collect();
+            assert_eq!(got, brute(&q), "status={status:?} method={method:?}");
+        }
+    }
+}
+
+/// 逐出必须同时收拾主存储与全部索引：不能留下"幽灵记录"（by_id 指向已删 seq）
+/// 或悬挂 seq（方法/状态桶里混进已删条目）。
+#[test]
+fn packet_store_eviction_keeps_indexes_consistent() {
+    use forxybrowser_lib::packet_capture::{record_matches, PacketQuery};
+    use forxybrowser_lib::packet_store::{MemoryBudget, PacketRecord, PacketStore};
+
+    let mk = |id: &str, method: &str| -> PacketRecord {
+        serde_json::from_value(pkt_value(
+            id,
+            &format!("https://api.example.com/{id}"),
+            method,
+            Some(200),
+            None,
+            None,
+        ))
+        .unwrap()
+    };
+
+    let mut single = PacketStore::new();
+    single.insert(mk("r0", "POST"));
+    let per_record = single.bytes();
+
+    let budget = MemoryBudget {
+        max_records: 5,
+        max_total_bytes: usize::MAX,
+        max_frames: 0,
+    };
+    let mut s = PacketStore::with_budget(budget);
+    for i in 0..10 {
+        s.insert(mk(&format!("r{i}"), if i % 2 == 0 { "POST" } else { "GET" }));
+    }
+    assert_eq!(s.len(), 5, "预算 5 条：最旧的 5 条必须被逐出");
+    assert_eq!(s.evicted(), 5);
+    assert_eq!(s.bytes(), per_record * 5, "字节账必须跟着逐出一起减");
+
+    for i in 0..5 {
+        assert!(s.get(&format!("r{i}")).is_none(), "r{i} 应已逐出（by_id 不能留幽灵）");
+    }
+    for i in 5..10 {
+        assert!(s.get(&format!("r{i}")).is_some(), "r{i} 应还在");
+    }
+
+    // 方法索引里不能有悬挂 seq：POST 桶只剩 r6 / r8
+    let q = PacketQuery {
+        method: Some("POST".into()),
+        ..Default::default()
+    };
+    let out = s.query(&q, |r| record_matches(r, &q));
+    assert_eq!(
+        out.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["r8", "r6"]
+    );
+    assert_eq!(out.scanned, 2, "候选集里不能混进已被逐出的 seq");
+
+    // 同 id 重插（HAR 导入很常见）后旧条目被逐出：by_id 必须仍指向存活的那条
+    let mut dup = PacketStore::with_budget(MemoryBudget {
+        max_records: 1,
+        ..budget
+    });
+    dup.insert(mk("dup", "GET"));
+    dup.insert(mk("dup", "POST"));
+    assert_eq!(dup.len(), 1);
+    let live = dup.get("dup").expect("by_id 必须仍指向存活的那条");
+    assert_eq!(live.method, "POST");
+
+    // 「不限制」口径（buffer_size = 0）一条都不逐
+    let mut unlimited = PacketStore::with_budget(MemoryBudget::UNLIMITED);
+    for i in 0..300 {
+        unlimited.insert(mk(&format!("u{i}"), "GET"));
+    }
+    assert_eq!(unlimited.len(), 300);
+    assert_eq!(unlimited.evicted(), 0);
+    assert_eq!(MemoryBudget::UNLIMITED.max_records, usize::MAX);
+    assert_eq!(PacketStore::new().budget().max_records, 20_000);
+}
+
+/// `observe()`：摘要 + 响应体一次取齐，最新在前、按 limit 只截最新的 N 条，
+/// 且摘要顺序与 `list()` 完全一致（两条读路径不能漂移）。
+#[test]
+fn observe_snapshot_is_newest_first_and_bounded() {
+    use forxybrowser_lib::packet_capture as pc;
+
+    let pid = format!("prof-observe-{}", uuid::Uuid::new_v4().simple());
+    let entries: Vec<Value> = (1..=4)
+        .map(|i| {
+            json!({
+                "startedDateTime": format!("2026-09-16T08:00:0{i}.000Z"),
+                "time": 100 + i,
+                "request": {
+                    "url": format!("https://api.example.com/v1/item/{i}"),
+                    "method": "GET",
+                    "headers": [],
+                },
+                "response": {
+                    "status": 200,
+                    "headers": [],
+                    "content": { "mimeType": "application/json", "text": format!("{{\"n\":{i}}}") },
+                },
+            })
+        })
+        .collect();
+    let imp = pc::import_har(&pid, &json!({ "log": { "entries": entries } })).expect("import har");
+    assert_eq!(imp["imported"], 4);
+
+    let urls_of = |v: &Value| -> Vec<String> {
+        v["packets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["url"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let (snap, bodies) = pc::observe(&pid, 0);
+    assert_eq!(snap["count"], 4);
+    assert_eq!(bodies.len(), 4, "4 条都带响应体");
+    let listed = pc::list(&pid, None, None, None, None, None);
+    assert_eq!(
+        snap["packets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        listed["packets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        "observe 与 list 必须给出同一批、同一顺序的摘要"
+    );
+    assert_eq!(
+        urls_of(&snap),
+        vec![
+            "https://api.example.com/v1/item/4",
+            "https://api.example.com/v1/item/3",
+            "https://api.example.com/v1/item/2",
+            "https://api.example.com/v1/item/1",
+        ],
+        "最新在前"
+    );
+
+    // limit 截的是"最新的 N 条"，响应体一一对应
+    let (tail, tail_bodies) = pc::observe(&pid, 2);
+    assert_eq!(tail["count"], 2);
+    assert_eq!(tail_bodies.len(), 2);
+    assert_eq!(
+        urls_of(&tail),
+        vec![
+            "https://api.example.com/v1/item/4",
+            "https://api.example.com/v1/item/3",
+        ]
+    );
+    let newest = tail["packets"][0]["id"].as_str().unwrap();
+    assert_eq!(tail_bodies.get(newest).map(String::as_str), Some("{\"n\":4}"));
+
+    // 从未抓过包的 profile：空快照，不 panic
+    let (empty, empty_bodies) = pc::observe("prof-observe-never-seen", 10);
+    assert_eq!(empty["count"], 0);
+    assert!(empty_bodies.is_empty());
+}
+
+/// 老数据没有 `seq`（`serde(default)` 读成 0），归档装载路径必须重新发号 ——
+/// 否则陈旧/重复的 seq 会直接互相当主键覆盖。
+#[test]
+fn packet_store_backfills_seq_for_legacy_records() {
+    use forxybrowser_lib::packet_store::{PacketRecord, PacketStore};
+
+    let legacy = pkt_value("old-1", "https://api.example.com/old", "GET", Some(200), None, None);
+    let rec: PacketRecord = serde_json::from_value(legacy).unwrap();
+    assert_eq!(rec.seq, 0, "缺 seq 的旧记录读成 0");
+
+    let stale = |id: &str, seq: u64| -> PacketRecord {
+        let mut v = pkt_value(
+            id,
+            &format!("https://api.example.com/{id}"),
+            "GET",
+            Some(200),
+            None,
+            None,
+        );
+        v["seq"] = json!(seq);
+        serde_json::from_value(v).unwrap()
+    };
+
+    let mut s = PacketStore::new();
+    s.replace_all(vec![stale("a", 0), stale("b", 42), stale("c", 42)]);
+    assert_eq!(
+        s.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "重复的 seq 必须被重新发号，否则 b/c 会互相覆盖"
+    );
+    assert_eq!(s.len(), 3);
+    assert_eq!(s.get("c").map(|r| r.seq), Some(3));
+
+    // replace_all 整体替换（含索引），不留上一批的残留
+    s.replace_all(vec![stale("z", 7)]);
+    assert_eq!(s.len(), 1);
+    assert!(s.get("a").is_none() && s.get("c").is_none());
+    assert_eq!(s.get("z").map(|r| r.seq), Some(4), "seq 不因替换而回退");
+}
+
+/// 断言评估由**一份快照**供给，不再逐条回 store 取记录。
+///
+/// 旧实现里 `body_lookup` 每个断言都调一次 `packet_capture::get()`：n 个断言 =
+/// n 次「抢全局锁 + 整条记录反序列化成 JSON」，在 `MAX_OBSERVED = 5000` 下退化成
+/// O(n²)，还会和采集 worker 抢同一把锁。这里用「先把缓冲清空、再拿同一份快照判」
+/// 来做确定性验证：旧路径此时必然失败。
+#[test]
+fn test_case_evaluation_is_served_by_one_snapshot() {
+    use forxybrowser_lib::packet_capture as pc;
+    use forxybrowser_lib::test_case as tc;
+    use forxybrowser_lib::test_case::{Assertion, ObservedPacket};
+
+    let pid = format!("prof-assert-{}", uuid::Uuid::new_v4().simple());
+    let entries: Vec<Value> = (1..=3)
+        .map(|i| {
+            json!({
+                "startedDateTime": format!("2026-09-16T08:00:0{i}.000Z"),
+                "time": 200,
+                "request": {
+                    "url": format!("https://api.example.com/v1/item/{i}"),
+                    "method": "GET",
+                    "headers": [],
+                },
+                "response": {
+                    "status": 200,
+                    "headers": [],
+                    "content": { "mimeType": "application/json", "text": format!("{{\"n\":{i}}}") },
+                },
+            })
+        })
+        .collect();
+    pc::import_har(&pid, &json!({ "log": { "entries": entries } })).expect("import har");
+
+    let (snap, bodies) = pc::observe(&pid, 0);
+    assert_eq!(snap["count"], 3);
+    let observed: Vec<ObservedPacket> = snap["packets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| ObservedPacket {
+            id: p["id"].as_str().unwrap().to_string(),
+            method: p["method"].as_str().unwrap().to_string(),
+            url: p["url"].as_str().unwrap().to_string(),
+            status: p["status"].as_u64().map(|s| s as u16),
+            error: p["error"].as_str().map(str::to_string),
+            duration_ms: p["duration_ms"].as_i64(),
+        })
+        .collect();
+    let lookup = |id: &str| -> Option<String> { bodies.get(id).cloned() };
+
+    let a = Assertion {
+        kind: "body_contains".into(),
+        url: Some("*/v1/item/3".into()),
+        method: None,
+        value: Some(json!("\"n\":3")),
+        label: None,
+    };
+    assert!(tc::evaluate(&a, &observed, &lookup).passed);
+
+    // 缓冲清空后：`get()` 必然失败（记录已经不在），但断言仍用同一份快照通过 ——
+    // 这就是"断言阶段没有再去 get"的证据。
+    pc::clear(&pid);
+    assert_eq!(
+        pc::list(&pid, None, None, None, None, None)["count"],
+        0,
+        "缓冲应已清空"
+    );
+    assert!(
+        pc::get(&pid, &observed[0].id).is_err(),
+        "清空后 get 必须失败"
+    );
+    assert!(
+        tc::evaluate(&a, &observed, &lookup).passed,
+        "断言只读快照，清空缓冲不该影响判定"
+    );
+    assert!(lookup("no-such-id").is_none());
+}
