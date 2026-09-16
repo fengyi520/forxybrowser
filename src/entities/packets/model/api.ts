@@ -127,6 +127,23 @@ export const breakpointContinueAll = (profileId: string) =>
 export const packetImportHar = (profileId: string, har: unknown) =>
   invoke<{ ok: boolean; imported: number }>("packet_import_har", { profileId, har });
 
+export type TailLoadResult = {
+  ok: boolean;
+  profile_id: string;
+  requested: number;
+  scanned_lines: number;
+  loaded: number;
+  frames_loaded: number;
+  in_store: number;
+  evicted: number;
+  path: string;
+};
+
+/** 把磁盘上落盘的 JSONL 尾部装载进内存缓冲：历史流量从此和实时抓包共用同一份
+ *  存储与索引（可搜索、可 diff、可 AI 分析）。 */
+export const packetLoadPersisted = (profileId: string, limit?: number) =>
+  invoke<TailLoadResult>("packet_load_persisted", { profileId, limit: limit ?? null });
+
 export const packetArchiveSave = (profileId: string, name: string) =>
   invoke<{ ok: boolean; records: number; frames: number }>("packet_archive_save", { profileId, name });
 

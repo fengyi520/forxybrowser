@@ -11,6 +11,7 @@ import {
   packetArchiveLoad,
   packetArchiveSave,
   packetImportHar,
+  packetLoadPersisted,
   type BreakpointConfig,
   type BreakpointHold,
 } from "../../entities/packets";
@@ -273,10 +274,11 @@ export function ArchiveDialog({
   onClose: () => void;
   onLoaded: () => void;
 }) {
-  const [tab, setTab] = useState<"archives" | "import">("archives");
+  const [tab, setTab] = useState<"archives" | "import" | "tail">("archives");
   const [name, setName] = useState("");
   const [archives, setArchives] = useState<{ name: string; size_bytes: number; modified: number | null }[]>([]);
   const [harText, setHarText] = useState("");
+  const [tailLimit, setTailLimit] = useState("2000");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
@@ -350,6 +352,23 @@ export function ArchiveDialog({
     }
   };
 
+  const loadTail = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      const n = Number.parseInt(tailLimit, 10);
+      const r = await packetLoadPersisted(profileId, Number.isFinite(n) && n > 0 ? n : undefined);
+      const extra = r.evicted > 0 ? `（缓冲已满，逐出 ${r.evicted} 条最旧记录）` : "";
+      toast.ok(`已从磁盘装载 ${r.loaded} 条请求 / ${r.frames_loaded} 帧${extra}`);
+      onLoaded();
+      onClose();
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <DialogModal
       open
@@ -381,6 +400,14 @@ export function ArchiveDialog({
             onClick={() => setTab("import")}
           >
             导入 HAR
+          </Button>
+          <Button
+            variant="neutral"
+            mode={tab === "tail" ? "filled" : "stroke"}
+            size="2xsmall"
+            onClick={() => setTab("tail")}
+          >
+            装载历史
           </Button>
         </div>
 
@@ -427,7 +454,7 @@ export function ArchiveDialog({
               </div>
             )}
           </>
-        ) : (
+        ) : tab === "import" ? (
           <>
             <Textarea
               label="粘贴 HAR JSON（log.entries…）"
@@ -447,6 +474,29 @@ export function ArchiveDialog({
             >
               导入到当前环境
             </Button>
+          </>
+        ) : (
+          <>
+            <Input
+              label="装载条数（从 JSONL 尾部往回读）"
+              inputSize="small"
+              value={tailLimit}
+              onChange={(e) => setTailLimit(e.target.value)}
+              placeholder="2000"
+            />
+            <Button
+              variant="primary"
+              mode="filled"
+              size="small"
+              isLoading={busy}
+              onClick={() => void loadTail()}
+            >
+              从磁盘装载历史
+            </Button>
+            <p className="m-0 rounded-lg bg-bg-weak-50 p-3 text-paragraph-xs text-text-soft-400">
+              装载进内存后，上次抓的包和实时抓包共用同一份存储与索引：搜索、过滤、域名聚合、AI 分析、基线 diff
+              都能直接用，不需要环境在跑。只读尾部若干条，不会把几百 MB 的 JSONL 整个读进内存。
+            </p>
           </>
         )}
       </div>

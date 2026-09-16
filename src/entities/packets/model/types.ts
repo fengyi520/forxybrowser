@@ -69,6 +69,10 @@ export type PacketCaptureStatus = {
   config: PacketCaptureConfig;
   worker_alive: boolean;
   count: number;
+  /** 被缓冲上限逐出的累计条数（「不限制」时为 0）。 */
+  evicted?: number;
+  /** 当前缓冲的数据来源：实时抓包，还是从 JSONL 尾部装载的历史。 */
+  source?: { kind: "live" } | { kind: "persisted"; loaded: number; path: string };
 };
 
 export type PacketListResult = {
