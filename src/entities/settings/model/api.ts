@@ -1,8 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Settings, ApiInfo, DataRootInfo, McpInstall, WebhookSettings, WebhookTestResult, SystemProxyGeo, AgentDoc, AgentDocList, ApiKey, ApiKeyPatch, ApiKeyWithSecret } from "./types";
+import type { Settings, ApiInfo, DataRootInfo, McpInstall, WebhookSettings, WebhookTestResult, AiGatewayTestResult, SystemProxyGeo, AgentDoc, AgentDocList, ApiKey, ApiKeyPatch, ApiKeyWithSecret } from "./types";
 
 export const settingsGet = () => invoke<Settings>("settings_get");
 export const settingsSave = (value: Settings) => invoke("settings_save", { value });
+/** Probe the AI gateway upstream: latency + model ids from `GET /models`.
+ *  Empty strings mean "use the saved setting" (same rule as settings_save). */
+export const aiGatewayTest = (baseUrl: string, apiKey: string) =>
+  invoke<AiGatewayTestResult>("ai_gateway_test", { baseUrl, apiKey });
 /** Send a real test POST with the given webhook config; reports HTTP status. */
 export const webhookTest = (cfg: WebhookSettings, event: string) =>
   invoke<WebhookTestResult>("webhook_test", { cfg, event });

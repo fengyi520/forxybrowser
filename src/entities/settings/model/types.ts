@@ -11,6 +11,8 @@ export type Settings = {
   api_port?: number;
   /** Lifetime (seconds) of bearer tokens minted by api_info / api_regenerate_token / mcp_install. */
   api_token_ttl?: number;
+  /** Opt-in: allow captured packet data to be sent to the AI gateway. */
+  ai_packet_analysis?: boolean;
   api_secret?: string;
   /** Shard Helper: offer to fill forms a generated identity fits. */
   helper_enabled?: boolean;
@@ -133,6 +135,12 @@ export type WebhookTestResult = {
   status: number;
   ok: boolean;
   body: string;
+};
+
+/** AI gateway probe: upstream round-trip latency + the model ids it exposes. */
+export type AiGatewayTestResult = {
+  latency_ms: number;
+  models: string[];
 };
 
 /** All events the launcher can deliver, for the settings checklist. */

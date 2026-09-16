@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Button, Input, Select, Switch, Textarea } from "@proxyshard/shardx-ui-kit";
+import { Button, Input, Select, Switch, Textarea, Alert } from "@proxyshard/shardx-ui-kit";
 import { RefreshIcon } from "../../shared/icons";
 import { SettingsCard } from "../../shared/ui/SettingsCard";
 import type { RtUpdate } from "../../shared/types";
 import { Topbar } from "../../shared/ui/Topbar";
 import { CopyField } from "../../shared/ui/CopyField";
 import { toast } from "../../shared/model/toast";
-import type { Settings, ApiInfo, WebhookTestResult, SystemProxyGeo, AgentPrefs, SmsPrefs } from "../../entities/settings";
+import type { Settings, ApiInfo, WebhookTestResult, AiGatewayTestResult, SystemProxyGeo, AgentPrefs, SmsPrefs } from "../../entities/settings";
 import { HELPER_KINDS, WEBHOOK_EVENTS } from "../../entities/settings";
 import {
   settingsGet,
@@ -17,6 +17,7 @@ import {
   systemProxyGeo,
   apiInfo,
   webhookTest,
+  aiGatewayTest,
 } from "../../entities/settings";
 import { DataRootCard } from "../../features/manage-profiles/ui/DataRootCard";
 import { AgentDocsCard } from "../../features/agent-docs/ui/AgentDocsCard";
@@ -131,6 +132,13 @@ export function SettingsPage() {
   const [sysGeoLoading, setSysGeoLoading] = useState(false);
   const [whTest, setWhTest] = useState<WebhookTestResult | null>(null);
   const [whTesting, setWhTesting] = useState(false);
+
+  // AI gateway probe (test connection + model discovery)
+  const [gwTest, setGwTest] = useState<AiGatewayTestResult | null>(null);
+  const [gwTestErr, setGwTestErr] = useState("");
+  const [gwTesting, setGwTesting] = useState(false);
+  const [gwModels, setGwModels] = useState<string[]>([]);
+  const [gwModelManual, setGwModelManual] = useState(false);
   const refreshApi = () => apiInfo().then(setApi).catch(() => {});
   /** Probe the exit IP/location the OS proxy hands the world. */
   const runSysGeo = async () => {
@@ -143,6 +151,30 @@ export function SettingsPage() {
       setSysGeoErr(String(e));
     } finally {
       setSysGeoLoading(false);
+    }
+  };
+
+  /** Probe the AI gateway upstream with the values currently in the form:
+   *  latency + HTTP status for "test", and the /models list for the picker.
+   *  An empty API key override falls back to the saved key server-side. */
+  const runGatewayTest = async () => {
+    setGwTesting(true);
+    setGwTestErr("");
+    setGwTest(null);
+    try {
+      const r = await aiGatewayTest(
+        s.ai_gateway?.base_url ?? "",
+        s.ai_gateway?.api_key ?? "",
+      );
+      setGwTest(r);
+      if (r.models.length > 0) {
+        setGwModels(r.models);
+        setGwModelManual(false);
+      }
+    } catch (e) {
+      setGwTestErr(String(e));
+    } finally {
+      setGwTesting(false);
     }
   };
 
@@ -542,23 +574,102 @@ export function SettingsPage() {
                 }
                 placeholder={t("Leave empty to keep the saved key")}
               />
-              <Input
-                label={t("Model")}
-                inputSize="small"
-                value={s.ai_gateway?.model ?? ""}
-                onChange={(e) =>
-                  setS({
-                    ...s,
-                    ai_gateway: {
-                      enabled: s.ai_gateway?.enabled ?? true,
-                      base_url: s.ai_gateway?.base_url ?? "",
-                      api_key: s.ai_gateway?.api_key ?? "",
-                      model: e.target.value,
-                    },
-                  })
-                }
-                placeholder="gpt-4o-mini"
+              {gwModels.length > 0 && !gwModelManual ? (
+                <Select
+                  label={t("Model")}
+                  size="small"
+                  isSearchable
+                  searchPlaceholder={t("Search models")}
+                  placeholder={t("Pick a model")}
+                  value={s.ai_gateway?.model || undefined}
+                  onChange={(v) =>
+                    setS({
+                      ...s,
+                      ai_gateway: {
+                        enabled: s.ai_gateway?.enabled ?? true,
+                        base_url: s.ai_gateway?.base_url ?? "",
+                        api_key: s.ai_gateway?.api_key ?? "",
+                        model: v,
+                      },
+                    })
+                  }
+                  options={gwModels.map((m) => ({ value: m, label: m }))}
+                />
+              ) : (
+                <Input
+                  label={t("Model")}
+                  inputSize="small"
+                  value={s.ai_gateway?.model ?? ""}
+                  onChange={(e) =>
+                    setS({
+                      ...s,
+                      ai_gateway: {
+                        enabled: s.ai_gateway?.enabled ?? true,
+                        base_url: s.ai_gateway?.base_url ?? "",
+                        api_key: s.ai_gateway?.api_key ?? "",
+                        model: e.target.value,
+                      },
+                    })
+                  }
+                  placeholder="gpt-4o-mini"
+                />
+              )}
+              {gwModels.length > 0 && (
+                <button
+                  type="button"
+                  className="cursor-pointer self-start text-label-xs text-text-sub-600 hover:text-text-strong-950"
+                  onClick={() => setGwModelManual(!gwModelManual)}
+                >
+                  {gwModelManual
+                    ? t("Pick from the fetched list")
+                    : t("Type a model id manually")}
+                </button>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="neutral"
+                  mode="stroke"
+                  size="small"
+                  isLoading={gwTesting}
+                  onClick={() => void runGatewayTest()}
+                >
+                  {t("Test connection")}
+                </Button>
+                <Button
+                  variant="neutral"
+                  mode="stroke"
+                  size="small"
+                  isLoading={gwTesting}
+                  onClick={() => void runGatewayTest()}
+                >
+                  {t("Fetch models")}
+                </Button>
+                <span className="text-label-2xs text-text-soft-400">
+                  {t("Probes GET /models on the upstream. Relays without that endpoint report an error — type the model id manually in that case.")}
+                </span>
+              </div>
+              {gwTestErr && <Alert status="error" title={gwTestErr} />}
+              {gwTest && !gwTestErr && (
+                <Alert
+                  status="success"
+                  title={
+                    gwTest.models.length > 0
+                      ? t("Gateway OK · {ms} ms · {n} models", {
+                          ms: String(gwTest.latency_ms),
+                          n: String(gwTest.models.length),
+                        })
+                      : t("Gateway reachable, but /models returned no entries.")
+                  }
+                />
+              )}
+              <Switch
+                label={t("Allow captured traffic to be sent for AI analysis")}
+                checked={s.ai_packet_analysis ?? false}
+                onChange={(checked) => setS({ ...s, ai_packet_analysis: checked })}
               />
+              <p className="m-0 text-[10.5px] leading-relaxed text-text-soft-400">
+                {t("Off by default. When on, the packet console's AI analysis may send masked request/response data to the upstream above: Cookie and token values keep only their first and last 4 characters, bodies are capped at 2 KB.")}
+              </p>
             </>
           )}
           {api && (
@@ -761,7 +872,7 @@ export function SettingsPage() {
                     inputSize="small"
                     value={s.webhook?.url ?? ""}
                     onChange={(e) => setWebhook({ url: e.target.value })}
-                    placeholder="https://example.com/hooks/forxybrowser"
+                    placeholder="https://example.com/hooks/forxy"
                   />
                   <Input
                     label={t("Signing secret (optional)")}
