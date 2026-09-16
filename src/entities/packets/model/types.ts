@@ -17,6 +17,21 @@ export type PacketSummary = {
   target_title: string | null;
   has_body: boolean;
   body_bytes: number;
+  /** Wall-clock duration in ms (loadingFinished - requestWillBeSent). */
+  duration_ms?: number | null;
+  /** Chromium-reported protocol: "http/1.1" | "h2" | "h3". */
+  protocol?: string | null;
+};
+
+/** HAR-shaped phase breakdown in ms; -1 = not applicable for this request. */
+export type PacketTimings = {
+  blocked: number;
+  dns: number;
+  connect: number;
+  ssl: number;
+  send: number;
+  wait: number;
+  receive: number;
 };
 
 /** Full record incl. headers + body (packet_get). */
@@ -29,6 +44,11 @@ export type PacketRecord = PacketSummary & {
   response_body_b64: string | null;
   body_truncated: boolean;
   encoded_data_length: number | null;
+  /** Time to first byte in ms (responseReceived - requestWillBeSent). */
+  ttfb_ms?: number | null;
+  timings?: PacketTimings | null;
+  remote_ip?: string | null;
+  remote_port?: number | null;
 };
 
 export type PacketCaptureConfig = {
@@ -55,6 +75,25 @@ export type PacketListResult = {
   profile_id: string;
   count: number;
   packets: PacketSummary[];
+};
+
+/** Structured result of an AI protocol analysis (see Rust packet_ai.rs). */
+export type PacketAnalysis = {
+  kind?: string;
+  summary?: string;
+  params?: { name: string; role: string; note: string }[];
+  signature?: string;
+  chain?: string[];
+  risks?: string[];
+  replay_hints?: string[];
+};
+
+export type PacketAnalysisResult = {
+  profile_id: string;
+  packet_count: number;
+  analysis: PacketAnalysis;
+  /** Raw model output, kept so the UI can fall back to plain text. */
+  raw: string;
 };
 
 /** Partial config patch accepted by packet_configure / capture endpoint. */

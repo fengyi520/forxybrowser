@@ -1,216 +1,64 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, DialogModal, Input, Select, Switch } from "@proxyshard/shardx-ui-kit";
-import {
-  ChevronDownIcon,
-  DeleteIcon,
-  DownloadIcon,
-  InfoIcon,
-  RecordIcon,
-  RefreshIcon,
-  SearchIcon,
-} from "../../shared/icons";
+import { DeleteIcon, DownloadIcon, RefreshIcon } from "../../shared/icons";
 import { toast } from "../../shared/lib/toast";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { openPath } from "@tauri-apps/plugin-opener";
 import { profileList } from "../../entities/profile/model/api";
-import type { ProfileMeta } from "../../entities/profile/model/types";
 import {
   packetClear,
   packetConfigure,
-  packetExportHar,
+  packetExportHarToFile,
   packetGet,
   packetList,
   packetStatus,
+  packetTargets,
 } from "../../entities/packets";
 import { replayImportFromPacket } from "../../entities/replays";
-import type {
-  PacketCaptureConfig,
-  PacketCaptureStatus,
-  PacketRecord,
-  PacketSummary,
-} from "../../entities/packets";
+import { connectPacketStream, STREAM_KEEP, type PacketStreamStatus } from "../../entities/packets/model/stream";
+import type { PacketCaptureStatus, PacketQuery, PacketRecord, PacketSummary } from "../../entities/packets";
+import { PacketList } from "./PacketList";
+import { PacketDetailPanel, type DetailTab } from "./PacketDetailPanel";
+import { PacketAiPanel } from "./PacketAiPanel";
+import { PacketComposer } from "./PacketComposer";
+import { ArchiveDialog, BreakpointsDialog } from "./PacketConsoleDialogs";
+import { PacketGroupedList, PacketTimeline } from "./PacketViews";
+import { fmtBytes, fmtMs } from "./format";
+import { parseSearch } from "./search";
+import { FolderIcon, PauseIcon } from "../../shared/icons";
 
-const TYPE_COLORS: Record<string, string> = {
-  Document: "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24",
-  XHR: "bg-success-alpha-10 text-success-base ring-success-alpha-24",
-  Fetch: "bg-success-alpha-10 text-success-base ring-success-alpha-24",
-  Image: "bg-warning-alpha-10 text-warning-base ring-warning-alpha-24",
-  Script: "bg-warning-alpha-10 text-warning-base ring-warning-alpha-24",
-  Stylesheet: "bg-warning-alpha-10 text-warning-base ring-warning-alpha-24",
-  Media: "bg-warning-alpha-10 text-warning-base ring-warning-alpha-24",
-  WebSocket: "bg-error-alpha-10 text-error-base ring-error-alpha-24",
+type StatusKind = "all" | "success" | "redirect" | "error";
+
+const STATUS_CHIPS: { id: StatusKind; label: string }[] = [
+  { id: "all", label: "全部" },
+  { id: "success", label: "成功" },
+  { id: "redirect", label: "重定向" },
+  { id: "error", label: "错误" },
+];
+
+const METHOD_OPTIONS = ["", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].map((m) => ({
+  label: m === "" ? "全部方法" : m,
+  value: m,
+}));
+
+const TYPE_OPTIONS = ["", "Document", "XHR", "Fetch", "Script", "Stylesheet", "Image", "Media", "WebSocket"].map(
+  (t) => ({ label: t === "" ? "全部类型" : t, value: t }),
+);
+
+const BUFFER_OPTIONS = [
+  { label: "不限制", value: "0" },
+  { label: "500 条", value: "500" },
+  { label: "2000 条", value: "2000" },
+  { label: "10000 条", value: "10000" },
+];
+
+/// Chip → server-side status syntax (see Rust status_matches).
+const KIND_STATUS: Record<StatusKind, string | undefined> = {
+  all: undefined,
+  success: "<300",
+  redirect: "3xx",
+  error: "error",
 };
-
-function typeColor(t: string): string {
-  return TYPE_COLORS[t] ?? "bg-bg-weak-50 text-text-sub-600 ring-stroke-soft-200";
-}
-
-function methodColor(m: string): string {
-  const up = m.toUpperCase();
-  if (up === "GET") return "bg-success-alpha-10 text-success-base ring-success-alpha-24";
-  if (up === "POST") return "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24";
-  if (up === "PUT" || up === "PATCH") return "bg-warning-alpha-10 text-warning-base ring-warning-alpha-24";
-  if (up === "DELETE") return "bg-error-alpha-10 text-error-base ring-error-alpha-24";
-  return "bg-bg-weak-50 text-text-sub-600 ring-stroke-soft-200";
-}
-
-function statusColor(s: number | null): string {
-  if (s == null) return "bg-bg-weak-50 text-text-soft-400 ring-stroke-soft-200";
-  if (s < 300) return "bg-success-alpha-10 text-success-base ring-success-alpha-24";
-  if (s < 400) return "bg-warning-alpha-10 text-warning-base ring-warning-alpha-24";
-  if (s < 500) return "bg-error-alpha-10 text-error-base ring-error-alpha-24";
-  return "bg-error-alpha-10 text-error-base ring-error-alpha-24";
-}
-
-function fmtTime(ts: string): string {
-  try {
-    const d = new Date(ts);
-    if (Number.isNaN(d.getTime())) return ts;
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  } catch {
-    return ts;
-  }
-}
-
-function fmtBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function headersText(h: Record<string, string> | null | undefined): string {
-  if (!h) return "";
-  try {
-    return JSON.stringify(h, null, 2);
-  } catch {
-    return String(h);
-  }
-}
-
-// ---- detail dialog ----
-
-function PacketDetail({
-  record,
-  profileId,
-  onClose,
-}: {
-  record: PacketRecord | null;
-  profileId: string;
-  onClose: () => void;
-}) {
-  const [tplSaving, setTplSaving] = useState(false);
-  if (!record) return null;
-
-  const saveAsTemplate = async () => {
-    setTplSaving(true);
-    try {
-      const t = await replayImportFromPacket(profileId, record.id, "");
-      toast.ok(`已存为协议模板：${t.name}`);
-      onClose();
-    } catch (e) {
-      toast.err(`存为模板失败: ${String(e)}`);
-    } finally {
-      setTplSaving(false);
-    }
-  };
-
-  return (
-    <DialogModal
-      open
-      onClose={onClose}
-      title="请求详情"
-      maxWidthClassName="max-w-3xl"
-      showClose
-      footer={
-        <div className="flex w-full items-center gap-2">
-          <span className="mr-auto text-label-xs text-text-soft-400">存模板自动剥离 Cookie 头；重放时带该环境登录态</span>
-          <Button variant="primary" mode="filled" size="small" leftIcon={<DownloadIcon className="size-4" />} isLoading={tplSaving} onClick={() => void saveAsTemplate()}>
-            存为协议模板
-          </Button>
-        </div>
-      }
-    >
-      <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="rounded-4 bg-bg-weak-50 px-1.5 py-px font-mono text-[10.5px] text-text-sub-600">{record.method}</span>
-          <span className={`rounded-4 px-1.5 py-px font-mono text-[10.5px] ring-1 ring-inset ${statusColor(record.status)}`}>
-            {record.status ?? "—"}
-          </span>
-          <span className={`rounded-4 px-1.5 py-px text-[10.5px] font-medium ring-1 ring-inset ${typeColor(record.type)}`}>
-            {record.type}
-          </span>
-          {record.mime_type && (
-            <span className="rounded-4 bg-bg-weak-50 px-1.5 py-px font-mono text-[10.5px] text-text-sub-600">{record.mime_type}</span>
-          )}
-          {record.error && (
-            <span className="rounded-4 bg-error-alpha-10 px-1.5 py-px text-[10.5px] font-medium text-error-base ring-1 ring-inset ring-error-alpha-24">
-              {record.error}
-            </span>
-          )}
-          {(record.target_title || record.target_id) && (
-            <span
-              className="max-w-56 truncate rounded-4 bg-bg-weak-50 px-1.5 py-px font-mono text-[10.5px] text-text-sub-600"
-              title={record.target_title ?? record.target_id ?? undefined}
-            >
-              {record.target_title
-                ? `窗口: ${record.target_title}`
-                : `target: ${record.target_id?.slice(0, 12)}`}
-            </span>
-          )}
-        </div>
-
-        <div className="min-w-0">
-          <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">URL</div>
-          <code className="mono block break-all text-label-xs text-text-strong-950">{record.url}</code>
-        </div>
-
-        {record.post_data != null && record.post_data !== "" && (
-          <div>
-            <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">Post data</div>
-            <pre className="m-0 mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
-              {record.post_data}
-            </pre>
-          </div>
-        )}
-
-        <div>
-          <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">Request headers</div>
-          <pre className="m-0 mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
-            {headersText(record.request_headers)}
-          </pre>
-        </div>
-
-        <div>
-          <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">Response headers</div>
-          <pre className="m-0 mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
-            {headersText(record.response_headers)}
-          </pre>
-        </div>
-
-        <div>
-          <div className="flex items-center justify-between gap-3">
-            <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">Response body</div>
-            {record.body_truncated && (
-              <span className="rounded-4 bg-warning-alpha-10 px-1.5 py-px text-[10.5px] text-warning-base ring-1 ring-inset ring-warning-alpha-24">已截断</span>
-            )}
-          </div>
-          {record.body_text ? (
-            <pre className="m-0 mt-1 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
-              {record.body_text}
-            </pre>
-          ) : record.response_body_b64 ? (
-            <pre className="m-0 mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
-              {record.response_body_b64}
-            </pre>
-          ) : (
-            <p className="m-0 mt-1 rounded-lg bg-bg-weak-50 p-2.5 text-paragraph-xs text-text-soft-400">
-              未抓取响应体（body 开关关闭，或该请求无响应体）。
-            </p>
-          )}
-        </div>
-      </div>
-    </DialogModal>
-  );
-}
 
 // ---- the console itself ----
 //
@@ -218,24 +66,62 @@ function PacketDetail({
 // page in the launcher window and the floating packet console window. Both
 // render this one component, so there is a single implementation to keep
 // working — the page is a shell around it.
+//
+// Layout: toolbar / list + docked detail / status bar. The old version put
+// every capture toggle in one strip and opened details in a modal; the toggles
+// moved into the settings dialog and details became a docked pane so several
+// packets can be read in a row.
 
 /// `embedded` renders the console as the whole content of a floating window:
-/// no page heading (the OS window title already says what it is) and no
-/// Topbar, which is a launcher-window affordance.
+/// no page heading (the OS window title already says what it is) and the detail
+/// pane docks below the list instead of beside it.
 export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {}) {
-  const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
+  const [profiles, setProfiles] = useState<{ label: string; value: string }[]>([]);
   const [profileId, setProfileId] = useState("");
   const [status, setStatus] = useState<PacketCaptureStatus | null>(null);
   const [packets, setPackets] = useState<PacketSummary[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [urlFilter, setUrlFilter] = useState("");
+
+  const [query, setQuery] = useState("");
   const [methodFilter, setMethodFilter] = useState("");
-  const [detail, setDetail] = useState<PacketRecord | null>(null);
+  const [typeFilter, setTypeFilter] = useState("");
+  const [statusKind, setStatusKind] = useState<StatusKind>("all");
+  const [showWaterfall, setShowWaterfall] = useState(true);
+
+  const [selected, setSelected] = useState<PacketRecord | null>(null);
+  const [detailTab, setDetailTab] = useState<DetailTab>("overview");
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [showSettings, setShowSettings] = useState(false);
+  const [composing, setComposing] = useState(false);
+  const [showBreakpoints, setShowBreakpoints] = useState(false);
+  const [showArchive, setShowArchive] = useState(false);
+  /// List is the default; group/timeline are read-only views over the same rows.
+  const [viewMode, setViewMode] = useState<"list" | "group" | "timeline">("list");
+  const [streamStatus, setStreamStatus] = useState<PacketStreamStatus>("off");
   const timerRef = useRef<number | null>(null);
 
-  const cfg: PacketCaptureConfig | null = status?.config ?? null;
+  const cfg = status?.config ?? null;
+
+  // Search box → structured server-side query. Any active condition pauses
+  // live WS appends: a pushed packet cannot be re-checked against server-side
+  // full-text, so appending it would make the filtered list wrong.
+  const parsed = useMemo(() => parseSearch(query), [query]);
+  const parsedRef = useRef(parsed);
+  parsedRef.current = parsed;
+  const activeQueryRef = useRef<PacketQuery>({});
+  // Composed query: search box + status chip + method/type selects, all
+  // evaluated server-side by list_query.
+  const activeQuery: PacketQuery = useMemo(() => {
+    const q: PacketQuery = { ...parsed.query };
+    const s = KIND_STATUS[statusKind];
+    if (s) q.status = s;
+    if (methodFilter) q.method = methodFilter;
+    if (typeFilter) q.type = typeFilter;
+    return q;
+  }, [parsed, statusKind, methodFilter, typeFilter]);
+  activeQueryRef.current = activeQuery;
 
   const refreshStatus = useCallback(async (pid: string) => {
     try {
@@ -249,13 +135,9 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     }
   }, []);
 
-  const refreshList = useCallback(async (pid: string) => {
+  const refreshList = useCallback(async (pid: string, extra?: PacketQuery) => {
     try {
-      const r = await packetList(pid, {
-        limit: 300,
-        url: urlFilter.trim() || undefined,
-        method: methodFilter.trim() || undefined,
-      });
+      const r = await packetList(pid, { limit: 2000, ...extra });
       setPackets(r.packets);
       setError("");
       return r;
@@ -263,25 +145,39 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       setError(String(e));
       return null;
     }
-  }, [urlFilter, methodFilter]);
+  }, []);
 
   const refreshAll = useCallback(
     async (pid: string) => {
       const s = await refreshStatus(pid);
-      if (s?.config.enabled) await refreshList(pid);
+      if (s?.config.enabled) await refreshList(pid, activeQueryRef.current);
     },
     [refreshStatus, refreshList],
   );
 
-  // initial profile list (mirrors network-hooks page)
+  // initial profile list + capture targets. Capture targets add API-created
+  // temporary profiles (hidden by the regular profiles list) and profiles
+  // already deleted on close whose captures survive, newest first.
   useEffect(() => {
-    void profileList().then((list) => {
-      setProfiles(list);
-      if (list.length > 0) {
-        setProfileId(list[0].id);
-        void refreshStatus(list[0].id);
+    void (async () => {
+      const list = await profileList();
+      const opts: { label: string; value: string }[] = list.map((p) => ({ label: p.name, value: p.id }));
+      const known = new Set(list.map((p) => p.id));
+      try {
+        const targets = await packetTargets();
+        for (const id of targets) {
+          if (known.has(id)) continue;
+          opts.push({ label: `API/临时 ${id.slice(0, 8)}`, value: id });
+        }
+      } catch {
+        // capture targets unavailable — the plain profiles list still works
       }
-    });
+      setProfiles(opts);
+      if (opts.length > 0) {
+        setProfileId(opts[0].value);
+        void refreshStatus(opts[0].value);
+      }
+    })();
   }, [refreshStatus]);
 
   // auto-refresh interval
@@ -290,7 +186,10 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
-    if (!autoRefresh || !profileId) return;
+    // While the websocket feed is live it already pushes every packet, so the
+    // polling interval backs off; it comes back automatically if the stream
+    // drops (launcher restart, API disabled, ...).
+    if (!autoRefresh || !profileId || streamStatus === "live") return;
     timerRef.current = window.setInterval(() => {
       void refreshAll(profileId);
     }, 3000);
@@ -298,7 +197,98 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       if (timerRef.current != null) window.clearInterval(timerRef.current);
       timerRef.current = null;
     };
-  }, [autoRefresh, profileId, refreshAll]);
+  }, [autoRefresh, profileId, refreshAll, streamStatus]);
+
+  // Live capture stream: one websocket per selected profile, appending new
+  // packets as they finish instead of re-listing every 3 seconds.
+  useEffect(() => {
+    if (!profileId) return;
+    let cancelled = false;
+    let handle: { close: () => void } | null = null;
+    void (async () => {
+      try {
+        const h = await connectPacketStream({
+          profileId,
+          onPacket: (p) => {
+            if (cancelled) return;
+            // A filtered view must not mix in packets that never went through
+            // the server-side query — pause appends while filters are active.
+            if (parsedRef.current.active) return;
+            setPackets((prev) =>
+              prev.some((x) => x.id === p.id) ? prev : [p, ...prev].slice(0, STREAM_KEEP),
+            );
+          },
+          onStatus: (s) => {
+            if (!cancelled) setStreamStatus(s);
+          },
+        });
+        if (cancelled) h.close();
+        else handle = h;
+      } catch {
+        // Stream unavailable (API off / old build) — polling still works, so
+        // keep quiet and let the interval carry the console.
+        if (!cancelled) setStreamStatus("off");
+      }
+    })();
+    return () => {
+      cancelled = true;
+      handle?.close();
+      setStreamStatus("off");
+    };
+  }, [profileId]);
+
+  // Re-run the server-side query (debounced) whenever search or filters change.
+  useEffect(() => {
+    if (!profileId) return;
+    const t = window.setTimeout(() => {
+      void refreshList(profileId, activeQuery);
+    }, 250);
+    return () => window.clearTimeout(t);
+  }, [profileId, activeQuery, refreshList]);
+
+  // ---- derived: waterfall window and stats over the server-filtered list ----
+
+  const filtered = packets;
+
+  const waterfallWindow = useMemo(() => {
+    if (filtered.length === 0) return { start: 0, span: 0 };
+    let min = Number.POSITIVE_INFINITY;
+    let max = Number.NEGATIVE_INFINITY;
+    for (const p of filtered) {
+      const t = Date.parse(p.ts);
+      if (Number.isNaN(t)) continue;
+      min = Math.min(min, t);
+      max = Math.max(max, t + Math.max(p.duration_ms ?? 0, 0));
+    }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) return { start: 0, span: 0 };
+    return { start: min, span: Math.max(max - min, 1) };
+  }, [filtered]);
+
+  const stats = useMemo(() => {
+    let errors = 0;
+    let bytes = 0;
+    let durations = 0;
+    let durCount = 0;
+    let slowest = 0;
+    for (const p of filtered) {
+      if (p.error != null || (p.status ?? 0) >= 400) errors += 1;
+      bytes += p.body_bytes;
+      if (p.duration_ms != null) {
+        durations += p.duration_ms;
+        durCount += 1;
+        slowest = Math.max(slowest, p.duration_ms);
+      }
+    }
+    return {
+      total: filtered.length,
+      errors,
+      bytes,
+      avg: durCount > 0 ? durations / durCount : null,
+      slowest: durCount > 0 ? slowest : null,
+    };
+  }, [filtered]);
+
+  // ---- actions ----
 
   const patch = async (p: Record<string, unknown>) => {
     if (!profileId) return;
@@ -306,8 +296,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     try {
       const s = await packetConfigure(profileId, p as never);
       setStatus(s);
-      // config change may re-spawn worker; refresh list to match filter state
-      if (s.config.enabled) await refreshList(profileId);
+      if (s.config.enabled) await refreshList(profileId, activeQueryRef.current);
       setError("");
     } catch (e) {
       setError(String(e));
@@ -322,6 +311,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     try {
       await packetClear(profileId);
       setPackets([]);
+      setSelected(null);
       setError("");
     } catch (e) {
       setError(String(e));
@@ -334,23 +324,26 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     if (!profileId) return;
     setBusy(true);
     try {
-      const har = await packetExportHar(profileId);
       const stamp = new Date()
         .toISOString()
         .replace(/[-:T]/g, "")
         .replace(/\.\d{3}/, "")
         .replace("Z", "");
-      const blob = new Blob([har], { type: "application/json;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `packets-${profileId}-${stamp}.har`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      toast.ok(`已导出 ${status?.count ?? 0} 条请求（HAR 1.2）`);
+      // Native save dialog + Rust-side write: blob anchor downloads are
+      // silently dropped by the Tauri WebView, so the old browser-style
+      // export never produced a file.
+      const path = await saveDialog({
+        defaultPath: `packets-${profileId}-${stamp}.har`,
+        filters: [{ name: "HAR 1.2", extensions: ["har"] }],
+      });
+      if (typeof path !== "string") return; // cancelled
+      const bytes = await packetExportHarToFile(profileId, path);
+      toast.ok(`已导出 ${stats.total} 条请求（HAR 1.2，${bytes} 字节）`);
       setError("");
+      const dir = path.replace(/[/\\][^/\\]*$/, "");
+      try {
+        await openPath(dir);
+      } catch {}
     } catch (e) {
       toast.err(`导出失败: ${String(e)}`);
       setError(String(e));
@@ -361,34 +354,57 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
 
   const openDetail = async (id: string) => {
     if (!profileId) return;
+    setDetailTab("overview");
     try {
       const rec = await packetGet(profileId, id);
-      setDetail(rec);
+      setSelected(rec);
       setError("");
     } catch (e) {
       setError(String(e));
     }
   };
 
+  const saveAsTemplate = async () => {
+    if (!profileId || !selected) return;
+    setSavingTemplate(true);
+    try {
+      const t = await replayImportFromPacket(profileId, selected.id, "");
+      toast.ok(`已存为协议模板：${t.name}`);
+    } catch (e) {
+      toast.err(`存为模板失败: ${String(e)}`);
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  const openAi = () => {
+    if (!selected) {
+      toast.err("先选中一条请求，再做 AI 分析");
+      return;
+    }
+    setDetailTab("ai");
+  };
+
+  const showDetail = !embedded || selected != null;
+  const filteredOut = packets.length - filtered.length;
+
   return (
     <div className={embedded ? "flex min-h-0 flex-col gap-3 p-3" : undefined}>
-      <PacketDetail record={detail} profileId={profileId} onClose={() => setDetail(null)} />
-
       {!embedded && (
         <div className="mb-3.5 flex items-end justify-between gap-4">
           <div>
             <h2 className="m-0 text-title-h6 text-text-strong-950">抓包面板（只读 Network 域）</h2>
             <p className="m-0 mt-1 text-paragraph-xs text-text-soft-400">
               只读采集环境的 HTTP 请求/响应，不暂停、不改写流量，与网络拦截规则完全共存。
-              数据保存在后端内存（默认 500 条）；抓包结果也可通过本地 API / MCP 消费。
+              抓包结果也可通过本地 API / MCP 消费。
             </p>
           </div>
         </div>
       )}
 
-      {/* ---- target + filters: one control strip ---- */}
-      <div className="flex shrink-0 flex-wrap items-end gap-2.5">
-        <div className="min-w-56 flex-1">
+      {/* ---- toolbar ---- */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="w-52">
           <Select
             label="选择环境"
             size="small"
@@ -397,47 +413,49 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
             value={profileId}
             onChange={(v) => {
               setProfileId(v);
+              setSelected(null);
               void refreshAll(v);
             }}
             placeholder="选择一个环境"
-            options={profiles.map((p) => ({ label: p.name, value: p.id }))}
-          />
-        </div>
-        <div className="w-32">
-          <Select
-            label="方法"
-            size="small"
-            isSearchable={false}
-            value={methodFilter}
-            onChange={(v) => {
-              setMethodFilter(v || "");
-            }}
-            placeholder="全部"
-            options={["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].map((m) => ({
-              label: m,
-              value: m,
-            }))}
+            options={profiles}
           />
         </div>
         <Input
           inputSize="small"
-          wrapperClassName="w-52"
-          placeholder="URL 关键字过滤…"
-          value={urlFilter}
-          onChange={(e) => setUrlFilter(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && profileId) void refreshList(profileId);
-          }}
+          wrapperClassName="min-w-48 flex-1"
+          placeholder="搜索：status:>=400 domain:x body:签名 或直接输入关键字"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
         />
-        <Button
-          variant="primary"
-          mode="stroke"
-          size="small"
-          leftIcon={<SearchIcon className="size-4" />}
-          onClick={() => profileId && void refreshList(profileId)}
-          disabled={!profileId}
-        >
-          应用过滤
+        <div className="w-28">
+          <Select
+            size="small"
+            isSearchable={false}
+            value={methodFilter}
+            onChange={setMethodFilter}
+            options={METHOD_OPTIONS}
+          />
+        </div>
+        <div className="w-28">
+          <Select size="small" isSearchable={false} value={typeFilter} onChange={setTypeFilter} options={TYPE_OPTIONS} />
+        </div>
+        <div className="flex items-center gap-1 rounded-lg bg-bg-weak-50 p-0.5">
+          {STATUS_CHIPS.map((c) => (
+            <button
+              key={c.id}
+              onClick={() => setStatusKind(c.id)}
+              className={`shrink-0 rounded-[6px] border-0 px-2 py-1 text-label-xs transition-colors ${
+                statusKind === c.id
+                  ? "bg-bg-white-0 text-text-strong-950 shadow-xs"
+                  : "bg-transparent text-text-soft-400 hover:text-text-sub-600"
+              }`}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+        <Button variant="neutral" mode="stroke" size="small" onClick={() => setShowWaterfall((v) => !v)}>
+          {showWaterfall ? "隐藏瀑布" : "显示瀑布"}
         </Button>
         <Button
           variant="neutral"
@@ -449,7 +467,63 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
         >
           刷新
         </Button>
+        <span className="hidden h-5 w-px bg-stroke-soft-200 sm:block" />
+        <Button variant="neutral" mode="stroke" size="small" onClick={() => setShowSettings(true)}>
+          设置
+        </Button>
+        <Button
+          variant={showBreakpoints ? "primary" : "neutral"}
+          mode={showBreakpoints ? "filled" : "stroke"}
+          size="small"
+          leftIcon={<PauseIcon className="size-4" />}
+          disabled={!profileId}
+          onClick={() => setShowBreakpoints(true)}
+        >
+          断点
+        </Button>
+        <Button
+          variant="neutral"
+          mode="stroke"
+          size="small"
+          leftIcon={<FolderIcon className="size-4" />}
+          disabled={!profileId}
+          onClick={() => setShowArchive(true)}
+        >
+          导入 / 归档
+        </Button>
+        <div className="flex shrink-0 items-center overflow-hidden rounded-lg ring-1 ring-inset ring-stroke-soft-200">
+          {([["list", "列表"], ["group", "域名"], ["timeline", "时间轴"]] as const).map(([m, label]) => (
+            <button
+              key={m}
+              className={`cursor-pointer border-0 px-2.5 py-1.5 text-[11px] transition-colors ${
+                viewMode === m
+                  ? "bg-primary-alpha-10 font-medium text-primary-base"
+                  : "bg-bg-white-0 text-text-sub-600"
+              }`}
+              onClick={() => setViewMode(m)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <Button variant="primary" mode="filled" size="small" onClick={openAi} disabled={!selected}>
+          AI 分析
+        </Button>
       </div>
+
+      {parsed.chips.length > 0 && (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {parsed.chips.map((c) => (
+            <span
+              key={c.key}
+              className="rounded-[4px] bg-primary-alpha-10 px-1.5 py-px text-[10.5px] text-primary-base ring-1 ring-inset ring-primary-alpha-24"
+            >
+              {c.label}
+            </span>
+          ))}
+          <span className="text-[10.5px] text-text-soft-400">过滤生效中，实时追加暂停；清空搜索框恢复</span>
+        </div>
+      )}
 
       {error && (
         <div className="shrink-0">
@@ -463,172 +537,193 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
         </div>
       ) : (
         <>
-          {/* ---- capture controls ---- */}
-          <section className="shrink-0 rounded-xl bg-bg-white-0 shadow-xs ring-1 ring-inset ring-stroke-soft-200">
-            <div className="flex flex-wrap items-center gap-x-5 gap-y-2.5 px-4 py-3">
-              {/* live state, left */}
-              <div className="flex items-center gap-2">
-                <span className="flex items-center gap-1.5 text-label-xs font-medium text-text-strong-950">
-                  <span
-                    className={`size-1.5 rounded-full ${
-                      cfg?.enabled
-                        ? "animate-pulse bg-success-base"
-                        : "bg-text-soft-300"
-                    }`}
-                  />
-                  采集
-                </span>
-                <span
-                  className={`rounded-4 px-1.5 py-px font-mono text-[10.5px] ring-1 ring-inset ${
-                    status?.worker_alive
-                      ? "bg-success-alpha-10 text-success-base ring-success-alpha-24"
-                      : "bg-bg-weak-50 text-text-soft-400 ring-stroke-soft-200"
-                  }`}
-                >
-                  {status?.worker_alive ? "运行中" : "未运行"}
-                </span>
-                <span className="rounded-4 bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">
-                  {status?.count ?? 0} 条
-                </span>
-              </div>
-
-              <span className="hidden h-5 w-px bg-stroke-soft-200 sm:block" />
-
-              {/* config switches, middle */}
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-2.5">
-                <Switch
-                  label="抓包开关"
-                  checked={cfg?.enabled ?? false}
-                  disabled={busy}
-                  onChange={(v) => void patch({ enabled: v })}
+          {/* ---- list + detail ---- */}
+          <div className={embedded ? "flex min-h-0 flex-1 flex-col gap-3" : "flex min-h-0 gap-3"}>
+            <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg-white-0 shadow-xs ring-1 ring-inset ring-stroke-soft-200">
+              {viewMode === "list" ? (
+                <PacketList
+                  rows={filtered}
+                  selectedId={selected?.id ?? null}
+                  onSelect={(id) => void openDetail(id)}
+                  windowStart={waterfallWindow.start}
+                  windowSpan={waterfallWindow.span}
+                  showWaterfall={showWaterfall}
+                  emptyHint={
+                    cfg?.enabled
+                      ? "还没有抓包记录。确保环境已启动并访问过网页；新请求会自动出现（可关闭自动刷新）。"
+                      : "抓包开关已关闭，打开后才会开始采集。"
+                  }
                 />
-                <Switch
-                  label="响应体"
-                  checked={cfg?.body_capture ?? false}
-                  disabled={busy}
-                  onChange={(v) => void patch({ body_capture: v })}
-                />
-                <Switch
-                  label="落盘 JSONL"
-                  checked={cfg?.persist ?? false}
-                  disabled={busy}
-                  onChange={(v) => void patch({ persist: v })}
-                />
-                <Switch
-                  label="敏感头脱敏"
-                  checked={cfg?.redact_sensitive ?? true}
-                  disabled={busy}
-                  onChange={(v) => void patch({ redact_sensitive: v })}
-                />
-                <Switch
-                  label="自动刷新"
-                  checked={autoRefresh}
-                  onChange={setAutoRefresh}
-                />
-              </div>
-
-              {/* data actions, right */}
-              <div className="ml-auto flex items-center gap-1.5">
-                <Button
-                  variant="neutral"
-                  mode="stroke"
-                  size="2xsmall"
-                  leftIcon={<DownloadIcon className="size-3.5" />}
-                  onClick={() => void exportHar()}
-                  isLoading={busy}
-                  disabled={(status?.count ?? 0) === 0}
-                >
-                  导出 HAR
-                </Button>
-                <Button
-                  variant="error"
-                  mode="ghost"
-                  size="2xsmall"
-                  leftIcon={<DeleteIcon className="size-3.5" />}
-                  onClick={() => void clear()}
-                  isLoading={busy}
-                  disabled={(status?.count ?? 0) === 0}
-                >
-                  清空
-                </Button>
-              </div>
-            </div>
-
-            <details className="group border-t border-stroke-soft-200">
-              <summary className="flex cursor-pointer list-none items-center gap-1.5 px-4 py-2 text-paragraph-xs text-text-soft-400 transition-colors hover:text-text-sub-600">
-                <InfoIcon className="size-3.5 shrink-0 text-icon-soft-400" />
-                采集说明
-                <ChevronDownIcon className="size-3 transition-transform group-open:rotate-180" />
-              </summary>
-              <p className="m-0 px-4 pb-3 pl-9 text-paragraph-xs leading-relaxed text-text-soft-400">
-                抓包需要在环境启动（CDP 已连接）后生效；自动覆盖该环境已打开的所有窗口与后续新开的 Tab（按 TargetId 区分来源）。
-                开启「落盘 JSONL」后每条完成的请求会追加到 {`<数据目录>/packets/<profile_id>.jsonl`}。
-                「敏感头脱敏」开启后 Cookie / Authorization / Set-Cookie / token 等只保留前后 4 位，默认开启。
-              </p>
-            </details>
-          </section>
-
-          {/* ---- packet list ---- */}
-          <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg-white-0 shadow-xs ring-1 ring-inset ring-stroke-soft-200">
-            {/* column header — the rows are a table, so say what the columns are */}
-            {packets.length > 0 && (
-              <div className="flex shrink-0 items-center gap-3 border-b border-stroke-soft-200 bg-bg-weak-50/60 px-4 py-2 text-[10.5px] uppercase tracking-wide text-text-soft-400">
-                <span className="w-11 shrink-0 text-center">方法</span>
-                <span className="w-11 shrink-0 text-center">状态</span>
-                <span className="hidden shrink-0 sm:inline">类型</span>
-                <span className="min-w-0 flex-1">URL</span>
-                <span className="hidden w-32 shrink-0 xl:inline">来源</span>
-                <span className="hidden shrink-0 text-right md:inline">大小</span>
-                <span className="shrink-0">时间</span>
-              </div>
-            )}
-            {packets.length === 0 ? (
-              <div className="grid flex-1 place-items-center px-8 py-12 text-center text-paragraph-xs text-text-soft-400">
-                {cfg?.enabled
-                  ? "还没有抓包记录。确保环境已启动并访问过网页；列表每 3 秒自动刷新（可关）。"
-                  : "抓包开关已关闭，打开后才会开始采集。"}
-              </div>
-            ) : (
-              <div className="min-h-0 flex-1 overflow-y-auto">
-                <div className="flex flex-col divide-y divide-stroke-soft-200">
-                  {packets.map((p) => (
-                    <button
-                      key={p.id}
-                      className="group flex cursor-pointer items-center gap-3 border-0 bg-transparent px-4 py-2.5 text-left transition-colors hover:bg-bg-weak-50/70"
-                      onClick={() => void openDetail(p.id)}
-                    >
-                      <span className={`w-11 shrink-0 rounded-4 px-1.5 py-px text-center font-mono text-[10.5px] font-medium ring-1 ring-inset ${methodColor(p.method)}`}>
-                        {p.method.slice(0, 4)}
-                      </span>
-                      <span className={`w-11 shrink-0 rounded-4 px-1.5 py-px text-center font-mono text-[10.5px] font-medium ring-1 ring-inset ${statusColor(p.status)}`}>
-                        {p.status ?? "—"}
-                      </span>
-                      <span className={`hidden shrink-0 rounded-4 px-1.5 py-px text-[10.5px] font-medium ring-1 ring-inset sm:inline ${typeColor(p.type)}`}>
-                        {p.type}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate font-mono text-label-xs text-text-strong-950" title={p.url}>
-                        {p.url}
-                      </span>
-                      <span
-                        className="hidden w-32 shrink-0 truncate text-[10.5px] text-text-soft-400 xl:inline"
-                        title={p.target_title ?? p.target_id ?? undefined}
-                      >
-                        {p.target_title || (p.target_id ? `tab:${p.target_id.slice(0, 8)}` : "")}
-                      </span>
-                      <span className="hidden shrink-0 text-right text-[10.5px] tabular-nums text-text-soft-400 md:inline">
-                        {p.has_body ? fmtBytes(p.body_bytes) : ""}
-                      </span>
-                      <span className="shrink-0 text-[10.5px] tabular-nums text-text-soft-400">{fmtTime(p.ts)}</span>
-                      <span className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100">
-                        <RecordIcon className="size-3.5 text-icon-soft-400" />
-                      </span>
-                    </button>
-                  ))}
+              ) : (
+                <div className="min-h-0 flex-1 overflow-y-auto p-2">
+                  {viewMode === "group" ? (
+                    <PacketGroupedList
+                      rows={filtered}
+                      selectedId={selected?.id ?? null}
+                      onOpen={(p) => void openDetail(p.id)}
+                    />
+                  ) : (
+                    <PacketTimeline
+                      rows={filtered}
+                      selectedId={selected?.id ?? null}
+                      onOpen={(p) => void openDetail(p.id)}
+                    />
+                  )}
                 </div>
-              </div>
+              )}
+            </section>
+
+            {showDetail && (
+              <section
+                className={`flex min-h-0 flex-col overflow-hidden rounded-xl bg-bg-white-0 shadow-xs ring-1 ring-inset ring-stroke-soft-200 ${
+                  embedded ? "h-72 shrink-0" : "w-[340px] shrink-0"
+                }`}
+              >
+                <PacketDetailPanel
+                  profileId={profileId}
+                  record={selected}
+                  tab={detailTab}
+                  onTab={setDetailTab}
+                  onClose={() => setSelected(null)}
+                  onSaveTemplate={() => void saveAsTemplate()}
+                  savingTemplate={savingTemplate}
+                  onCompose={() => setComposing(true)}
+                  aiSlot={<PacketAiPanel profileId={profileId} record={selected} />}
+                />
+              </section>
             )}
-          </section>
+          </div>
+
+          {/* ---- status bar ---- */}
+          <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 rounded-xl bg-bg-weak-50 px-4 py-2 text-[11px] text-text-sub-600">
+            <span className="flex items-center gap-1.5">
+              <span
+                className={`size-1.5 rounded-full ${
+                  cfg?.enabled && status?.worker_alive ? "animate-pulse bg-success-base" : "bg-text-soft-300"
+                }`}
+              />
+              {cfg?.enabled && status?.worker_alive ? "采集中" : "未运行"}
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span
+                className={`size-1.5 rounded-full ${
+                  streamStatus === "live"
+                    ? "bg-primary-base"
+                    : streamStatus === "connecting"
+                      ? "animate-pulse bg-warning-base"
+                      : "bg-text-soft-300"
+                }`}
+              />
+              {streamStatus === "live" ? "实时流" : streamStatus === "connecting" ? "连接中" : "轮询"}
+            </span>
+            <span>{stats.total} 条</span>
+            {stats.errors > 0 && <span className="text-error-base">{stats.errors} 个错误</span>}
+            <span>{fmtBytes(stats.bytes)}</span>
+            <span>平均 {fmtMs(stats.avg)}</span>
+            <span>最慢 {fmtMs(stats.slowest)}</span>
+            {filteredOut > 0 && <span className="ml-auto text-text-soft-400">已过滤 {filteredOut} 条</span>}
+          </div>
         </>
+      )}
+
+      {/* ---- composer ---- */}
+      {composing && selected && profileId && (
+        <PacketComposer profileId={profileId} record={selected} onClose={() => setComposing(false)} />
+      )}
+
+      {/* ---- breakpoints / import-archive ---- */}
+      {showBreakpoints && profileId && <BreakpointsDialog profileId={profileId} onClose={() => setShowBreakpoints(false)} />}
+      {showArchive && profileId && (
+        <ArchiveDialog
+          profileId={profileId}
+          onClose={() => setShowArchive(false)}
+          onLoaded={() => {
+            void refreshList(profileId, activeQueryRef.current);
+          }}
+        />
+      )}
+
+      {/* ---- settings dialog ---- */}
+      {showSettings && (
+        <DialogModal
+          open
+          onClose={() => setShowSettings(false)}
+          title="采集设置"
+          maxWidthClassName="max-w-md"
+          showClose
+          footer={
+            <div className="flex w-full items-center gap-2">
+              <span className="mr-auto text-label-xs text-text-soft-400">设置仅保存在内存中，重启后恢复默认</span>
+              <Button variant="neutral" mode="stroke" size="small" onClick={() => setShowSettings(false)}>
+                关闭
+              </Button>
+            </div>
+          }
+        >
+          <div className="flex flex-col gap-4">
+            <Switch
+              label="抓包开关"
+              checked={cfg?.enabled ?? false}
+              disabled={busy}
+              onChange={(v) => void patch({ enabled: v })}
+            />
+            <div className="w-32">
+              <Select
+                label="缓冲上限"
+                size="small"
+                isSearchable={false}
+                value={String(cfg?.buffer_size ?? 0)}
+                onChange={(v) => void patch({ buffer_size: Number(v) || 0 })}
+                options={BUFFER_OPTIONS}
+              />
+            </div>
+            <Switch
+              label="响应体"
+              checked={cfg?.body_capture ?? false}
+              disabled={busy}
+              onChange={(v) => void patch({ body_capture: v })}
+            />
+            <Switch
+              label="落盘 JSONL"
+              checked={cfg?.persist ?? false}
+              disabled={busy}
+              onChange={(v) => void patch({ persist: v })}
+            />
+            <Switch
+              label="敏感头脱敏"
+              checked={cfg?.redact_sensitive ?? true}
+              disabled={busy}
+              onChange={(v) => void patch({ redact_sensitive: v })}
+            />
+            <Switch label="自动刷新" checked={autoRefresh} onChange={setAutoRefresh} />
+            <div className="flex items-center gap-1.5 border-t border-stroke-soft-200 pt-3">
+              <Button
+                variant="neutral"
+                mode="stroke"
+                size="small"
+                leftIcon={<DownloadIcon className="size-3.5" />}
+                onClick={() => void exportHar()}
+                disabled={stats.total === 0}
+              >
+                导出 HAR
+              </Button>
+              <Button
+                variant="error"
+                mode="ghost"
+                size="small"
+                leftIcon={<DeleteIcon className="size-3.5" />}
+                onClick={() => void clear()}
+                disabled={packets.length === 0}
+              >
+                清空
+              </Button>
+            </div>
+            <p className="m-0 text-[10.5px] leading-relaxed text-text-soft-400">
+              抓包在环境启动（CDP 已连接）后生效，自动覆盖该环境所有窗口与后续新开的 Tab。
+              开启「落盘 JSONL」后每条完成的请求会追加到 {`<数据目录>/packets/<profile_id>.jsonl`}。
+            </p>
+          </div>
+        </DialogModal>
       )}
     </div>
   );

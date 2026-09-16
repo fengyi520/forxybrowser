@@ -60,8 +60,37 @@ struct Attached {
     next_id: u64,
 }
 
+/// Per-profile page target chosen via `switch_tab`. `attach` prefers this
+/// over "the first page target" (Chromium orders targets by creation), so
+/// page tools after a switch actually talk to the chosen tab instead of the
+/// original one.
+static SELECTED_TARGET: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn selected_target(profile_id: &str) -> Option<String> {
+    SELECTED_TARGET
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(profile_id)
+        .cloned()
+}
+
+fn remember_target(profile_id: &str, target_id: &str) {
+    SELECTED_TARGET
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(profile_id.to_string(), target_id.to_string());
+}
+
+fn forget_target(profile_id: &str, target_id: &str) {
+    let mut g = SELECTED_TARGET.lock().unwrap_or_else(|p| p.into_inner());
+    if g.get(profile_id).map(|v| v.as_str()) == Some(target_id) {
+        g.remove(profile_id);
+    }
+}
+
 /// Connect to the profile's browser endpoint and attach (flattened) to the
-/// first page target.
+/// remembered or first page target.
 async fn attach(profile_id: &str) -> Result<Attached> {
     let cdp = Tracker::shared()
         .cdp(profile_id)
@@ -71,18 +100,28 @@ async fn attach(profile_id: &str) -> Result<Attached> {
         .context("connect to browser CDP")?;
     let mut st = Attached { ws, session: String::new(), next_id: 1 };
 
-    // List targets and attach to the first normal page.
+    // List targets and attach to the remembered (or first) normal page.
     let targets = raw_call(&mut st, None, "Target.getTargets", json!({})).await?;
-    let target_id = targets
+    let pages: Vec<String> = targets
         .pointer("/result/targetInfos")
         .and_then(|v| v.as_array())
-        .and_then(|list| {
+        .map(|list| {
             list.iter()
-                .find(|t| t.get("type").and_then(|x| x.as_str()) == Some("page"))
-                .and_then(|t| t.get("targetId").and_then(|x| x.as_str()))
-                .map(|s| s.to_string())
+                .filter(|t| t.get("type").and_then(|x| x.as_str()) == Some("page"))
+                .filter_map(|t| t.get("targetId").and_then(|x| x.as_str()).map(String::from))
+                .collect()
         })
         .ok_or_else(|| anyhow!("no page target found"))?;
+    if pages.is_empty() {
+        return Err(anyhow!("no page target found"));
+    }
+    // Prefer the tab chosen by switch_tab; fall back to the first page when
+    // it was closed and the stale entry was never cleaned up.
+    let remembered = selected_target(profile_id);
+    let target_id = match remembered {
+        Some(id) if pages.iter().any(|p| *p == id) => id,
+        _ => pages[0].clone(),
+    };
 
     let attached = raw_call(
         &mut st,
@@ -704,7 +743,8 @@ async fn attach_target(profile_id: &str, target_id: &str) -> Result<Attached> {
     Ok(st)
 }
 
-/// Activate (focus) a tab by target id — the target that page tools attach to.
+/// Activate (focus) a tab by target id and remember it — the target that
+/// page tools attach to from now on (until another switch or tab close).
 pub async fn switch_tab(profile_id: &str, target_id: &str) -> Result<Value> {
     let res = browser_call(
         profile_id,
@@ -715,8 +755,10 @@ pub async fn switch_tab(profile_id: &str, target_id: &str) -> Result<Value> {
     if let Some(err) = res.get("error") {
         return Err(anyhow!("switch_tab: {err}"));
     }
-    // Re-attach so subsequent page tools talk to this tab.
-    let _ = attach_target(profile_id, target_id).await?;
+    // Validate the target is really attachable, then remember it so
+    // subsequent attach() calls pick this tab.
+    attach_target(profile_id, target_id).await?;
+    remember_target(profile_id, target_id);
     Ok(json!({ "switched": true, "target_id": target_id }))
 }
 
@@ -731,6 +773,7 @@ pub async fn close_tab(profile_id: &str, target_id: &str) -> Result<Value> {
     if res.pointer("/result/success").and_then(|v| v.as_bool()) == Some(false) {
         return Err(anyhow!("close_tab failed for target {target_id}"));
     }
+    forget_target(profile_id, target_id);
     list_tabs(profile_id).await
 }
 
