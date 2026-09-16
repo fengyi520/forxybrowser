@@ -21,6 +21,8 @@ export type PacketSummary = {
   duration_ms?: number | null;
   /** Chromium-reported protocol: "http/1.1" | "h2" | "h3". */
   protocol?: string | null;
+  /** WebSocket / SSE 记录的连接 id（= CDP requestId，同 WsFrame.ws_id）。老数据没有。 */
+  ws_id?: string | null;
 };
 
 /** HAR-shaped phase breakdown in ms; -1 = not applicable for this request. */

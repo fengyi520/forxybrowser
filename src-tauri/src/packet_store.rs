@@ -79,6 +79,11 @@ pub struct PacketRecord {
     pub remote_ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_port: Option<i64>,
+    /// P2：WebSocket / SSE 记录的连接 id（= CDP requestId，与 `WsFrame::ws_id`
+    /// 同一套命名空间）—— 帧与握手记录据此精确归属，前端不再按 URL 猜。
+    /// 旧 JSONL / HAR 导入没有这个字段 → `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_id: Option<String>,
 }
 
 /// One row in the capture list (no body payload). Deliberately without `seq`:
@@ -102,6 +107,10 @@ pub struct PacketSummary {
     pub duration_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    /// P2：WebSocket / SSE 记录的连接 id（见 `PacketRecord::ws_id`）。有它，
+    /// 帧面板就能走 `by_ws_id` 索引精确归属，而不是按 URL 通配匹配。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ws_id: Option<String>,
 }
 
 /// Structured capture query. The console's search box and the REST query

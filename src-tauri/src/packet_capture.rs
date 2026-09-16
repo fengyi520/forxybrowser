@@ -666,6 +666,7 @@ fn har_entry_to_record(e: &Value) -> Option<PacketRecord> {
         protocol: Some("imported".into()),
         remote_ip: None,
         remote_port: None,
+        ws_id: None,
     })
 }
 
@@ -804,6 +805,7 @@ fn to_summary(r: &PacketRecord) -> PacketSummary {
         body_bytes,
         duration_ms: r.duration_ms,
         protocol: r.protocol.clone(),
+        ws_id: r.ws_id.clone(),
     }
 }
 
@@ -1910,6 +1912,11 @@ async fn finalize(
         (inf.request_headers, inf.response_headers)
     };
 
+    // P2：WebSocket / SSE 的握手记录带上连接 id —— 与 `WsFrame::ws_id` 同一套
+    // 命名空间，帧面板据此走 `by_ws_id` 索引精确归属。（要在结构体字面量之前算，
+    // `inf.r#type` 马上会被 move。）
+    let ws_id = ws_id_of(&inf.r#type, request_id);
+
     push_record(
         profile_id,
         PacketRecord {
@@ -1939,8 +1946,19 @@ async fn finalize(
             protocol: inf.protocol,
             remote_ip: inf.remote_ip,
             remote_port: inf.remote_port,
+            ws_id,
         },
     );
+}
+
+/// WebSocket / SSE 记录的连接 id。其余类型的记录没有"连接"概念 → None。
+fn ws_id_of(r#type: &str, request_id: &str) -> Option<String> {
+    let t = r#type.to_ascii_lowercase();
+    if t == "websocket" || t == "eventsource" {
+        Some(request_id.to_string())
+    } else {
+        None
+    }
 }
 
 fn cap_body(body: &str, max: usize) -> (String, bool) {

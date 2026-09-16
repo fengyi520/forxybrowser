@@ -1466,6 +1466,54 @@ fn jsonl_sink_buffers_and_flushes_on_one_handle() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// P2：WebSocket / SSE 记录在列表与详情里带 `ws_id`（与 `WsFrame::ws_id` 同一
+/// 命名空间），帧面板据此按连接精确归属；旧 JSONL 没有该字段也能照常装载
+/// （serde default → None，摘要里干脆不输出这个键）。
+#[test]
+fn packet_summary_carries_ws_id_for_socket_records() {
+    use forxybrowser_lib::packet_capture as pc;
+    use forxybrowser_lib::packet_capture::PacketQuery;
+
+    // 重指全局 data_root：必须与其他同类测试串行（见 ROOT_LOCK）。
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("ws-id");
+    set_data_root(Some(root.clone()));
+    fs::create_dir_all(root.join("packets")).unwrap();
+
+    let pid = "prof-ws-id";
+    let mut ws = pkt_value("sess-1::ws1", "wss://api.example.com/socket", "GET", Some(101), None, None);
+    ws["type"] = json!("WebSocket");
+    ws["ws_id"] = json!("ws1");
+    let http = pkt_value("sess-1::h1", "https://api.example.com/v1/x", "GET", Some(200), None, None);
+    let mut body = String::new();
+    for rec in [ws, http] {
+        body.push_str(&serde_json::to_string(&rec).unwrap());
+        body.push('\n');
+    }
+    fs::write(root.join("packets").join(format!("{pid}.jsonl")), body).unwrap();
+
+    let r = pc::load_persisted(pid, Some(10)).expect("tail load");
+    assert_eq!(r["loaded"], 2);
+    let packets = pc::list_query(pid, &PacketQuery::default())["packets"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(packets.len(), 2);
+    let ws_row = packets.iter().find(|p| p["id"] == "sess-1::ws1").expect("ws row");
+    assert_eq!(ws_row["ws_id"], "ws1", "握手记录必须带连接 id");
+    assert_eq!(ws_row["type"], "WebSocket");
+    let http_row = packets.iter().find(|p| p["id"] == "sess-1::h1").expect("http row");
+    assert!(
+        http_row.get("ws_id").is_none(),
+        "普通请求不输出 ws_id（skip_serializing_if）"
+    );
+    // 详情同源：get() 里也带 ws_id，前端详情面板可以直接用
+    assert_eq!(pc::get(pid, "sess-1::ws1").unwrap()["ws_id"], "ws1");
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// 历史装载：只从 JSONL **尾部**读 N 条（不整文件读入），读回来与实时抓包共用
 /// 同一份索引，因此搜索 / get / status 一视同仁。
 #[test]

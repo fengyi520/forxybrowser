@@ -52,9 +52,12 @@ export function PacketFramesPanel({ profileId, record }: { profileId: string; re
       if (!profileId || !record) return;
       setLoading(true);
       try {
+        // P2：握手记录带 ws_id 时按连接精确查（走后端 by_ws_id 索引）；
+        // 老数据（历史 JSONL / 导入）没有 ws_id，退回按 URL 通配匹配。
         const r = await packetFrames(profileId, {
           limit: FRAME_PAGE,
           url: record.url,
+          ...(record.ws_id ? { ws_id: record.ws_id } : {}),
           ...(before != null ? { before_seq: before } : {}),
         });
         const rows = r.frames ?? [];
