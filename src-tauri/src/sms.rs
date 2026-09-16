@@ -93,7 +93,7 @@ impl SmsStore {
         if body.trim().is_empty() {
             return Ok(SmsStore::default());
         }
-        let mut s: SmsStore = serde_json::from_str(&body).unwrap_or_default();
+        let mut s: SmsStore = store::parse_json_or_backup(&p, &body)?;
         Self::mark_expired_if_needed(&mut s.orders);
         s.orders.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(s)
@@ -187,10 +187,11 @@ pub fn settings_get() -> Result<settings::SmsPrefs> {
 }
 
 pub fn settings_set(prefs: settings::SmsPrefs) -> Result<settings::SmsPrefs> {
-    let mut s = settings::load()?;
     let normalized = normalize_prefs(prefs);
-    s.sms_prefs = Some(normalized.clone());
-    settings::save(&s)?;
+    settings::update(|s| {
+        s.sms_prefs = Some(normalized.clone());
+        Ok(())
+    })?;
     Ok(normalized)
 }
 
@@ -418,6 +419,58 @@ fn parse_countries_payload(v: &Value) -> Vec<SmsCountry> {
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
+}
+
+/// Normalised product descriptor for the rent form (guest products endpoint).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmsProduct {
+    /// Provider product slug ("instagram", "telegram", ...).
+    pub name: String,
+    /// Category as reported by the provider ("activation" today).
+    pub category: String,
+    /// Stock available at the queried operator, when reported.
+    pub qty: Option<i64>,
+    /// Indicative price for the queried operator, when reported.
+    pub price: Option<f64>,
+}
+
+/// Parse the live `guest/products` payload: `{product: {Category, Qty, Price}}`.
+/// Accepts the lowercase/legacy aliases too, mirroring `op_price`. Pure for tests.
+fn parse_products_payload(v: &Value) -> Vec<SmsProduct> {
+    let mut out: Vec<SmsProduct> = Vec::new();
+    if let Some(obj) = v.as_object() {
+        for (name, info) in obj {
+            let field = |keys: &[&str]| keys.iter().find_map(|k| info.get(*k));
+            out.push(SmsProduct {
+                name: name.clone(),
+                category: field(&["Category", "category"])
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                qty: field(&["Qty", "qty", "count"]).and_then(|x| x.as_i64()),
+                price: field(&["Price", "price", "cost"]).and_then(|x| x.as_f64()),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// GET /v1/guest/products/{country}/{operator} — the real service catalogue for
+/// one country (`instagram`, `telegram`, ...), unlike `guest/countries`, whose
+/// per-country keys are activation *types* (`virtual21`) rather than services.
+/// Guest endpoint: works without a key. `operator` defaults to `any`.
+pub async fn products(country: &str, operator: &str) -> Result<Vec<SmsProduct>> {
+    let p = prefs()?;
+    let key = if p.api_key.trim().is_empty() {
+        String::new() // guest endpoint works without auth
+    } else {
+        p.api_key.trim().to_string()
+    };
+    let op = if operator.trim().is_empty() { "any" } else { operator.trim() };
+    let path = format!("guest/products/{}/{}", enc(country), enc(op));
+    let v = api_get(&path, &key, &p.base_url).await?;
+    Ok(parse_products_payload(&v))
 }
 
 /// GET /v1/user/buy/activation/{country}/{operator}/{product} — rent a number.
@@ -682,6 +735,31 @@ mod tests {
         assert_eq!(list[0].products, vec!["instagram".to_string(), "virtual21".to_string()]);
         assert_eq!(list[1].name, "albania"); // text_en missing -> slug fallback
         assert_eq!(list[1].products, vec!["whatsapp".to_string()]);
+    }
+
+    #[test]
+    fn parses_products_shape() {
+        // Live guest/products shape: {product: {Category, Qty, Price}}.
+        let v = json!({
+            "instagram": {"Category": "activation", "Qty": 1373121, "Price": 0.06},
+            "telegram": {"Category": "activation", "Qty": 1134556, "Price": 0.32},
+            "legacy": {"category": "activation", "count": 3, "cost": 1.5}
+        });
+        let list = parse_products_payload(&v);
+        // Sorted by name: instagram, legacy, telegram.
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].name, "instagram");
+        assert_eq!(list[0].category, "activation");
+        assert_eq!(list[0].qty, Some(1373121));
+        assert_eq!(list[0].price, Some(0.06));
+        assert_eq!(list[1].name, "legacy");
+        assert_eq!(list[1].qty, Some(3));
+        assert_eq!(list[1].price, Some(1.5));
+        assert_eq!(list[2].name, "telegram");
+
+        // Empty / non-object payload -> empty list, never a panic.
+        assert!(parse_products_payload(&json!({})).is_empty());
+        assert!(parse_products_payload(&Value::Null).is_empty());
     }
 
     #[test]

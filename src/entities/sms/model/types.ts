@@ -58,7 +58,8 @@ export type SmsProfile = {
   rating: number | null;
 };
 
-/** Country descriptor for the rent form (guest countries endpoint). */
+/// 注意：这里的 `products` 是提供方的**激活类型**（`virtual21` / `virtual34` …），
+/// 不是 instagram / telegram 这类服务名。服务名请用 `smsProducts()` 取。
 export type SmsCountry = {
   /** Lowercase provider slug ("afghanistan"). */
   slug: string;
@@ -66,8 +67,20 @@ export type SmsCountry = {
   name: string;
   /** Dialing prefix ("+93") when known. */
   prefix: string;
-  /** Available products for this country ("instagram", "virtual21", ...). */
+  /** Activation types for this country ("virtual21", "virtual34", ...). */
   products: string[];
+};
+
+/** Rentable service for one country (guest products endpoint). */
+export type SmsProduct = {
+  /** Provider product slug ("instagram", "telegram", ...). */
+  name: string;
+  /** Category as reported by the provider ("activation" today). */
+  category: string;
+  /** Stock available at the queried operator, when reported. */
+  qty: number | null;
+  /** Indicative price for the queried operator, when reported. */
+  price: number | null;
 };
 
 /** Normalised price list: `GET /v1/visa/get/prices` → country × product → operators. */
