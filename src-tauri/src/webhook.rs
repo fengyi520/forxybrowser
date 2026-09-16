@@ -235,6 +235,9 @@ pub fn fire(event: &str, details: Value) {
     };
     let timeout_ms = cfg.timeout_ms.max(500);
     let event = event.to_string();
+    // Endpoints embed secrets in the path (e.g. Server酱 SendKey inside
+    // `https://sctapi.ftqq.com/<key>.send`) — log the host only.
+    let logged_dest = redact_url(&url);
 
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
@@ -255,18 +258,29 @@ pub fn fire(event: &str, details: Value) {
             match req.body(body.clone()).send().await {
                 Ok(r) if r.status().is_success() => {
                     if attempt > 0 {
-                        eprintln!("[webhook] {event} -> {url} ok on retry");
+                        eprintln!("[webhook] {event} -> {logged_dest} ok on retry");
                     }
                     return;
                 }
-                Ok(r) => eprintln!("[webhook] {event} -> {url} HTTP {}", r.status()),
-                Err(e) => eprintln!("[webhook] {event} -> {url} failed: {e}"),
+                Ok(r) => eprintln!("[webhook] {event} -> {logged_dest} HTTP {}", r.status()),
+                Err(e) => eprintln!("[webhook] {event} -> {logged_dest} failed: {e}"),
             }
             if attempt == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
             }
         }
     });
+}
+
+/// Host-only form of a URL for logs.
+fn redact_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => match rest.split(['/', '?']).next() {
+            Some(host) if !host.is_empty() => format!("{scheme}://{host}/…"),
+            _ => "<redacted>".into(),
+        },
+        None => "<redacted>".into(),
+    }
 }
 
 /// Send a real POST with the given config right now and report the outcome —

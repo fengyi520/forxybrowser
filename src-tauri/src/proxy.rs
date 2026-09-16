@@ -85,7 +85,7 @@ pub fn load() -> Result<ProxyStore> {
         return Ok(ProxyStore::default());
     }
     let body = vault::read_text(&path).or_else(|_| fs::read_to_string(&path)).unwrap_or_default();
-    Ok(serde_json::from_str(&body).unwrap_or_default())
+    store::parse_json_or_backup(&path, &body)
 }
 
 fn save(s: &ProxyStore) -> Result<()> {
@@ -173,7 +173,14 @@ pub async fn probe(entry: &ProxyEntry) -> Result<u128> {
                 anyhow::bail!("no acceptable auth method");
             }
             if auth_method == 0x02 {
-                // RFC 1929 user/pass sub-negotiation
+                // RFC 1929 user/pass sub-negotiation; both fields are
+                // length-prefixed with one byte, so longer credentials would
+                // wrap and silently fail auth.
+                for (name, v) in [("username", &entry.username), ("password", &entry.password)] {
+                    if v.len() > 255 {
+                        anyhow::bail!("proxy {name} is {} bytes — SOCKS5 allows at most 255", v.len());
+                    }
+                }
                 let mut buf = vec![0x01u8];
                 buf.push(entry.username.len() as u8);
                 buf.extend_from_slice(entry.username.as_bytes());
@@ -240,7 +247,7 @@ pub fn parse_single(line: &str) -> Option<ProxyEntry> {
 
 pub fn parse_bulk(text: &str, default_kind: ProxyKind) -> Vec<ProxyEntry> {
     let mut out = Vec::new();
-    for raw in text.lines() {
+    for (raw_num, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -248,7 +255,13 @@ pub fn parse_bulk(text: &str, default_kind: ProxyKind) -> Vec<ProxyEntry> {
         if let Some(p) = parse_one(line, &default_kind) {
             out.push(p);
         } else {
-            eprintln!("[proxy] parse_bulk: skipped unparseable line: {line}");
+            // Redacted: a line may embed user:pass@host:port, never print it.
+            let head: String = line.chars().take(3).collect();
+            eprintln!(
+                "[proxy] parse_bulk: skipped unparseable line #{n} (starts with {head}…, {len} chars)",
+                n = raw_num + 1,
+                len = line.chars().count()
+            );
         }
     }
     out
@@ -603,7 +616,7 @@ pub async fn geo_check_via_cached(
 ) -> Result<GeoInfo> {
     let key = probe_key(entry);
     {
-        let guard = geo_cache().lock().unwrap();
+        let guard = geo_cache().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(c) = guard.get(&key) {
             if c.at.elapsed() < if c.result.is_ok() { PROBE_TTL } else { PROBE_FAIL_TTL } {
                 return match &c.result {
@@ -656,7 +669,7 @@ pub async fn probe_udp_cached(entry: &ProxyEntry) -> Option<bool> {
     }
     let key = probe_key(Some(entry));
     {
-        let guard = udp_cache().lock().unwrap();
+        let guard = udp_cache().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(c) = guard.get(&key) {
             let ttl = if c.ok { PROBE_TTL } else { PROBE_FAIL_TTL };
             if c.at.elapsed() < ttl {
@@ -704,6 +717,13 @@ pub async fn probe_udp(entry: &ProxyEntry) -> Result<u128> {
         anyhow::bail!("no acceptable auth method");
     }
     if auth_method == 0x02 {
+        // RFC 1929: one-byte length prefix — reject over-long credentials
+        // instead of wrapping the length and failing mysteriously.
+        for (name, v) in [("username", &entry.username), ("password", &entry.password)] {
+            if v.len() > 255 {
+                anyhow::bail!("proxy {name} is {} bytes — SOCKS5 allows at most 255", v.len());
+            }
+        }
         let mut buf = vec![0x01u8];
         buf.push(entry.username.len() as u8);
         buf.extend_from_slice(entry.username.as_bytes());
@@ -1191,12 +1211,12 @@ fn load_history() -> Result<HistoryStore> {
         return Ok(HistoryStore::default());
     }
     let body = fs::read_to_string(&path)?;
-    Ok(serde_json::from_str(&body).unwrap_or_default())
+    store::parse_json_or_backup(&path, &body)
 }
 
 fn save_history(s: &HistoryStore) -> Result<()> {
     let body = serde_json::to_string_pretty(s)?;
-    fs::write(history_path()?, body)?;
+    store::atomic_write(&history_path()?, body.as_bytes())?;
     Ok(())
 }
 

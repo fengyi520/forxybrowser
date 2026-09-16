@@ -232,6 +232,16 @@ pub fn import_profile(pkg: &Path, name_hint: Option<&str>) -> Result<ImportResul
     }
 
     let mut stored = stored.context("archive has no profile.json")?;
+    // The archive metadata is untrusted. The id is used to build the
+    // user-data path BEFORE save_raw runs its own validation, so a crafted
+    // id (`..\..\x`) could write files outside the data root. Same charset
+    // rule as profile::path_for.
+    if stored.meta.id.contains(['/', '\\', '.']) {
+        anyhow::bail!(
+            "archive profile id is not a safe identifier: {:?}",
+            stored.meta.id
+        );
+    }
     let source_id = stored.meta.id.clone();
     let original_name = stored
         .config
@@ -252,6 +262,15 @@ pub fn import_profile(pkg: &Path, name_hint: Option<&str>) -> Result<ImportResul
         stored.meta.total_runtime_ms = 0;
         stored.meta.quick_code = None;
         // Re-derive fingerprint noise from the fresh id.
+        profile::clear_noise_seeds(&mut stored.config);
+    } else if source_id.is_empty() {
+        // No usable id in the archive: mint one here so the user-data files
+        // below land in the new profile's own directory (save_raw would mint
+        // a different id only later, orphaning everything written now).
+        stored.meta.id = uuid::Uuid::new_v4().to_string();
+        stored.meta.last_launched_at = None;
+        stored.meta.created_at = None;
+        stored.meta.quick_code = None;
         profile::clear_noise_seeds(&mut stored.config);
     } else {
         // Preserve the source id: stable fingerprint noise + quick code.
@@ -387,7 +406,7 @@ mod tests {
 
     #[test]
     fn export_import_round_trip_preserves_id() {
-        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap();
+        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let dir = temp_root("rt");
         store::set_data_root(Some(dir.clone()));
         let id = uuid::Uuid::new_v4().to_string();
@@ -413,7 +432,7 @@ mod tests {
 
     #[test]
     fn export_import_into_fresh_store_keeps_id() {
-        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap();
+        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let src = temp_root("src");
         let dst = temp_root("dst");
         store::set_data_root(Some(src.clone()));

@@ -101,6 +101,13 @@ async fn connect_hop(stream: &mut TcpStream, hop: &Hop, target: &str) -> Result<
                 anyhow::bail!("no acceptable auth method");
             }
             if auth_method == 0x02 {
+                // RFC 1929: one-byte length prefix — reject over-long
+                // credentials instead of wrapping the length.
+                for (name, v) in [("username", &hop.username), ("password", &hop.password)] {
+                    if v.len() > 255 {
+                        anyhow::bail!("chain hop {name} is {} bytes — SOCKS5 allows at most 255", v.len());
+                    }
+                }
                 let mut buf = vec![0x01u8];
                 buf.push(hop.username.len() as u8);
                 buf.extend_from_slice(hop.username.as_bytes());
@@ -294,15 +301,34 @@ pub async fn start_or_reuse(up: &UpstreamProxy, bound: &ProxyEntry) -> Result<u1
                       bound_kind, bound.host, bound.port, bound.username);
     static CHAINS: OnceLock<Mutex<HashMap<String, u16>>> = OnceLock::new();
     let map = CHAINS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock() {
-        if let Some(port) = guard.get(&key) {
-            return Ok(*port);
-        }
+    // Double-checked insert: two concurrent starts of the same chain used to
+    // each spawn a listener and the loser's port was never registered — a
+    // leaked task plus socket. Now the loser aborts its own forwarder and
+    // adopts the winner's port.
+    if let Some(port) = map
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .copied()
+    {
+        return Ok(port);
     }
     let chain = start(up, bound).await?;
-    let port = chain.port;
-    if let Ok(mut guard) = map.lock() {
-        guard.entry(key).or_insert(port);
+    let mut winner = false;
+    let port = {
+        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let p = chain.port;
+                e.insert(p);
+                winner = true;
+                p
+            }
+        }
+    };
+    if !winner {
+        chain.handle.abort();
     }
     Ok(port)
 }
