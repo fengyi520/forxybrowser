@@ -1228,6 +1228,108 @@ fn jsonl_sink_buffers_and_flushes_on_one_handle() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 历史装载：只从 JSONL **尾部**读 N 条（不整文件读入），读回来与实时抓包共用
+/// 同一份索引，因此搜索 / get / status 一视同仁。
+#[test]
+fn tail_load_reads_last_n_records() {
+    use forxybrowser_lib::packet_capture as pc;
+    use forxybrowser_lib::packet_capture::PacketQuery;
+
+    // 重指全局 data_root：必须与其他同类测试串行（见 ROOT_LOCK）。
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("tailload");
+    set_data_root(Some(root.clone()));
+    fs::create_dir_all(root.join("packets")).unwrap();
+
+    // 600 行 ≈ 180 KB > 3 个 64 KB 块 → 真正走到「往回按块读 + 丢掉半行」的路径。
+    // 顺便：每行都没有 `seq` 字段（老 JSONL 的形状）。
+    let pid = "prof-tail-load";
+    let mut body = String::new();
+    for i in 0..600 {
+        let rec = pkt_value(
+            &format!("p{i}"),
+            &format!("https://api.example.com/v1/item/{i}"),
+            if i % 20 == 0 { "POST" } else { "GET" },
+            Some(200),
+            None,
+            Some(&format!("{{\"i\":{i}}}")),
+        );
+        body.push_str(&serde_json::to_string(&rec).unwrap());
+        body.push('\n');
+    }
+    assert!(body.len() > 64 * 1024 * 2, "文件要跨多个块才测得到块边界");
+    fs::write(root.join("packets").join(format!("{pid}.jsonl")), body.clone()).unwrap();
+    // 第二份（同样的内容）留给「整文件装载」那一段 —— 因为 `pc::clear` 会连
+    // JSONL 一起删掉（这是它既有的语义），不能清空后再回头读同一个文件。
+    let pid2 = "prof-tail-load-all";
+    fs::write(root.join("packets").join(format!("{pid2}.jsonl")), body).unwrap();
+
+    let ids_of = |v: &Value| -> Vec<String> {
+        v["packets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // 只装 10 条：必须是尾部（最新）那批，列表口径仍是最新在前
+    let r = pc::load_persisted(pid, Some(10)).expect("tail load");
+    assert_eq!(r["loaded"], 10);
+    assert_eq!(r["in_store"], 10);
+    let ids = ids_of(&pc::list(pid, None, None, None, None, None));
+    assert_eq!(ids.len(), 10);
+    assert_eq!(ids.first().unwrap(), "p599", "装的是尾部最新的一批");
+    assert_eq!(ids.last().unwrap(), "p590");
+
+    // 装进来的记录和实时抓包一样可查：get O(1)、结构化查询走索引
+    assert!(pc::get(pid, "p599").is_ok());
+    let q = PacketQuery {
+        q: Some("item/599".into()),
+        ..Default::default()
+    };
+    assert_eq!(pc::list_query(pid, &q)["count"], 1);
+    let q_tail = PacketQuery {
+        q: Some("item/59".into()),
+        ..Default::default()
+    };
+    assert_eq!(pc::list_query(pid, &q_tail)["count"], 10, "尾部 10 条都能被全文命中");
+
+    // status 标出数据来源（UI 用来区分「实时」和「历史」）
+    assert_eq!(pc::status(pid)["source"]["kind"], "persisted");
+    assert_eq!(pc::status(pid)["source"]["loaded"], 10);
+
+    // 重复装载去重：同 id 已在内存里就跳过
+    let again = pc::load_persisted(pid, Some(10)).expect("reload");
+    assert_eq!(again["loaded"], 0, "同一条记录不应被装两遍");
+    assert_eq!(again["in_store"], 10);
+
+    // 整文件装载（默认 2000 > 600）：块边界上的行不能丢、不能重复
+    let all = pc::load_persisted(pid2, None).expect("full tail load");
+    assert_eq!(all["loaded"], 600, "600 行必须一条不少（跨 3 个块）");
+    let ids = ids_of(&pc::list(pid2, None, None, None, None, None));
+    assert_eq!(ids.len(), 600);
+    assert_eq!(ids.first().unwrap(), "p599");
+    assert_eq!(ids.last().unwrap(), "p0");
+
+    // 装载后索引照常可用：600 条里 20 的倍数是 POST → 30 条
+    let q_post = PacketQuery {
+        method: Some("POST".into()),
+        ..Default::default()
+    };
+    assert_eq!(pc::list_query(pid2, &q_post)["count"], 30);
+
+    // clear 同时清缓冲、删 JSONL，并把来源标记回「实时」
+    pc::clear(pid);
+    assert_eq!(pc::status(pid)["source"]["kind"], "live", "clear 后回到实时态");
+
+    // 没有落盘文件的 profile：明确报错，不是静默空结果
+    assert!(pc::load_persisted("prof-tail-load-nothing", None).is_err());
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// 归档装载 + `list_frames` 的对外语义（字段名/顺序/total）不能因为索引化而改。
 #[test]
 fn archive_load_then_list_frames_keeps_limit_and_total_semantics() {
