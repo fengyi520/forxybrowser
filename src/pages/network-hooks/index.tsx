@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Alert, Button, DialogModal, Select, Textarea } from "@proxyshard/shardx-ui-kit";
+import { Alert, Button, DialogModal, Select, Switch, Textarea } from "@proxyshard/shardx-ui-kit";
 import { Topbar } from "../../shared/ui/Topbar";
 import { Field } from "../../shared/ui/Field";
 import { AddIcon, DeleteIcon, EditIcon, FilterIcon, InfoIcon, RefreshIcon } from "../../shared/icons";
@@ -28,6 +28,23 @@ type NetRule = {
     mock?: unknown;
     mock_status?: number;
   } | null;
+  /** Latency / failure injection: makes matched requests slow and/or flaky. */
+  fault?: {
+    delay_ms?: number;
+    /** Share of matched requests to fail, 0-100. */
+    error_rate?: number;
+    /** CDP error reason for injected failures (default Failed). */
+    error_reason?: string;
+  } | null;
+};
+
+type RuleSet = { name: string; rules: NetRule[]; updated_at: string };
+
+type Throttle = {
+  latency_ms?: number | null;
+  download_bps?: number | null;
+  upload_bps?: number | null;
+  offline?: boolean;
 };
 
 type InitScriptInfo = { index: number; chars: number; preview: string };
@@ -64,6 +81,16 @@ function ruleTags(r: NetRule): TagSpec[] {
   if (resp?.body) {
     out.push({ label: "替换body", cls: "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24" });
   }
+  const f = r.fault;
+  if (f && (f.delay_ms || f.error_rate)) {
+    const bits: string[] = [];
+    if (f.delay_ms) bits.push(`+${f.delay_ms}ms`);
+    if (f.error_rate) bits.push(`${f.error_rate}%失败`);
+    out.push({
+      label: `注入 ${bits.join(" ")}`,
+      cls: "bg-warning-alpha-10 text-warning-base ring-warning-alpha-24",
+    });
+  }
   return out;
 }
 
@@ -92,6 +119,9 @@ type Draft = {
   respBody: string;
   respMock: string;
   respMockStatus: string;
+  faultDelay: string;
+  faultRate: string;
+  faultReason: string;
 };
 
 function emptyDraft(): Draft {
@@ -110,6 +140,9 @@ function emptyDraft(): Draft {
     respBody: "",
     respMock: "",
     respMockStatus: "",
+    faultDelay: "",
+    faultRate: "",
+    faultReason: "",
   };
 }
 
@@ -129,6 +162,9 @@ function toDraft(r: NetRule): Draft {
     respBody: r.response?.body ?? "",
     respMock: r.response?.mock != null ? JSON.stringify(r.response.mock, null, 2) : "",
     respMockStatus: r.response?.mock_status != null ? String(r.response.mock_status) : "",
+    faultDelay: r.fault?.delay_ms ? String(r.fault.delay_ms) : "",
+    faultRate: r.fault?.error_rate ? String(r.fault.error_rate) : "",
+    faultReason: r.fault?.error_reason ?? "",
   };
 }
 
@@ -202,6 +238,23 @@ function toRule(d: Draft): { ok: true; rule: NetRule } | { ok: false; msg: strin
         }
       : undefined;
 
+  const delayMs = d.faultDelay.trim() ? Number(d.faultDelay) : undefined;
+  if (delayMs !== undefined && (Number.isNaN(delayMs) || delayMs < 0 || delayMs > 600_000)) {
+    return { ok: false, msg: "延迟注入必须是 0-600000 的毫秒数" };
+  }
+  const errorRate = d.faultRate.trim() ? Number(d.faultRate) : undefined;
+  if (errorRate !== undefined && (Number.isNaN(errorRate) || errorRate < 0 || errorRate > 100)) {
+    return { ok: false, msg: "失败率必须是 0-100 之间的百分比" };
+  }
+  const fault =
+    delayMs || errorRate
+      ? {
+          delay_ms: delayMs ?? 0,
+          error_rate: errorRate ?? 0,
+          error_reason: d.faultReason.trim() || undefined,
+        }
+      : undefined;
+
   const rule: NetRule = {
     id: d.id.trim(),
     url: d.url.trim(),
@@ -209,9 +262,10 @@ function toRule(d: Draft): { ok: true; rule: NetRule } | { ok: false; msg: strin
     block: d.block || undefined,
     request,
     response,
+    fault,
   };
-  if (!rule.block && !rule.request && !rule.response) {
-    return { ok: false, msg: "规则至少需要一个动作：拦截(Block)、请求改写或响应改写" };
+  if (!rule.block && !rule.request && !rule.response && !rule.fault) {
+    return { ok: false, msg: "规则至少需要一个动作：拦截(Block)、请求改写、响应改写或故障注入" };
   }
   return { ok: true, rule };
 }
@@ -326,6 +380,32 @@ function RuleEditor({
           />
         </div>
         <Field label="Mock 状态码（可选，默认 200）" value={draft.respMockStatus} onChange={(v) => set("respMockStatus", v)} placeholder="200" />
+
+        <div className="mb-1 mt-2 border-t border-stroke-soft-200 pt-3 text-label-xs text-text-sub-600">
+          故障注入（让命中的请求变慢 / 按比例失败，用来验证降级、重试与超时处理）
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Field
+            label="附加延迟 ms（可选）"
+            value={draft.faultDelay}
+            onChange={(v) => set("faultDelay", v)}
+            placeholder="3000"
+          />
+          <Field
+            label="失败率 %（可选，0-100）"
+            value={draft.faultRate}
+            onChange={(v) => set("faultRate", v)}
+            placeholder="30"
+          />
+        </div>
+        <Select
+          label="注入失败的错误类型（可选，默认 Failed）"
+          size="small"
+          value={draft.faultReason}
+          onChange={(v) => set("faultReason", v)}
+          placeholder="默认 (Failed)"
+          options={[{ label: "默认 (Failed)", value: "" }, ...BLOCK_REASONS.map((b) => ({ label: b, value: b }))]}
+        />
       </div>
     </DialogModal>
   );
@@ -345,6 +425,41 @@ export function NetworkHooksPage() {
   const [source, setSource] = useState("");
   const [injecting, setInjecting] = useState(false);
   const [saving, setSaving] = useState(false);
+  // Reusable rule sets + network shaping (限速/弱网/离线)
+  const [ruleSets, setRuleSets] = useState<RuleSet[]>([]);
+  const [setName, setSetName] = useState("");
+  const [setPick, setSetPick] = useState("");
+  const [throttle, setThrottle] = useState<Throttle | null>(null);
+  const [thLatency, setThLatency] = useState("");
+  const [thDown, setThDown] = useState("");
+  const [thUp, setThUp] = useState("");
+  const [thOffline, setThOffline] = useState(false);
+  const [thBusy, setThBusy] = useState(false);
+
+  const refreshRuleSets = useCallback(async () => {
+    try {
+      const r = await invoke<{ sets: RuleSet[] }>("net_rule_sets");
+      setRuleSets(r.sets ?? []);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  const refreshThrottle = useCallback(async (pid: string) => {
+    try {
+      const r = await invoke<{ throttle: Throttle | null }>("net_throttle_get", { profileId: pid });
+      const th = r.throttle ?? null;
+      setThrottle(th);
+      setThLatency(th?.latency_ms != null ? String(th.latency_ms) : "");
+      // Stored in bytes/sec; the form speaks KB/s because that is how people
+      // think about bandwidth caps.
+      setThDown(th?.download_bps != null ? String(Math.round(th.download_bps / 1024)) : "");
+      setThUp(th?.upload_bps != null ? String(Math.round(th.upload_bps / 1024)) : "");
+      setThOffline(th?.offline ?? false);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
 
   const refresh = useCallback(async (pid: string) => {
     setError("");
@@ -355,6 +470,7 @@ export function NetworkHooksPage() {
       ]);
       setRules(rv.rules ?? []);
       setScripts(sv ?? []);
+      void refreshThrottle(pid);
     } catch (e) {
       setError(String(e));
     }
@@ -362,6 +478,7 @@ export function NetworkHooksPage() {
 
   useEffect(() => {
     let alive = true;
+    void refreshRuleSets();
     profileList()
       .then((list) => {
         if (!alive) return;
@@ -377,7 +494,7 @@ export function NetworkHooksPage() {
     return () => {
       alive = false;
     };
-  }, [refresh]);
+  }, [refresh, refreshRuleSets]);
 
   const saveRule = async (rule: NetRule) => {
     if (!profileId) return;
@@ -444,6 +561,88 @@ export function NetworkHooksPage() {
     }
   };
 
+  // ---- rule sets ----
+
+  const saveCurrentAsSet = async () => {
+    if (!setName.trim() || rules.length === 0) return;
+    setSaving(true);
+    setError("");
+    try {
+      await invoke("net_rule_set_save", { name: setName.trim(), rules });
+      setSetName("");
+      await refreshRuleSets();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const applySet = async () => {
+    if (!profileId || !setPick) return;
+    setBusy(true);
+    setError("");
+    try {
+      await invoke("net_rule_set_apply", { profileId, name: setPick });
+      await refresh(profileId);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteSet = async () => {
+    if (!setPick) return;
+    setError("");
+    try {
+      await invoke("net_rule_set_delete", { name: setPick });
+      setSetPick("");
+      await refreshRuleSets();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  // ---- network shaping ----
+
+  const applyThrottle = async () => {
+    if (!profileId) return;
+    setThBusy(true);
+    setError("");
+    const kbps = (s: string) => (s.trim() ? Math.round(Number(s) * 1024) : undefined);
+    try {
+      await invoke("net_throttle_set", {
+        profileId,
+        throttle: {
+          latency_ms: thLatency.trim() ? Number(thLatency) : undefined,
+          download_bps: kbps(thDown),
+          upload_bps: kbps(thUp),
+          offline: thOffline,
+        },
+      });
+      await refreshThrottle(profileId);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setThBusy(false);
+    }
+  };
+
+  const clearThrottle = async () => {
+    if (!profileId) return;
+    setThBusy(true);
+    setError("");
+    try {
+      await invoke("net_throttle_set", { profileId, throttle: null });
+      await refreshThrottle(profileId);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setThBusy(false);
+    }
+  };
+
   const profileOptions = useMemo(
     () => profiles.map((p) => ({ label: p.name, value: p.id })),
     [profiles],
@@ -461,8 +660,8 @@ export function NetworkHooksPage() {
         <div>
           <h2 className="m-0 text-title-h6 text-text-strong-950">网络拦截 / 引擎级注入</h2>
           <p className="m-0 mt-1 text-paragraph-xs text-text-soft-400">
-            给指定环境配置协议级请求/响应改写（方案B）与引擎级初始化脚本（方案A）。
-            规则保存在后端内存中，环境启动时自动重放；初始化脚本需要环境处于运行状态。
+            给指定环境配置协议级请求/响应改写（方案B）、故障注入（延迟 / 失败率 / 弱网）与引擎级初始化脚本（方案A）。
+            规则与规则集写入 net-rules.json，环境启动时自动重放；初始化脚本需要环境处于运行状态。
           </p>
         </div>
       </div>
@@ -509,7 +708,7 @@ export function NetworkHooksPage() {
               <div className="flex items-center gap-1.5 text-label-xs text-text-strong-950">
                 <FilterIcon className="size-4 text-primary-base" />
                 网络拦截规则（协议级）
-                <span className="rounded-4 bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">
+                <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">
                   {rules.length}
                 </span>
               </div>
@@ -527,7 +726,8 @@ export function NetworkHooksPage() {
 
             <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
               <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
-              规则按顺序匹配，命中即生效；环境停止/重启后仍保留（当前进程内）。浏览器窗口会话中的导航、图片、脚本、XHR/fetch 都会被拦截。
+              规则按顺序匹配，命中即生效，并已持久化（重启启动器后仍保留）。浏览器窗口会话中的导航、图片、脚本、XHR/fetch 都会被拦截。
+              每条规则可叠加「故障注入」：加延迟、按比例失败，用来测降级与重试。
             </p>
 
             {rules.length === 0 ? (
@@ -543,10 +743,10 @@ export function NetworkHooksPage() {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <code className="mono text-label-xs text-text-strong-950" title={r.url}>{r.url}</code>
                         {r.method && (
-                          <span className="rounded-4 bg-bg-weak-50 px-1.5 py-px font-mono text-[10.5px] text-text-sub-600">{r.method}</span>
+                          <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px font-mono text-[10.5px] text-text-sub-600">{r.method}</span>
                         )}
                         {ruleTags(r).map((tag) => (
-                          <span key={tag.label} className={`rounded-4 px-1.5 py-px text-[10.5px] font-medium ring-1 ring-inset ${tag.cls}`}>
+                          <span key={tag.label} className={`rounded-[4px] px-1.5 py-px text-[10.5px] font-medium ring-1 ring-inset ${tag.cls}`}>
                             {tag.label}
                           </span>
                         ))}
@@ -568,11 +768,12 @@ export function NetworkHooksPage() {
           </section>
 
           {/* ---- 引擎级注入脚本（方案A） ---- */}
+          <div className="flex flex-col gap-4">
           <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
             <div className="mb-3 flex items-center gap-1.5 text-label-xs text-text-strong-950">
               <FilterIcon className="size-4 text-primary-base" />
               引擎级注入脚本
-              <span className="rounded-4 bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">{scripts.length}</span>
+              <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">{scripts.length}</span>
             </div>
 
             <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
@@ -625,6 +826,112 @@ export function NetworkHooksPage() {
               </div>
             </div>
           </section>
+
+          {/* ---- 弱网注入（限速 / 离线） ---- */}
+          <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
+            <div className="mb-3 flex items-center gap-1.5 text-label-xs text-text-strong-950">
+              <FilterIcon className="size-4 text-primary-base" />
+              弱网注入（限速 / 离线）
+              {throttle && (
+                <span className="rounded-[4px] bg-warning-alpha-10 px-1.5 py-px text-[10.5px] ring-1 ring-inset ring-warning-alpha-24 text-warning-base">
+                  生效中
+                </span>
+              )}
+            </div>
+            <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
+              <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
+              让该环境的每个窗口都走慢速网络（CDP 级），用来验证加载态、重试与超时处理。
+            </p>
+            <div className="flex flex-col gap-3">
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="延迟 ms" value={thLatency} onChange={setThLatency} placeholder="800" />
+                <Field label="下载 KB/s" value={thDown} onChange={setThDown} placeholder="50" />
+                <Field label="上传 KB/s" value={thUp} onChange={setThUp} placeholder="20" />
+              </div>
+              <Switch label="离线（完全断网）" checked={thOffline} onChange={setThOffline} />
+              <div className="flex items-center gap-2">
+                <Button variant="primary" mode="filled" size="small" isLoading={thBusy} onClick={() => void applyThrottle()}>
+                  应用
+                </Button>
+                <Button
+                  variant="neutral"
+                  mode="stroke"
+                  size="small"
+                  isLoading={thBusy}
+                  disabled={!throttle}
+                  onClick={() => void clearThrottle()}
+                >
+                  清除
+                </Button>
+                <span className="text-[10.5px] text-text-soft-400">留空 = 不限制该方向</span>
+              </div>
+            </div>
+          </section>
+
+          {/* ---- 规则集（可复用） ---- */}
+          <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
+            <div className="mb-3 flex items-center gap-1.5 text-label-xs text-text-strong-950">
+              <FilterIcon className="size-4 text-primary-base" />
+              规则集（可复用）
+              <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">
+                {ruleSets.length}
+              </span>
+            </div>
+            <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
+              <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
+              把当前规则存成命名规则集，之后一键套用到任意环境（含故障注入规则）。套用会替换该环境现有规则；
+              规则与规则集都写入 net-rules.json，重启仍在。
+            </p>
+            <div className="flex flex-col gap-3">
+              <div className="flex items-end gap-2">
+                <div className="min-w-0 flex-1">
+                  <Field
+                    label="保存当前规则为"
+                    value={setName}
+                    onChange={setSetName}
+                    placeholder="例如：第三方接口全失败"
+                  />
+                </div>
+                <Button
+                  variant="neutral"
+                  mode="stroke"
+                  size="small"
+                  isLoading={saving}
+                  disabled={!setName.trim() || rules.length === 0}
+                  onClick={() => void saveCurrentAsSet()}
+                >
+                  保存
+                </Button>
+              </div>
+              <div className="flex items-end gap-2">
+                <div className="min-w-0 flex-1">
+                  <Select
+                    label="套用规则集"
+                    size="small"
+                    isSearchable={false}
+                    placeholder="选择一个规则集"
+                    value={setPick}
+                    onChange={setSetPick}
+                    options={ruleSets.map((s) => ({ label: `${s.name}（${s.rules.length} 条）`, value: s.name }))}
+                  />
+                </div>
+                <Button
+                  variant="primary"
+                  mode="filled"
+                  size="small"
+                  isLoading={busy}
+                  disabled={!setPick}
+                  onClick={() => void applySet()}
+                >
+                  套用
+                </Button>
+                <Button variant="error" mode="ghost" size="small" disabled={!setPick} onClick={() => void deleteSet()}>
+                  删除
+                </Button>
+              </div>
+            </div>
+          </section>
+          </div>
         </div>
       )}
 
