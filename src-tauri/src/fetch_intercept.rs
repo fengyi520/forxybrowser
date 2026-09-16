@@ -32,19 +32,13 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::Message;
 
+use crate::cdp_conn::{CdpConn, CdpHandle, Timeout};
 use crate::process::Tracker;
-
-type WsStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
-type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
 
 // ======================= rule model =======================
 
@@ -984,14 +978,12 @@ async fn run_worker(profile_id: String, mut cancel: watch::Receiver<bool>) {
 
 // ======================= CDP worker =======================
 
-struct Shared {
-    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
-    next_id: Mutex<u64>,
-}
-
-struct Worker {
-    sink: WsSink,
-    shared: std::sync::Arc<Shared>,
+/// 拦截 worker 的调用上下文。
+///
+/// 连接本身（socket、命令与事件的路由、掉线收尾）已经上移到 `cdp_conn`；这里
+/// 只保留与拦截业务有关的状态：归属身份，以及「下一条命令打向哪个 session」。
+struct Ctx {
+    conn: CdpHandle,
     /// Session the next `call()` targets. Per-event handlers reassign it to
     /// the session the event arrived on before issuing CDP calls.
     session: String,
@@ -1001,38 +993,15 @@ struct Worker {
     project_id: Option<String>,
 }
 
-impl Worker {
-    async fn call_on(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
-        let id = {
-            let mut n = self.shared.next_id.lock().unwrap_or_else(|p| p.into_inner());
-            *n += 1;
-            *n
-        };
-        let (tx, rx) = oneshot::channel();
-        self.shared.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, tx);
-        let mut msg = json!({ "id": id, "method": method, "params": params });
-        if let Some(s) = session {
-            msg["sessionId"] = json!(s);
-        }
-        if let Err(e) = self.sink.send(Message::Text(msg.to_string())).await {
-            // A response will never route back to this id after a failed
-            // send — drop the oneshot so `pending` cannot leak.
-            self.shared.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-            return Err(anyhow!("send {method}: {e}"));
-        }
-        // No timeout here by design (the reader task owns reconnects and
-        // drops every oneshot when the socket dies); a dead responder still
-        // surfaces as the `rx.await` error below.
-        let resp = rx.await.map_err(|_| anyhow!("no CDP response for {method}"))?;
-        if let Some(err) = resp.get("error") {
-            return Err(anyhow!("CDP {method}: {err}"));
-        }
-        Ok(resp.get("result").cloned().unwrap_or(json!({})))
+impl Ctx {
+    /// 发一条命令到显式指定的 session（`None` = 浏览器级）。
+    async fn call_on(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        self.conn.call(session, method, params).await
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let session = self.session.clone();
-        self.call_on(Some(&session), method, params).await
+    /// 发一条命令到当前 session。
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_on(Some(&self.session), method, params).await
     }
 }
 
@@ -1040,46 +1009,19 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
     let cdp = Tracker::shared()
         .cdp(profile_id)
         .ok_or_else(|| anyhow!("profile not running with CDP"))?;
-    let (ws, _) = tokio_tungstenite::connect_async(&cdp.web_socket_debugger_url)
-        .await
-        .map_err(|e| anyhow!("connect: {e}"))?;
-    let (sink, mut stream) = ws.split();
 
-    // Reader task FIRST: setAutoAttach emits Target.attachedToTarget events
-    // for existing tabs while setup is still in flight, and dropping them
-    // would leave those tabs un-intercepted for the whole session.
-    let shared = std::sync::Arc::new(Shared {
-        pending: Mutex::new(HashMap::new()),
-        next_id: Mutex::new(0),
-    });
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
-    {
-        let shared = shared.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = stream.next().await {
-                let Ok(Message::Text(text)) = msg else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-                if let Some(idv) = v.get("id").and_then(|x| x.as_u64()) {
-                    if let Some(tx) = shared.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&idv) {
-                        let _ = tx.send(v);
-                        continue;
-                    }
-                }
-                let _ = event_tx.send(v);
-            }
-            // Socket closed: fail every still-pending call so the map and the
-            // awaiting tasks do not leak until the worker is replaced.
-            let leftovers: Vec<oneshot::Sender<Value>> =
-                shared.pending.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, tx)| tx).collect();
-            for tx in leftovers {
-                let _ = tx.send(json!({ "error": "CDP socket closed" }));
-            }
-        });
-    }
+    // 拦截走自己独占的一条连接（不复用 packet_capture 或 cdp_min 的）：一个被
+    // inject 延迟 / 断点 park 住的暂停只影响这条连接。命令与事件的路由交给
+    // `cdp_conn` —— 它先起 reader 再把句柄交出来，所以 setAutoAttach 在 setup
+    // 期间为已有标签页发出的 `Target.attachedToTarget` 不会被丢掉。
+    //
+    // 超时策略：这里**刻意不设**（`Timeout::None`）。带 Fetch 暂停的调用可能
+    // 合法地等很久，而 socket 死掉时由 reader drain 未决调用兜底。
+    let conn = CdpConn::open(&cdp.web_socket_debugger_url, Timeout::None).await?;
+    let mut events = conn.handle().subscribe();
 
-    let mut worker = Worker {
-        sink,
-        shared,
+    let mut worker = Ctx {
+        conn: conn.handle(),
         session: String::new(),
         profile_id: profile_id.to_string(),
         // 项目归因按 worker 会话解析一次即可：profile_set_project 中途改绑
@@ -1158,8 +1100,9 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                     }
                 }
             }
-            // Interactive-breakpoint verdicts: the CDP sink is owned here, so
-            // this tick is the only place that can act on the UI's decisions.
+            // Interactive-breakpoint verdicts. 连接层现在给了外部一个可调用的
+            // 句柄，理论上可以不经过这里；但本批只换实现、不改机制，判决仍然
+            // 走队列 + tick 串行执行 —— 改动那部分单独一批做，免得风险叠加。
             _ = bp_tick.tick() => {
                 for cmd in drain_bp_commands(profile_id) {
                     let (key, session, request_id) = match &cmd {
@@ -1200,8 +1143,8 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                     }
                 }
             }
-            ev = event_rx.recv() => {
-                let Some(ev) = ev else { return Err(anyhow!("event channel closed")) };
+            ev = events.recv() => {
+                let Ok(ev) = ev else { return Err(anyhow!("CDP event bus closed")) };
                 match ev.get("method").and_then(|m| m.as_str()) {
                     Some("Target.attachedToTarget") => {
                         let Some(params) = ev.get("params") else { continue };
@@ -1346,7 +1289,7 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
 /// 省流量按响应的 resourceSize 近似——磁盘命中时 encodedDataLength 为 0，
 /// resourceSize 才是「这次没有重新下载」的字节数。
 fn handle_http_cache_event(
-    w: &Worker,
+    w: &Ctx,
     served_public: &mut HashSet<String>,
     served_cache: &mut HashSet<String>,
     ev: &Value,
@@ -1391,7 +1334,7 @@ fn pkey(session: &str, request_id: &str) -> String {
 }
 
 async fn handle_paused(
-    w: &mut Worker,
+    w: &mut Ctx,
     pending_resp: &mut HashMap<String, ResponseMod>,
     pending_cache: &mut HashSet<String>,
     served_public: &mut HashSet<String>,
@@ -1606,7 +1549,7 @@ async fn handle_paused(
 ///             body at the Response stage for the next profile to reuse.
 /// Anything outside the whitelist is continued untouched.
 async fn handle_public_cache(
-    w: &mut Worker,
+    w: &mut Ctx,
     pending_cache: &mut HashSet<String>,
     served_public: &mut HashSet<String>,
     public_fulfilled: &mut HashSet<String>,
@@ -1671,7 +1614,7 @@ async fn handle_public_cache(
 /// Serve a cached response without contacting the server. Whitelisted headers
 /// are replayed; CORS + a cache marker are added so the page keeps working.
 async fn fulfill_from_cache(
-    w: &mut Worker,
+    w: &mut Ctx,
     request_id: &str,
     resp: &crate::public_cache::CachedResponse,
 ) {
@@ -1707,7 +1650,7 @@ async fn fulfill_from_cache(
 /// Response-stage write-back: fetch the real body of a whitelisted static
 /// request and store it in the global cache. Every failure falls back to
 /// continueResponse so the page never hangs.
-async fn capture_public_cache(w: &mut Worker, request_id: &str, params: &Value) {
+async fn capture_public_cache(w: &mut Ctx, request_id: &str, params: &Value) {
     // The response stage actually fired for a tracked request — this single
     // counter proves the per-request interceptResponse opt-in works end to
     // end (the #124/#125 investigation had no way to see this).
@@ -1881,7 +1824,7 @@ fn apply_request_mod(out: &mut Value, req: &Value, rm: &RequestMod) {
 }
 
 /// Serve a mock response without contacting the server.
-async fn fulfill_mock(w: &mut Worker, request_id: &str, resp: &ResponseMod, mock: &Value) {
+async fn fulfill_mock(w: &mut Ctx, request_id: &str, resp: &ResponseMod, mock: &Value) {
     let code = resp.mock_status.unwrap_or(200);
     let body_str = match mock {
         Value::String(s) => s.clone(),
@@ -1952,7 +1895,7 @@ fn build_response_override(
 
 /// Rewrite a real response's status/headers (original body is preserved).
 async fn apply_response_plan(
-    w: &mut Worker,
+    w: &mut Ctx,
     request_id: &str,
     plan: &ResponseMod,
     params: &Value,
