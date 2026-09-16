@@ -905,7 +905,6 @@ fn packet_store_eviction_keeps_indexes_consistent() {
     let budget = MemoryBudget {
         max_records: 5,
         max_total_bytes: usize::MAX,
-        max_frames: 0,
     };
     let mut s = PacketStore::with_budget(budget);
     for i in 0..10 {
@@ -1081,6 +1080,237 @@ fn packet_store_backfills_seq_for_legacy_records() {
     assert_eq!(s.len(), 1);
     assert!(s.get("a").is_none() && s.get("c").is_none());
     assert_eq!(s.get("z").map(|r| r.seq), Some(4), "seq 不因替换而回退");
+}
+
+/// 造一帧（JSON 形状与落盘一致）。只有 `opcode` / `target_*` 是可缺省的。
+/// `payload` 参与 id，调用方给不同的 payload 就能得到不同的 id。
+fn frame_value(ws_id: &str, url: &str, direction: &str, kind: &str, payload: &str) -> Value {
+    json!({
+        "id": format!("f-{ws_id}-{payload}"),
+        "ts": "2026-09-16T08:00:00.000Z",
+        "ws_id": ws_id,
+        "url": url,
+        "direction": direction,
+        "kind": kind,
+        "payload": payload,
+        "len": payload.len(),
+        "truncated": false,
+    })
+}
+
+/// 帧存储：`by_ws_id` 索引、上限逐出（含索引同步）、查询的 limit/total/scanned 语义。
+#[test]
+fn frame_store_by_ws_id_index_eviction_and_query() {
+    use forxybrowser_lib::packet_store::{FrameStore, WsFrame};
+
+    let mk = |i: usize| -> WsFrame {
+        let ws = if i < 4 { "w1" } else { "w2" };
+        let dir = if i % 2 == 0 { "send" } else { "recv" };
+        serde_json::from_value(frame_value(
+            ws,
+            "wss://api.example.com/socket",
+            dir,
+            "text",
+            &format!("m{i}"),
+        ))
+        .unwrap()
+    };
+
+    // 查询语义：rows 升序、total 是忽略 limit 的命中数、scanned 证明索引生效
+    let mut s = FrameStore::new(100);
+    for i in 0..6 {
+        s.insert(mk(i));
+    }
+    assert_eq!(s.len(), 6);
+
+    // 按连接筛：候选集 = 该连接的 4 条，不再全表扫
+    let out = s.query(None, Some("w1"), false, |x| x.ws_id == "w1");
+    assert_eq!(out.total, 4);
+    assert_eq!(out.rows.len(), 4);
+    assert_eq!(out.scanned, 4, "索引把候选集压到 w1 的 4 条");
+    assert_eq!(
+        out.rows.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+        vec!["f-w1-m0", "f-w1-m1", "f-w1-m2", "f-w1-m3"],
+        "rows 按升序（最旧在前）"
+    );
+
+    // limit 截的是**最新的** N 条，但 rows 仍按升序给；total 不受 limit 影响
+    let out2 = s.query(Some(2), Some("w1"), false, |x| x.ws_id == "w1");
+    assert_eq!(out2.rows.len(), 2);
+    assert_eq!(out2.total, 4, "total 必须忽略 limit");
+    assert_eq!(out2.rows[0].id, "f-w1-m2");
+    assert_eq!(out2.rows[1].id, "f-w1-m3");
+
+    // 无 ws_id、无其他条件 → total 直接用 len，并且能提前终止
+    let out3 = s.query(Some(2), None, false, |_| true);
+    assert_eq!(out3.total, 6);
+    assert_eq!(out3.rows.len(), 2);
+    assert_eq!(out3.scanned, 2, "无过滤 + limit 2 → 只扫 2 条");
+    assert_eq!(out3.rows[0].id, "f-w2-m4");
+    assert_eq!(out3.rows[1].id, "f-w2-m5");
+
+    // 有额外过滤条件（direction）时不能免计数：要扫完才能给出准确的 total
+    let out4 = s.query(None, None, true, |x| x.direction == "send");
+    assert_eq!(out4.total, 3);
+    assert_eq!(out4.rows.len(), 3);
+    assert_eq!(out4.scanned, 6, "有过滤条件时必须扫全量才能算 total");
+
+    // 未知 ws_id：空集，不 panic
+    let miss = s.query(None, Some("nope"), false, |_| true);
+    assert_eq!(miss.total, 0);
+    assert!(miss.rows.is_empty());
+
+    // 逐出：上限 2 条，最旧的被丢，by_ws_id 里不能留悬挂 seq
+    let mut e = FrameStore::new(2);
+    for i in 0..5 {
+        let ws = if i < 2 { "wa" } else { "wb" };
+        e.insert(
+            serde_json::from_value(frame_value(ws, "wss://api.example.com/s", "send", "text", &format!("e{i}")))
+                .unwrap(),
+        );
+    }
+    assert_eq!(e.len(), 2);
+    assert_eq!(e.evicted(), 3);
+    assert_eq!(e.by_ws("wa").count(), 0, "wa 的两帧都被逐出，索引不能留悬挂 seq");
+    assert_eq!(e.by_ws("wb").count(), 2);
+    // set_cap 立即生效
+    assert_eq!(e.set_cap(1), 1);
+    assert_eq!(e.len(), 1);
+    assert_eq!(e.evicted(), 4);
+    // 归档装载路径整体替换
+    e.replace_all(vec![serde_json::from_value(frame_value(
+        "wc",
+        "wss://api.example.com/s",
+        "recv",
+        "text",
+        "z",
+    ))
+    .unwrap()]);
+    assert_eq!(e.len(), 1);
+    assert_eq!(e.by_ws("wc").count(), 1);
+    assert_eq!(e.by_ws("wb").count(), 0);
+}
+
+/// 长驻 sink：一次 open 长期持有，行先攒在缓冲里，flush 才落盘；再次 open 是追加。
+#[test]
+fn jsonl_sink_buffers_and_flushes_on_one_handle() {
+    use forxybrowser_lib::packet_store::JsonlSink;
+
+    let dir = std::env::temp_dir().join(format!("forxy-sink-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("packets.jsonl");
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+
+    let mut sink = JsonlSink::open(&path).expect("open sink");
+    for i in 0..3 {
+        assert!(sink.append_line(&format!("{{\"i\":{i}}}")));
+    }
+    assert_eq!(sink.pending_lines(), 3);
+    // 关键点：3 行还压在 BufWriter 里，没有一行落到磁盘（旧实现每条都 open+write）
+    assert_eq!(read(&path), "", "未 flush 前不应有任何行落盘");
+
+    assert!(sink.flush());
+    assert_eq!(sink.pending_lines(), 0);
+    assert_eq!(read(&path), "{\"i\":0}\n{\"i\":1}\n{\"i\":2}\n");
+
+    // 同一个句柄继续写 → 仍然追加（不会截断）
+    sink.append_line("{\"i\":3}");
+    sink.flush();
+    assert_eq!(read(&path).lines().count(), 4);
+
+    // 重开句柄（模拟 sink 被关闭后重新打开）→ append 模式，旧内容保留
+    drop(sink);
+    let mut again = JsonlSink::open(&path).expect("reopen");
+    again.append_line("{\"i\":4}");
+    again.flush();
+    assert_eq!(read(&path).lines().count(), 5);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 归档装载 + `list_frames` 的对外语义（字段名/顺序/total）不能因为索引化而改。
+#[test]
+fn archive_load_then_list_frames_keeps_limit_and_total_semantics() {
+    use forxybrowser_lib::packet_capture as pc;
+
+    // 重指全局 data_root：必须与其他同类测试串行（见 ROOT_LOCK）。
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = std::env::temp_dir().join(format!("forxy-frames-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(root.join("packet-archives")).unwrap();
+    set_data_root(Some(root.clone()));
+
+    let pid = "prof-frames-archive";
+    let frames: Vec<Value> = (0..6)
+        .map(|i| {
+            frame_value(
+                if i < 4 { "w1" } else { "w2" },
+                if i < 4 { "wss://a.example.com/s" } else { "wss://b.example.com/s" },
+                if i % 2 == 0 { "send" } else { "recv" },
+                "text",
+                &format!("m{i}"),
+            )
+        })
+        .collect();
+    let doc = json!({
+        "saved_at": "2026-09-16T08:00:00.000Z",
+        "profile_id": pid,
+        "record_count": 0,
+        "frame_count": 6,
+        "records": [],
+        "frames": frames,
+    });
+    // 归档读取走 vault::read_text / 明文回退，这里直接落明文 JSON。
+    fs::write(
+        root.join("packet-archives").join("f1.json"),
+        serde_json::to_string(&doc).unwrap(),
+    )
+    .unwrap();
+
+    let loaded = pc::archive_load(pid, "f1").expect("archive load");
+    assert_eq!(loaded["frames"], 6);
+
+    let ids = |v: &Value| -> Vec<String> {
+        v["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // 全量：升序（最旧在前）
+    let all = pc::list_frames(pid, None, None, None, None);
+    assert_eq!(all["count"], 6);
+    assert_eq!(all["total"], 6);
+
+    // 按连接筛
+    let w1 = pc::list_frames(pid, None, Some("w1"), None, None);
+    assert_eq!(w1["count"], 4);
+    assert_eq!(w1["total"], 4);
+    assert!(w1["frames"].as_array().unwrap().iter().all(|f| f["ws_id"] == "w1"));
+
+    // limit 截最新 N 条，total 不变
+    let tail = pc::list_frames(pid, Some(2), Some("w1"), None, None);
+    assert_eq!(tail["count"], 2);
+    assert_eq!(tail["total"], 4, "total 是忽略 limit 的命中数");
+    assert_eq!(ids(&tail), ids(&w1)[2..].to_vec(), "留下的是最新的 2 条，且仍按升序");
+
+    // direction 过滤
+    let sends = pc::list_frames(pid, None, None, Some("send"), None);
+    assert_eq!(sends["count"], 3);
+    assert_eq!(sends["total"], 3);
+
+    // url glob 过滤（只按 URL 收窄，不跨连接）
+    let by_url = pc::list_frames(pid, None, None, None, Some("*b.example.com*"));
+    assert_eq!(by_url["count"], 2);
+    assert_eq!(by_url["total"], 2);
+
+    // 清空
+    assert_eq!(pc::clear_frames(pid)["removed"], 6);
+    assert_eq!(pc::list_frames(pid, None, None, None, None)["count"], 0);
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
 }
 
 /// 断言评估由**一份快照**供给，不再逐条回 store 取记录。
