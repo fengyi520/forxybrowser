@@ -29,7 +29,14 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::packet_store::{MemoryBudget, PacketStore};
 use crate::process::Tracker;
+
+/// Re-exported so every existing `crate::packet_capture::PacketQuery` /
+/// `PacketRecord` / `PacketSummary` path keeps working after the P0 move — the
+/// REST layer (`api.rs`), `test_case` and `packet_replay` all reach them
+/// through this module.
+pub use crate::packet_store::{PacketQuery, PacketRecord, PacketSummary};
 
 type WsStream = tokio_tungstenite::WebSocketStream<
     tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -118,79 +125,9 @@ pub struct PacketCapturePatch {
     pub buffer_size: Option<usize>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PacketRecord {
-    /// CDP requestId (unique per attach session).
-    pub id: String,
-    pub profile_id: String,
-    /// CDP targetId of the window/tab this request came from.
-    pub target_id: Option<String>,
-    /// Page title snapshot at attach time (window/tab distinguisher).
-    pub target_title: Option<String>,
-    /// RFC3339 UTC timestamp (Network.wallTime when available).
-    pub ts: String,
-    pub url: String,
-    pub method: String,
-    #[serde(rename = "type")]
-    pub r#type: String,
-    pub request_headers: Value,
-    pub post_data: Option<String>,
-    pub status: Option<u16>,
-    pub mime_type: Option<String>,
-    pub response_headers: Value,
-    /// Response body when base64Encoded was false (text payloads).
-    pub body_text: Option<String>,
-    /// Response body as base64 when base64Encoded was true (binary payloads).
-    pub response_body_b64: Option<String>,
-    /// True when the stored body was truncated by max_body_bytes.
-    pub body_truncated: bool,
-    /// loadingFailed errorText / blockedReason.
-    pub error: Option<String>,
-    /// Network.loadingFinished encodedDataLength (not always present).
-    pub encoded_data_length: Option<i64>,
-    /// Wall-clock duration in ms: loadingFinished/loadingFailed timestamp
-    /// minus requestWillBeSent timestamp. None when CDP timestamps are
-    /// missing (older persisted JSONL lines).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<i64>,
-    /// Time to first byte in ms (responseReceived - requestWillBeSent).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ttfb_ms: Option<i64>,
-    /// HAR-shaped phase breakdown (blocked/dns/connect/ssl/send/wait/receive)
-    /// derived from the CDP ResourceTiming on `Network.responseReceived`.
-    /// Only present when Chromium actually reported timing for the request.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timings: Option<Value>,
-    /// Protocol as reported by Chromium ("http/1.1", "h2", "h3", ...).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub protocol: Option<String>,
-    /// Remote IP address / port of the socket that served the response.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_ip: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_port: Option<i64>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct PacketSummary {
-    pub id: String,
-    pub ts: String,
-    pub url: String,
-    pub method: String,
-    #[serde(rename = "type")]
-    pub r#type: String,
-    pub status: Option<u16>,
-    pub mime_type: Option<String>,
-    pub error: Option<String>,
-    pub target_id: Option<String>,
-    pub target_title: Option<String>,
-    pub has_body: bool,
-    pub body_bytes: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub protocol: Option<String>,
-}
+// PacketRecord / PacketSummary / PacketQuery 已迁到 `packet_store`（P0 数据面），
+// 在本模块顶部 re-export —— 外部既有的 `crate::packet_capture::PacketRecord`
+// 等引用路径保持不变。
 
 // ======================= state =======================
 
@@ -202,7 +139,9 @@ struct WorkerHandle {
 #[derive(Default)]
 struct ProfileCapture {
     config: PacketCaptureConfig,
-    records: VecDeque<PacketRecord>,
+    /// 主存储 + 索引（P0）。记录不再以裸 `VecDeque` 保存：插入、逐出与索引
+    /// 更新必须经由 `PacketStore` 的方法一起发生，索引才不会漂移。
+    store: PacketStore,
     /// WebSocket / SSE frames, interleaved in arrival order. Frames vastly
     /// outnumber requests (a chatty socket sends hundreds per page), hence the
     /// larger default cap.
@@ -226,6 +165,20 @@ fn with_capture<R>(profile_id: &str, f: impl FnOnce(&mut ProfileCapture) -> R) -
 fn capture_config(profile_id: &str) -> PacketCaptureConfig {
     with_capture(profile_id, |c| c.config.clone())
 }
+
+/// 「缓冲上限」→ store 预算。`0` 是 UI 上的「不限制」，必须原样传递：旧实现
+/// 在 `buffer_size == 0` 时一条都不裁剪，预算若在这里兜一层 64 MiB，就等于
+/// 用户选了不限制却仍在丢记录。
+fn budget_for(cap_size: usize) -> MemoryBudget {
+    if cap_size == 0 {
+        MemoryBudget::UNLIMITED
+    } else {
+        MemoryBudget {
+            max_records: cap_size,
+            ..MemoryBudget::default()
+        }
+    }
+}
 fn status_json(profile_id: &str) -> Value {
     let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let cap = st.captures.get(profile_id);
@@ -240,7 +193,7 @@ fn status_json(profile_id: &str) -> Value {
             "profile_id": profile_id,
             "config": cap.config,
             "worker_alive": cap.worker.is_some(),
-            "count": cap.records.len(),
+            "count": cap.store.len(),
         }),
     }
 }
@@ -422,18 +375,20 @@ pub fn import_har(profile_id: &str, har: &Value) -> Result<Value> {
     {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         let c = st.captures.entry(profile_id.to_string()).or_default();
-        // Reverse push_front: the batch lands oldest-first at the head of the
-        // deque, which list() then walks newest-first as usual.
-        for e in entries.iter().rev() {
+        // P0：按 HAR 原顺序插入即可 —— seq 递增，而列表按 seq 降序遍历，于是
+        // 导入批次既保持 HAR 内部时序，又统一以「最新在前」呈现。
+        // 裁剪也不再手工 pop_back：store 的预算逐出删的是最小 seq（最旧）。
+        let want = budget_for(cap);
+        if c.store.budget().max_records != want.max_records {
+            c.store.set_budget(want);
+        }
+        for e in entries.iter() {
             let Some(mut rec) = har_entry_to_record(e) else {
                 continue;
             };
             rec.profile_id = profile_id.to_string();
-            c.records.push_front(rec);
+            c.store.insert(rec);
             imported += 1;
-        }
-        while c.records.len() > cap {
-            c.records.pop_back();
         }
     }
     Ok(json!({ "ok": true, "profile_id": profile_id, "imported": imported }))
@@ -459,6 +414,8 @@ fn har_entry_to_record(e: &Value) -> Option<PacketRecord> {
             .unwrap_or(json!({}))
     };
     Some(PacketRecord {
+        // Assigned by the store on insert; placeholder here.
+        seq: 0,
         id: format!("imp_{}", uuid::Uuid::new_v4().simple()),
         profile_id: String::new(),
         target_id: None,
@@ -520,7 +477,7 @@ pub fn archive_save(profile_id: &str, name: &str) -> Result<Value> {
         let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         st.captures
             .get(profile_id)
-            .map(|c| (c.records.iter().cloned().collect(), c.frames.iter().cloned().collect()))
+            .map(|c| (c.store.iter().cloned().collect(), c.frames.iter().cloned().collect()))
             .unwrap_or_default()
     };
     if records.is_empty() && frames.is_empty() {
@@ -595,7 +552,7 @@ pub fn archive_load(profile_id: &str, name: &str) -> Result<Value> {
     {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         let c = st.captures.entry(profile_id.to_string()).or_default();
-        c.records = records.into_iter().collect();
+        c.store.replace_all(records);
         c.frames = frames.into_iter().collect();
     }
     Ok(json!({
@@ -663,25 +620,25 @@ pub fn subscribe(profile_id: &str) -> broadcast::Receiver<PacketSummary> {
 }
 
 fn push_record(profile_id: &str, rec: PacketRecord) {
-    let (persist_line, summary) = {
+    // P0：序列化与配置读取都挪到锁外。配置只需读一次 —— `configure()` 走
+    // `refresh_worker()`，worker 重启后必然重新读到新配置，不会陈旧。
+    let (persist, cap_size) = with_capture(profile_id, |c| (c.config.persist, c.config.buffer_size));
+    let summary = to_summary(&rec);
+    let persist_line = if persist {
+        serde_json::to_string(&rec).ok()
+    } else {
+        None
+    };
+    {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         let cap = st.captures.entry(profile_id.to_string()).or_default();
-        // 0 = 不限制：保留本会话全部抓包（缓冲上限由 UI 的「缓冲上限」控制）。
-        let cap_size = cap.config.buffer_size;
-        let summary = to_summary(&rec);
-        cap.records.push_back(rec);
-        if cap_size > 0 {
-            while cap.records.len() > cap_size {
-                cap.records.pop_front();
-            }
+        // `buffer_size` 是唯一口径：>0 → 逐出到该条数；0（不限制）→ 一条不逐。
+        let want = budget_for(cap_size);
+        if cap.store.budget().max_records != want.max_records {
+            cap.store.set_budget(want);
         }
-        let line = if cap.config.persist {
-            cap.records.back().and_then(|r| serde_json::to_string(r).ok())
-        } else {
-            None
-        };
-        (line, summary)
-    };
+        cap.store.insert(rec);
+    }
     if let Some(line) = persist_line {
         if let Some(path) = packets_jsonl(profile_id) {
             use std::io::Write;
@@ -789,31 +746,9 @@ pub fn configure(profile_id: &str, patch: &PacketCapturePatch) -> Result<Value> 
     Ok(status_json(profile_id))
 }
 
-/// Structured capture query. Superset of the positional filters `list` accepts:
-/// the extra fields serve the console's search box (`status:>=400 domain:x`),
-/// and everything is evaluated server-side because full-text search needs the
-/// bodies, which never reach the client until a packet is opened.
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct PacketQuery {
-    pub limit: Option<usize>,
-    pub url: Option<String>,
-    /// Exact status ("404"), class ("4xx"), or "error" (>=400 or failed).
-    pub status: Option<String>,
-    pub method: Option<String>,
-    #[serde(rename = "type")]
-    pub kind: Option<String>,
-    /// Full-text over URL, request/response headers, request and response
-    /// bodies. Whitespace-separated terms must all match (AND).
-    pub q: Option<String>,
-    /// Host only, e.g. "api.example.com".
-    pub domain: Option<String>,
-    /// Substring of the MIME type, e.g. "json".
-    pub mime: Option<String>,
-    /// Minimum response body size in bytes.
-    pub min_size: Option<usize>,
-    /// Minimum duration in ms.
-    pub slower_than: Option<i64>,
-}
+// `PacketQuery` 已迁到 `packet_store`（在本模块顶部 re-export）。字段语义与
+// `record_matches` 一一对应：查询条件的**最终判定**始终在下面那个谓词里，
+// `PacketStore` 的索引只负责把候选集缩小。
 
 fn header_hit(h: &Value, needle: &str) -> bool {
     h.as_object()
@@ -955,20 +890,22 @@ pub fn record_matches(r: &PacketRecord, q: &PacketQuery) -> bool {
 }
 
 /// List captured packets, newest first, applying a structured query.
+///
+/// P0：查询下推到 `PacketStore` —— 它按索引选出候选集、按 seq 降序遍历，并在
+/// 凑够 `limit` 时立即停止（旧实现先收全量再 truncate）。最终判定仍由
+/// `record_matches` 完成，所以索引不会改变查询语义，最坏只是退化成全扫。
 pub fn list_query(profile_id: &str, q: &PacketQuery) -> Value {
     let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    let mut out: Vec<PacketSummary> = Vec::new();
-    if let Some(cap) = st.captures.get(profile_id) {
-        for r in cap.records.iter().rev() {
-            if !record_matches(r, q) {
-                continue;
-            }
-            out.push(to_summary(r));
-        }
-    }
-    if let Some(l) = q.limit {
-        out.truncate(l);
-    }
+    let out: Vec<PacketSummary> = match st.captures.get(profile_id) {
+        Some(cap) => cap
+            .store
+            .query(q, |r| record_matches(r, q))
+            .rows
+            .into_iter()
+            .map(to_summary)
+            .collect(),
+        None => Vec::new(),
+    };
     json!({ "profile_id": profile_id, "count": out.len(), "packets": out })
 }
 
@@ -994,6 +931,38 @@ pub fn list(
     )
 }
 
+/// P0：给测试用例运行器的一次性观测快照 —— 摘要 + 响应体一次取齐。
+///
+/// 返回 `(摘要 JSON（同 `list()` 形状）, id -> body_text)`。旧路径里断言评估
+/// 对每个断言都回调一次 `get()`：n 个断言就是 n 次「抢全局锁 + 把整条记录
+/// 序列化成 JSON」，在 `MAX_OBSERVED = 5000` 下退化成 O(n²)，而且会跟采集
+/// worker 抢同一把锁。现在锁只抢一次，断言侧只读纯内存的 map。
+///
+/// body 只在 `max_total_bytes` 预算内存在，所以快照额外占用的内存与 store
+/// 同量级；「不限制」口径下才会跟着放大（用户显式选择的结果）。
+pub fn observe(profile_id: &str, limit: usize) -> (Value, HashMap<String, String>) {
+    let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(cap) = st.captures.get(profile_id) else {
+        return (
+            json!({ "profile_id": profile_id, "count": 0, "packets": [] }),
+            HashMap::new(),
+        );
+    };
+    let take = if limit == 0 { usize::MAX } else { limit };
+    let mut packets: Vec<PacketSummary> = Vec::new();
+    let mut bodies: HashMap<String, String> = HashMap::new();
+    for rec in cap.store.iter_rev().take(take) {
+        if let Some(b) = rec.body_text.as_deref().filter(|b| !b.is_empty()) {
+            bodies.insert(rec.id.clone(), b.to_string());
+        }
+        packets.push(to_summary(rec));
+    }
+    (
+        json!({ "profile_id": profile_id, "count": packets.len(), "packets": packets }),
+        bodies,
+    )
+}
+
 /// One full record (headers + body). Errors with NOT_FOUND when absent.
 pub fn get(profile_id: &str, id: &str) -> Result<Value> {
     let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
@@ -1001,10 +970,10 @@ pub fn get(profile_id: &str, id: &str) -> Result<Value> {
         .captures
         .get(profile_id)
         .ok_or_else(|| anyhow!("no capture state for profile {profile_id}"))?;
+    // P0：走 `by_id` 索引 —— O(1)，不再线性扫描整轮抓包。
     let rec = cap
-        .records
-        .iter()
-        .find(|r| r.id == id)
+        .store
+        .get(id)
         .ok_or_else(|| anyhow!("packet {id} not found"))?;
     Ok(json!(rec))
 }
@@ -1012,8 +981,8 @@ pub fn get(profile_id: &str, id: &str) -> Result<Value> {
 /// Empty the in-memory buffer and delete the JSONL file when present.
 pub fn clear(profile_id: &str) -> Value {
     let removed = with_capture(profile_id, |c| {
-        let n = c.records.len();
-        c.records.clear();
+        let n = c.store.len();
+        c.store.clear();
         // Frames belong to the same session view: clearing the console should
         // not leave orphaned socket frames behind.
         c.frames.clear();
@@ -1787,6 +1756,8 @@ async fn finalize(
     push_record(
         profile_id,
         PacketRecord {
+            // Overwritten by the store on insert; monotonic seq is assigned there.
+            seq: 0,
             id: key,
             profile_id: profile_id.to_string(),
             target_id: if inf.target_id.is_empty() { None } else { Some(inf.target_id) },
@@ -2031,7 +2002,7 @@ pub fn export_har(profile_id: &str) -> Result<Value> {
         .captures
         .get(profile_id)
         .ok_or_else(|| anyhow!("no capture state for {profile_id}"))?;
-    let entries: Vec<Value> = cap.records.iter().map(record_to_har_entry).collect();
+    let entries: Vec<Value> = cap.store.iter().map(record_to_har_entry).collect();
     Ok(json!({
         "log": {
             "version": "1.2",
