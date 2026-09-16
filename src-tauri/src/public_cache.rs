@@ -700,7 +700,7 @@ mod tests {
         // 全局计数同步累加
         assert_eq!((snap.hits, snap.misses, snap.stored), (1, 1, 1));
         // 会话计数可被取走，且取一次后即空
-        let sum = take_session_summary("profA");
+        let sum = take_session_summary("profA").expect("profA session summary");
         assert_eq!(sum.pointer("/misses").and_then(|v| v.as_u64()), Some(1));
         assert_eq!(sum.pointer("/hits").and_then(|v| v.as_u64()), Some(1));
         assert!(counters_snapshot().sessions.get("profA").is_none());

@@ -1,5 +1,10 @@
 // forxybrowser — Tauri backend.
 #![recursion_limit = "512"]
+// `cargo check --all-targets` 会把 lib 当成 test 二进制再编一遍（`[lib] test = false`
+// 只挡运行、不挡类型检查）。该 target 在本仓库的 Windows 上永远跑不起来（comctl32 v5
+// 缺 TaskDialogIndirect），而 test 模式下 `pub` 不再算可达 → 会刷出 ~460 条 "never used"。
+// 只静音 dead_code：unused_imports / unused_variables 这类真问题仍然会报。
+#![cfg_attr(test, allow(dead_code))]
 
 mod profile_icon;
 mod api_keys;
