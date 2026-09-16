@@ -800,7 +800,8 @@ fn packet_store_query_uses_index_and_terminates_early() {
         s.insert(mk(i));
     }
 
-    // (1) 方法索引：POST 只有 10 条候选，limit=3 → 只扫 3 条；索引 key 大小写归一
+    // (1) 方法索引：POST 只有 10 条候选，limit=3 → 扫 3 条就够，多扫的那 1 条是
+    // `has_more` 的探测成本（limit + 1 探测法，见 `QueryOutcome::has_more`）。
     let q = PacketQuery {
         limit: Some(3),
         method: Some("post".into()),
@@ -808,11 +809,13 @@ fn packet_store_query_uses_index_and_terminates_early() {
     };
     let out = s.query(&q, |r| record_matches(r, &q));
     assert_eq!(out.rows.len(), 3);
-    assert_eq!(out.scanned, 3, "索引把候选集压到 10 条，取 3 条只该扫 3 条");
+    assert_eq!(out.scanned, 4, "索引把候选集压到 10 条；3 条 + 1 条探测 = 4");
+    assert!(out.has_more, "POST 有 10 条候选，3 条一页后面还有");
     assert_eq!(
         out.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         vec!["r180", "r160", "r140"]
     );
+    assert_eq!(out.next_cursor, Some(out.rows.last().unwrap().seq));
 
     // (2) 状态码索引：5xx 候选就是那 40 条
     let q5 = PacketQuery {
@@ -834,7 +837,7 @@ fn packet_store_query_uses_index_and_terminates_early() {
     assert!(outboth.rows.is_empty());
     assert_eq!(outboth.scanned, 0, "候选集交集为空 → 不该再跑任何谓词");
 
-    // (4) 无索引条件（全文）退化为全扫，但凑够 limit 必须立刻停
+    // (4) 无索引条件（全文）退化为全扫，但凑够 limit 必须立刻停（+1 探测）
     let qq = PacketQuery {
         limit: Some(5),
         q: Some("api.example.com".into()),
@@ -842,12 +845,16 @@ fn packet_store_query_uses_index_and_terminates_early() {
     };
     let outq = s.query(&qq, |r| record_matches(r, &qq));
     assert_eq!(outq.rows.len(), 5);
-    assert_eq!(outq.scanned, 5, "全扫路径也必须提前终止");
+    assert_eq!(outq.scanned, 6, "全扫路径也必须提前终止（5 条 + 1 条探测）");
+    assert!(outq.has_more);
 
     // (5) 最硬的一条：索引只准"多给候选"，结果必须与暴力全扫逐条一致。
+    // 游标维度一起进暴力对照 —— 游标是**排他**的（`seq < before_seq`），
+    // 边界最容易写成 <= 或漏一条，所以专门在 `before = 某条的 seq` 上取值。
     let brute = |q: &PacketQuery| -> Vec<String> {
         let mut v: Vec<String> = s
             .iter_rev()
+            .filter(|r| r.seq < q.before_seq.unwrap_or(u64::MAX))
             .filter(|r| record_matches(r, q))
             .map(|r| r.id.clone())
             .collect();
@@ -863,20 +870,168 @@ fn packet_store_query_uses_index_and_terminates_early() {
     ];
     for status in statuses {
         for method in [None, Some("GET"), Some("post"), Some("DELETE")] {
-            let q = PacketQuery {
-                status: Some(status.to_string()),
-                method: method.map(str::to_string),
-                ..Default::default()
-            };
-            let got: Vec<String> = s
-                .query(&q, |r| record_matches(r, &q))
-                .rows
-                .iter()
-                .map(|r| r.id.clone())
-                .collect();
-            assert_eq!(got, brute(&q), "status={status:?} method={method:?}");
+            for (limit, before) in [
+                (None, None),
+                (Some(7), None),
+                (Some(7), Some(200)), // 第 200 条的 seq（= 最新一条）
+                (Some(7), Some(150)), // 游标落在中间
+                (Some(7), Some(1)),   // 游标 = 最旧一条的 seq → 必空
+            ] {
+                let q = PacketQuery {
+                    limit,
+                    before_seq: before,
+                    status: Some(status.to_string()),
+                    method: method.map(str::to_string),
+                    ..Default::default()
+                };
+                let got: Vec<String> = s
+                    .query(&q, |r| record_matches(r, &q))
+                    .rows
+                    .iter()
+                    .map(|r| r.id.clone())
+                    .collect();
+                assert_eq!(
+                    got,
+                    brute(&q),
+                    "status={status:?} method={method:?} limit={limit:?} before={before:?}"
+                );
+            }
         }
     }
+}
+
+/// P1-γ：seq 游标分页必须**不重不漏**，且「翻到底」与「游标被逐出」是两种
+/// 不同的状态（`has_more=false` vs `stale=true`），客户端据此给不同提示。
+#[test]
+fn packet_cursor_pages_without_gaps_or_duplicates() {
+    use forxybrowser_lib::packet_capture::{record_matches, PacketQuery};
+    use forxybrowser_lib::packet_store::{MemoryBudget, PacketRecord, PacketStore};
+
+    let mk = |i: usize| -> PacketRecord {
+        serde_json::from_value(pkt_value(
+            &format!("r{i}"),
+            &format!("https://api.example.com/v1/item/{i}"),
+            if i % 3 == 0 { "POST" } else { "GET" },
+            Some(200),
+            None,
+            Some(&format!("{{\"i\":{i}}}")),
+        ))
+        .unwrap()
+    };
+    let mut s = PacketStore::new();
+    for i in 0..25 {
+        s.insert(mk(i));
+    }
+    // 25 条 → seq 1..25；列表方向是"新→旧"，所以全量基线的第一条是 r24。
+    let ids_of = |rows: &[&PacketRecord]| -> Vec<String> {
+        rows.iter().map(|r| r.id.clone()).collect()
+    };
+    let all_q = PacketQuery::default();
+    let all = ids_of(&s.query(&all_q, |r| record_matches(r, &all_q)).rows);
+    assert_eq!(all.len(), 25);
+    assert_eq!(all[0], "r24");
+    assert_eq!(all[24], "r0");
+
+    // 每页 7 条翻到底：拼接结果必须与全量**逐条一致**（不重不漏）
+    let mut got: Vec<String> = Vec::new();
+    let mut cursor: Option<u64> = None;
+    let mut pages = 0;
+    let mut last_has_more = true;
+    loop {
+        pages += 1;
+        assert!(pages < 20, "分页不收敛");
+        let q = PacketQuery {
+            limit: Some(7),
+            before_seq: cursor,
+            ..Default::default()
+        };
+        let out = s.query(&q, |r| record_matches(r, &q));
+        assert!(out.rows.len() <= 7);
+        assert!(!out.stale, "没有任何逐出，游标不该过期");
+        last_has_more = out.has_more;
+        // 硬约束：有更多 ⟺ 给游标。本页为空、或到底了都是 None。
+        assert_eq!(out.next_cursor.is_some(), out.has_more);
+        if out.rows.is_empty() {
+            assert!(out.next_cursor.is_none(), "空页不给游标");
+            break;
+        }
+        if out.has_more {
+            // 本页最旧那条的 seq 就是下一页游标
+            assert_eq!(out.next_cursor, Some(out.rows.last().unwrap().seq));
+        }
+        cursor = out.next_cursor;
+        got.extend(ids_of(&out.rows));
+        if !out.has_more {
+            break;
+        }
+    }
+    assert_eq!(pages, 4, "25 条 / 每页 7 条 = 4 页（7+7+7+4）");
+    assert!(!last_has_more, "最后一页必须明确报「没有更多」");
+    assert_eq!(got, all, "分页拼接必须与全量逐条一致");
+
+    // 翻到真正的末尾之后再要一页：空结果、没有更多、且**不是** stale
+    let q_end = PacketQuery {
+        limit: Some(7),
+        before_seq: Some(1), // 最旧一条 r0 的 seq
+        ..Default::default()
+    };
+    let end = s.query(&q_end, |r| record_matches(r, &q_end));
+    assert!(end.rows.is_empty());
+    assert!(!end.has_more);
+    assert!(end.next_cursor.is_none(), "空页不给游标");
+    assert!(!end.stale, "「翻完了」和「游标被逐出」不能混为一谈");
+
+    // 分页期间又来新包：游标是 seq 而不是 offset，所以第二页**一条都不会错位**。
+    // （换成 offset=7 的话，新包会把窗口整体推后 → 第 8..14 条被跳过。）
+    let q1 = PacketQuery {
+        limit: Some(7),
+        ..Default::default()
+    };
+    let page1 = s.query(&q1, |r| record_matches(r, &q1));
+    let c1 = page1.next_cursor.expect("第一页有游标");
+    assert!(page1.has_more);
+    for i in 25..28 {
+        s.insert(mk(i)); // 3 条新包，seq 26..28
+    }
+    let q2 = PacketQuery {
+        limit: Some(7),
+        before_seq: Some(c1),
+        ..Default::default()
+    };
+    let page2 = s.query(&q2, |r| record_matches(r, &q2));
+    assert_eq!(
+        ids_of(&page2.rows),
+        vec!["r17", "r16", "r15", "r14", "r13", "r12", "r11"],
+        "新到的包只应出现在更前面，不能挤掉第二页的内容"
+    );
+
+    // 逐出把游标那条吃掉：空结果 + `stale=true`（客户端该提示「更早的记录已被逐出」）
+    let mut tiny = PacketStore::with_budget(MemoryBudget {
+        max_records: 10,
+        max_total_bytes: usize::MAX,
+    });
+    for i in 0..10 {
+        tiny.insert(mk(i)); // seq 1..10
+    }
+    let t1 = tiny.query(&q1, |r| record_matches(r, &q1));
+    let tc = t1.next_cursor.expect("有游标");
+    assert!(t1.has_more);
+    for i in 10..20 {
+        tiny.insert(mk(i)); // seq 11..20，最旧的 10 条被预算逐出
+    }
+    assert_eq!(tiny.oldest_seq(), Some(11));
+    assert_eq!(tiny.evicted(), 10);
+    let t2 = tiny.query(
+        &PacketQuery {
+            limit: Some(7),
+            before_seq: Some(tc),
+            ..Default::default()
+        },
+        |r| record_matches(r, &q1),
+    );
+    assert!(t2.rows.is_empty(), "游标之前的数据已被逐出");
+    assert!(!t2.has_more);
+    assert!(t2.stale, "游标指向的记录已不在缓冲里 → 必须标记 stale");
 }
 
 /// 逐出必须同时收拾主存储与全部索引：不能留下"幽灵记录"（by_id 指向已删 seq）
@@ -1318,6 +1473,54 @@ fn tail_load_reads_last_n_records() {
         ..Default::default()
     };
     assert_eq!(pc::list_query(pid2, &q_post)["count"], 30);
+
+    // P1-γ：对外 JSON 契约带上分页三件套；不带游标时从最新一条开始
+    let first = pc::list_query(
+        pid2,
+        &PacketQuery {
+            limit: Some(250),
+            ..Default::default()
+        },
+    );
+    assert_eq!(first["count"], 250);
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["stale"], false);
+    let c1 = first["next_cursor"].as_u64().expect("第一页给出游标");
+    // 装载按 p0..p599 顺序发号（seq = i + 1），第一页 250 条 = p599..p350，
+    // 所以游标 = p350 的 seq = 351。行里不带 seq 字段是有意的：游标只出现一次，
+    // 没必要让每一行都为它付 4 字节。
+    assert_eq!(c1, 351);
+    assert_eq!(ids_of(&first).last().unwrap(), "p350");
+
+    // 顺着游标翻到底：总条数、顺序、去重三项都要和全量基线一致
+    let all_ids = ids_of(&pc::list(pid2, None, None, None, None, None));
+    let mut paged: Vec<String> = ids_of(&first);
+    let mut cursor = Some(c1);
+    let mut guard = 0;
+    while let Some(c) = cursor {
+        guard += 1;
+        assert!(guard < 10, "分页不收敛");
+        let page = pc::list_query(
+            pid2,
+            &PacketQuery {
+                limit: Some(250),
+                before_seq: Some(c),
+                ..Default::default()
+            },
+        );
+        assert_eq!(page["stale"], false, "没有逐出，游标不该过期");
+        paged.extend(ids_of(&page));
+        cursor = if page["has_more"] == true {
+            Some(page["next_cursor"].as_u64().expect("还有更多就必须给游标"))
+        } else {
+            assert!(page["next_cursor"].is_null(), "最后一页不给游标");
+            None
+        };
+    }
+    assert_eq!(paged, all_ids, "分页拼接必须与全量逐条一致");
+    assert_eq!(paged.len(), 600);
+    assert_eq!(paged[250], "p349", "第二页从第一页最旧那条**之前**继续（排他）");
+    assert_eq!(paged.last().unwrap(), "p0");
 
     // clear 同时清缓冲、删 JSONL，并把来源标记回「实时」
     pc::clear(pid);

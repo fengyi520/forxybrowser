@@ -29,7 +29,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::cdp_conn::{CdpConn, CdpHandle, Timeout};
 use crate::packet_store::{
-    FrameOutcome, FrameStore, JsonlSink, MemoryBudget, PacketStore, DEFAULT_FRAME_CAP,
+    FrameOutcome, FrameStore, JsonlSink, MemoryBudget, PacketStore, QueryOutcome, DEFAULT_FRAME_CAP,
     MAX_FRAME_BYTES,
 };
 use crate::process::Tracker;
@@ -1082,19 +1082,36 @@ pub fn record_matches(r: &PacketRecord, q: &PacketQuery) -> bool {
 /// P0：查询下推到 `PacketStore` —— 它按索引选出候选集、按 seq 降序遍历，并在
 /// 凑够 `limit` 时立即停止（旧实现先收全量再 truncate）。最终判定仍由
 /// `record_matches` 完成，所以索引不会改变查询语义，最坏只是退化成全扫。
+///
+/// P1-γ：返回体带 `has_more` / `next_cursor` / `stale`（见 `PacketQuery::before_seq`）。
+/// **刻意没有 `total`**：统计总数必须扫完候选集，会把上面的提前终止作废。
 pub fn list_query(profile_id: &str, q: &PacketQuery) -> Value {
     let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    let out: Vec<PacketSummary> = match st.captures.get(profile_id) {
-        Some(cap) => cap
-            .store
-            .query(q, |r| record_matches(r, q))
-            .rows
-            .into_iter()
-            .map(to_summary)
-            .collect(),
-        None => Vec::new(),
+    let QueryOutcome {
+        rows,
+        has_more,
+        next_cursor,
+        stale,
+        ..
+    } = match st.captures.get(profile_id) {
+        Some(cap) => cap.store.query(q, |r| record_matches(r, q)),
+        None => QueryOutcome {
+            rows: Vec::new(),
+            scanned: 0,
+            has_more: false,
+            next_cursor: None,
+            stale: false,
+        },
     };
-    json!({ "profile_id": profile_id, "count": out.len(), "packets": out })
+    let out: Vec<PacketSummary> = rows.into_iter().map(to_summary).collect();
+    json!({
+        "profile_id": profile_id,
+        "count": out.len(),
+        "packets": out,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "stale": stale,
+    })
 }
 
 /// List captured packets, newest first, with optional filters.

@@ -127,6 +127,13 @@ pub struct PacketQuery {
     pub min_size: Option<usize>,
     /// Minimum duration in ms.
     pub slower_than: Option<i64>,
+    /// 分页游标：**只取 `seq < before_seq` 的记录**（P1-γ）。
+    ///
+    /// 语义就是「上一页最旧那一条的 seq」，客户端把它原样回传即可翻到更早的
+    /// 一页。不用 offset：`seq` 是单调主键，逐出只会从最旧端发生，所以按
+    /// `seq` 往下翻永远不会因为新包到达而错位或漏条——offset 在同一个场景下
+    /// 会既重复又漏。缺省 = 从最新一条开始（第一页）。
+    pub before_seq: Option<u64>,
 }
 
 // ======================= 内存预算 =======================
@@ -278,9 +285,25 @@ fn index_remove(idx: &mut PacketIndex, seq: u64, r: &PacketRecord) {
 
 /// `scanned` = 实际做过谓词判定的记录数。索引生效时它应远小于 `len()`；
 /// 这是「索引是否真的用上」的确定性证据（比断言耗时稳）。
+///
+/// 后三个字段是 P1-γ 的分页契约（见 [`PacketQuery::before_seq`]）。**刻意不提供
+/// `total`**：算总数必须扫完整个候选集，会把 P0 的提前终止彻底作废；客户端的
+/// 「还有没有更多」由 `has_more` 回答，「已经翻了多少」由客户端自己累加。
 pub struct QueryOutcome<'a> {
     pub rows: Vec<&'a PacketRecord>,
     pub scanned: usize,
+    /// 更早的一页还有命中。实现是 `limit + 1` 探测法：多取一条就知道，
+    /// 代价是最多多跑一次谓词。`limit` 缺省（不限条数）时恒为 `false`。
+    pub has_more: bool,
+    /// 下一页游标 = 本页最旧一条的 `seq`。**只在 `has_more == true` 时给出**，
+    /// 所以 `next_cursor.is_some()` 恒等于 `has_more`：本页为空、或已经翻到底，
+    /// 都是 `None`。这样客户端就算只判断 `if let Some(c) = next_cursor` 也不会
+    /// 死循环。
+    pub next_cursor: Option<u64>,
+    /// 游标失效：`before_seq` 指向的那条记录已被逐出（或已被 `clear`）。
+    /// 此时 `rows` 必为空，客户端该提示「更早的记录已被内存预算逐出」并重置到
+    /// 第一页 —— 而不是把它当成「没有更多了」。
+    pub stale: bool,
 }
 
 // ======================= 主存储 =======================
@@ -338,6 +361,12 @@ impl PacketStore {
         self.next_seq
     }
 
+    /// 缓冲里最旧的 `seq`（`None` = 空）。逐出只会从最旧端发生，所以
+    /// 「游标 < 最旧」等价于「游标指向的那条已经被逐出」——`stale` 的判定依据。
+    pub fn oldest_seq(&self) -> Option<u64> {
+        self.records.keys().next().copied()
+    }
+
     pub fn budget(&self) -> MemoryBudget {
         self.budget
     }
@@ -374,10 +403,14 @@ impl PacketStore {
         self.records.values().rev()
     }
 
-    /// 结构化查询：索引选候选集 → seq 降序 → `matches` 兜底 → 凑够 limit 即停。
+    /// 结构化查询：索引选候选集 → seq 降序（可带 `before_seq` 游标）→ `matches`
+    /// 兜底 → 凑够 limit 即停。
     ///
     /// `matches` 由调用方传入（`packet_capture::record_matches`），因此本模块
     /// 不含任何 HTTP 语义，只负责「缩小范围 + 提前终止」。
+    ///
+    /// 游标只是把遍历**起点**从「最新」挪到「`before_seq` 之前」，所以：
+    /// 候选集仍然是超集，索引语义不变；`scanned` 也只跟本页有关。
     pub fn query<F>(&self, q: &PacketQuery, matches: F) -> QueryOutcome<'_>
     where
         F: Fn(&PacketRecord) -> bool,
@@ -386,37 +419,72 @@ impl PacketStore {
         let mut out: Vec<&PacketRecord> = Vec::new();
         let mut scanned = 0usize;
         if limit == 0 || self.records.is_empty() {
-            return QueryOutcome { rows: out, scanned };
+            return QueryOutcome {
+                rows: out,
+                scanned,
+                has_more: false,
+                next_cursor: None,
+                stale: false,
+            };
         }
+        // `stale` 只在游标那条**已经不在缓冲里**时为真（逐出必然先吃掉最旧的
+        // 那批，所以判据就是 `before_seq < oldest_seq()`）。
+        let stale = match (q.before_seq, self.oldest_seq()) {
+            (Some(b), Some(oldest)) => b < oldest,
+            _ => false,
+        };
+        // 多取一条用来判定 `has_more`；saturating 让「不限条数」这一路不会溢出。
+        let want = limit.saturating_add(1);
+        // 游标缺省 = u64::MAX（全部 seq 都 `< u64::MAX`），即从最新一条开始。
+        let before = q.before_seq.unwrap_or(u64::MAX);
 
         match self.candidate_seqs(q) {
             Some(cands) => {
-                out.reserve(limit.min(cands.len()));
-                for seq in cands.iter().rev() {
+                out.reserve(want.min(cands.len()));
+                for seq in cands.range(..before).rev() {
                     let Some(r) = self.records.get(seq) else { continue };
                     scanned += 1;
                     if matches(r) {
                         out.push(r);
-                        if out.len() >= limit {
+                        if out.len() >= want {
                             break;
                         }
                     }
                 }
             }
             None => {
-                out.reserve(limit.min(self.records.len()));
-                for r in self.records.values().rev() {
+                out.reserve(want.min(self.records.len()));
+                for (_, r) in self.records.range(..before).rev() {
                     scanned += 1;
                     if matches(r) {
                         out.push(r);
-                        if out.len() >= limit {
+                        if out.len() >= want {
                             break;
                         }
                     }
                 }
             }
         }
-        QueryOutcome { rows: out, scanned }
+        // 多出来的那条是「下一页的第一条」，本页不要它。`out` 是"新→旧"，
+        // 所以多出来的必然在末尾。
+        let has_more = limit != usize::MAX && out.len() > limit;
+        if has_more {
+            out.pop();
+        }
+        // 已经到底就不给游标：让 `next_cursor.is_some() == has_more` 成为硬约束，
+        // 客户端只判断游标存在与否也不会空转。
+        let next_cursor = if has_more {
+            out.last().map(|r| r.seq)
+        } else {
+            None
+        };
+        QueryOutcome {
+            rows: out,
+            scanned,
+            has_more,
+            next_cursor,
+            stale,
+        }
     }
 
     /// 哪些过滤条件能翻译成索引候选集？
