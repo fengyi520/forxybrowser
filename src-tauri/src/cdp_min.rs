@@ -1,13 +1,18 @@
 //! Minimal browser-level CDP client, just enough for the OpenAI gateway's
 //! page tools: attach to the (single) page target and call Runtime/Page on it.
-//! One short-lived connection per command — the gateway's QPS is tiny, and
-//! stateless calls survive engine restarts without bookkeeping.
+//!
+//! 连接按 profile **池化**（见下面的 `POOL`）：一条浏览器级 WebSocket + 一个
+//! 常驻 page session，命令与事件的路由交给 `cdp_conn`。
+//!
+//! 旧实现是「每条命令新建一次连接」（`connect_async` + `Target.getTargets`
+//! + `Target.attachToTarget`，用完即弃），在自动化循环里等于每步一次握手：
+//! 脚本录制的 300ms 轮询 `record_poll` 就是**每秒建 3.3 条 WebSocket**，
+//! 20 步的 agent 脚本是 20 次握手。这里就是那个循环的修复点。
 
 use anyhow::{anyhow, Context, Result};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::Message;
 
+use crate::cdp_conn::{CdpConn, CdpHandle, Timeout};
 use crate::process::Tracker;
 
 /// How long a single command may take (page loads included).
@@ -52,18 +57,30 @@ fn rand_f64_range(lo: f64, hi: f64) -> f64 {
 }
 
 
+/// 一个 profile 的常驻连接：浏览器级 socket 的句柄 + 当前 page session。
+///
+/// 句柄可以 clone 出去并发调用；旧结构把 socket 所有权攥在自己手里，所以只能
+/// 由 `attach()` 的调用者在一条命令内用完即弃。
+#[derive(Clone)]
 struct Attached {
-    ws: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    handle: CdpHandle,
+    /// 当前 page session。空 = 只连了浏览器端点、还没 attach 任何 target
+    /// （浏览器级命令如 `Network.getCookies` 不需要 page session）。
     session: String,
-    next_id: u64,
+    /// 当前 page session 对应的 target；空表示还没挂。
+    target_id: String,
 }
 
-/// Per-profile page target chosen via `switch_tab`. `attach` prefers this
-/// over "the first page target" (Chromium orders targets by creation), so
-/// page tools after a switch actually talk to the chosen tab instead of the
-/// original one.
+impl Attached {
+    /// 订阅事件总线。**必须在触发事件的那条命令之前调用**（broadcast 不带历史）。
+    fn subscribe(&self) -> crate::cdp_conn::EventStream {
+        self.handle.subscribe()
+    }
+}
+
+/// Per-profile page target chosen via `switch_tab`. 取池重建时优先用它，而不是
+/// "第一个 page target"（Chromium 按创建顺序排），这样即使连接被重建，切过页
+/// 之后页面工具还是打在选中的那一页。
 static SELECTED_TARGET: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
@@ -89,21 +106,119 @@ fn forget_target(profile_id: &str, target_id: &str) {
     }
 }
 
-/// Connect to the profile's browser endpoint and attach (flattened) to the
-/// remembered or first page target.
-async fn attach(profile_id: &str) -> Result<Attached> {
+// ======================= 连接池 =======================
+
+/// 空闲多久就丢弃这条连接。profile 停止时 socket 会自己断（reader 会标记
+/// dead），这里处理的是"浏览器还在、但这条连接已经没人用"的情况。
+const POOL_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+struct PoolEntry {
+    handle: CdpHandle,
+    session: String,
+    target_id: String,
+    last_used: std::time::Instant,
+}
+
+static POOL: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, PoolEntry>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// 串行化「首次建连 / 首次 attach」：并发调用不该为同一个 profile 各建一条
+/// 连接、各挂一个 session。
+static POOL_CREATE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// 取池里的可用连接，顺手清掉已死 / 空闲超时的条目。
+fn pool_get(profile_id: &str) -> Option<Attached> {
+    let now = std::time::Instant::now();
+    let mut g = POOL.lock().unwrap_or_else(|p| p.into_inner());
+    g.retain(|_, e| !e.handle.is_closed() && now.duration_since(e.last_used) < POOL_IDLE_TTL);
+    let e = g.get_mut(profile_id)?;
+    e.last_used = now;
+    Some(Attached { handle: e.handle.clone(), session: e.session.clone(), target_id: e.target_id.clone() })
+}
+
+fn pool_put(profile_id: &str, st: &Attached) {
+    let mut g = POOL.lock().unwrap_or_else(|p| p.into_inner());
+    g.insert(
+        profile_id.to_string(),
+        PoolEntry {
+            handle: st.handle.clone(),
+            session: st.session.clone(),
+            target_id: st.target_id.clone(),
+            last_used: std::time::Instant::now(),
+        },
+    );
+}
+
+/// 丢掉某 profile 的常驻连接（profile 退出时调用；连接随最后一个句柄消失而关闭）。
+pub fn forget_profile(profile_id: &str) {
+    POOL.lock().unwrap_or_else(|p| p.into_inner()).remove(profile_id);
+    SELECTED_TARGET.lock().unwrap_or_else(|p| p.into_inner()).remove(profile_id);
+}
+
+/// 连上浏览器端点（不 attach 任何 target）。
+async fn open_handle(profile_id: &str) -> Result<CdpHandle> {
     let cdp = Tracker::shared()
         .cdp(profile_id)
         .ok_or_else(|| anyhow!("profile {profile_id} is not running with CDP — start it first"))?;
-    let (ws, _) = tokio_tungstenite::connect_async(&cdp.web_socket_debugger_url)
+    let conn = CdpConn::open(&cdp.web_socket_debugger_url, Timeout::After(CALL_TIMEOUT))
         .await
         .context("connect to browser CDP")?;
-    let mut st = Attached { ws, session: String::new(), next_id: 1 };
+    // `conn` 随作用域结束被丢掉没关系：只要还有句柄活着，socket 就活着。
+    Ok(conn.handle())
+}
 
-    // List targets and attach to the remembered (or first) normal page.
-    let targets = raw_call(&mut st, None, "Target.getTargets", json!({})).await?;
+/// 只要浏览器级连接（不要求存在 page target）。
+/// 浏览器级命令（`Network.*Cookies`、`Target.getTargets`、`Target.createTarget`）
+/// 走这条路径 —— 它们必须在还没有任何标签页时也能用。
+async fn browser_handle(profile_id: &str) -> Result<Attached> {
+    if let Some(st) = pool_get(profile_id) {
+        return Ok(st);
+    }
+    let _guard = POOL_CREATE.lock().await;
+    // 双重检查：等锁期间别人可能已经建好了。
+    if let Some(st) = pool_get(profile_id) {
+        return Ok(st);
+    }
+    let st = Attached {
+        handle: open_handle(profile_id).await?,
+        session: String::new(),
+        target_id: String::new(),
+    };
+    pool_put(profile_id, &st);
+    Ok(st)
+}
+
+/// 取一条**带 page session** 的常驻连接；池里那条还没挂 page 就挂上选中的
+/// （或第一个）target。
+async fn attach(profile_id: &str) -> Result<Attached> {
+    if let Some(st) = pool_get(profile_id) {
+        if !st.session.is_empty() {
+            return Ok(st);
+        }
+    }
+    let _guard = POOL_CREATE.lock().await;
+    if let Some(st) = pool_get(profile_id) {
+        if !st.session.is_empty() {
+            return Ok(st);
+        }
+    }
+    let handle = match pool_get(profile_id) {
+        Some(st) => st.handle,
+        None => open_handle(profile_id).await?,
+    };
+    let target_id = pick_page_target(profile_id, &handle).await?;
+    let session = attach_session(&handle, &target_id).await?;
+    let st = Attached { handle, session, target_id };
+    pool_put(profile_id, &st);
+    Ok(st)
+}
+
+/// 选要挂的 page target：`switch_tab` 记住的那个还在就用它，否则第一个 page。
+async fn pick_page_target(profile_id: &str, handle: &CdpHandle) -> Result<String> {
+    let targets = handle.call(None, "Target.getTargets", json!({})).await?;
     let pages: Vec<String> = targets
-        .pointer("/result/targetInfos")
+        .pointer("/targetInfos")
         .and_then(|v| v.as_array())
         .map(|list| {
             list.iter()
@@ -115,68 +230,45 @@ async fn attach(profile_id: &str) -> Result<Attached> {
     if pages.is_empty() {
         return Err(anyhow!("no page target found"));
     }
-    // Prefer the tab chosen by switch_tab; fall back to the first page when
-    // it was closed and the stale entry was never cleaned up.
-    let remembered = selected_target(profile_id);
-    let target_id = match remembered {
+    // 记住的那个可能已经被关掉了（陈旧条目），退回第一个 page。
+    Ok(match selected_target(profile_id) {
         Some(id) if pages.iter().any(|p| *p == id) => id,
         _ => pages[0].clone(),
-    };
+    })
+}
 
-    let attached = raw_call(
-        &mut st,
-        None,
-        "Target.attachToTarget",
-        json!({ "targetId": target_id, "flatten": true }),
-    )
-    .await?;
-    st.session = attached
-        .pointer("/result/sessionId")
+/// 在既有连接上 flatten-attach 到某个 target，返回 sessionId。
+async fn attach_session(handle: &CdpHandle, target_id: &str) -> Result<String> {
+    let res = handle
+        .call(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }))
+        .await?;
+    let session = res
+        .pointer("/sessionId")
         .and_then(|s| s.as_str())
         .unwrap_or_default()
         .to_string();
-    if st.session.is_empty() {
+    if session.is_empty() {
         return Err(anyhow!("attach returned no sessionId"));
     }
-    Ok(st)
+    Ok(session)
 }
 
-/// One CDP command on the socket; `session` selects browser- vs page-level.
+/// 保持改动前的返回形态：**整条响应消息**（调用方仍用 `/result/...` 取字段）。
+/// `cdp_conn::CdpHandle::call` 只返回 `result` 本身，这里包一层，几十处
+/// pointer 路径就不用动。
 async fn raw_call(
-    st: &mut Attached,
+    st: &Attached,
     session: Option<&str>,
     method: &str,
     params: Value,
 ) -> Result<Value> {
-    st.next_id += 1;
-    let id = st.next_id;
-    let mut msg = json!({ "id": id, "method": method, "params": params });
-    if let Some(s) = session {
-        msg["sessionId"] = json!(s);
-    }
-    st.ws.send(Message::Text(msg.to_string())).await?;
-
-    // Drain until the response with our id arrives; skip events.
-    let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
-    loop {
-        let msg = tokio::time::timeout_at(deadline, st.ws.next())
-            .await
-            .map_err(|_| anyhow!("CDP {method} timed out"))?;
-        let msg = msg.ok_or_else(|| anyhow!("CDP socket closed"))??;
-        let Message::Text(text) = msg else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-        if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
-            if let Some(err) = v.get("error") {
-                return Err(anyhow!("CDP {method}: {err}"));
-            }
-            return Ok(v);
-        }
-    }
+    let result = st.handle.call(session, method, params).await?;
+    Ok(json!({ "result": result }))
 }
 
 /// Run `method`/`params` on the attached page target.
 async fn page_call(
-    st: &mut Attached,
+    st: &Attached,
     method: &str,
     params: Value,
 ) -> Result<Value> {
@@ -208,31 +300,29 @@ pub async fn evaluate(profile_id: &str, expression: &str) -> Result<Value> {
 
 /// Navigate and wait for the load event (or timeout — then report readyState).
 pub async fn navigate(profile_id: &str, url: &str, wait_load: bool) -> Result<Value> {
-    let mut st = attach(profile_id).await?;
+    let st = attach(profile_id).await?;
     let session = st.session.clone();
-    let res = page_call(&mut st, "Page.navigate", json!({ "url": url })).await?;
+    // 订阅必须早于 navigate：事件总线不带历史，先发命令再订阅就可能漏掉已经
+    // 在路上的 loadEventFired（拿到 20s 超时是这里唯一的表现）。
+    let mut events = if wait_load { Some(st.subscribe()) } else { None };
+    let res = page_call(&st, "Page.navigate", json!({ "url": url })).await?;
     if let Some(err) = res.get("error") {
         return Err(anyhow!("navigate: {err}"));
     }
-    if !wait_load {
+    let Some(events) = events.as_mut() else {
         return Ok(json!({ "started": true, "url": url }));
-    }
+    };
     // Wait for loadEventFired on this session (up to 20s), then read the state.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        let msg = tokio::time::timeout_at(deadline, st.ws.next())
-            .await
-            .map_err(|_| anyhow!("load timeout"))?;
-        let msg = msg.ok_or_else(|| anyhow!("CDP socket closed"))??;
-        let Message::Text(text) = msg else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-        if v.get("sessionId").and_then(|s| s.as_str()) == Some(session.as_str())
-            && v.get("method").and_then(|m| m.as_str()) == Some("Page.loadEventFired")
-        {
-            break;
-        }
-    }
-    let state = page_call(&mut st, "Runtime.evaluate", json!({
+    events
+        .wait_event(
+            Some(&session),
+            "Page.loadEventFired",
+            |_| true,
+            std::time::Duration::from_secs(20),
+        )
+        .await
+        .map_err(|_| anyhow!("load timeout"))?;
+    let state = page_call(&st, "Runtime.evaluate", json!({
         "expression": "document.readyState",
         "returnByValue": true,
     }))
@@ -509,14 +599,8 @@ pub async fn fill(profile_id: &str, selector: &str, value: &str) -> Result<Value
 /// Used for browser-level Network.* methods (getCookies / setCookies / ...),
 /// which are only meaningful with an empty sessionId.
 async fn browser_call(profile_id: &str, method: &str, params: Value) -> Result<Value> {
-    let cdp = Tracker::shared()
-        .cdp(profile_id)
-        .ok_or_else(|| anyhow!("profile {profile_id} is not running with CDP — start it first"))?;
-    let (ws, _) = tokio_tungstenite::connect_async(&cdp.web_socket_debugger_url)
-        .await
-        .context("connect to browser CDP")?;
-    let mut st = Attached { ws, session: String::new(), next_id: 0 };
-    raw_call(&mut st, None, method, params).await
+    let st = browser_handle(profile_id).await?;
+    raw_call(&st, None, method, params).await
 }
 
 /// Open a URL in a new tab (browser-level `Target.createTarget`) and return
@@ -716,31 +800,14 @@ pub async fn list_tabs(profile_id: &str) -> Result<Value> {
     Ok(json!({ "tabs": tabs, "count": tabs.len() }))
 }
 
-/// Attach to a specific page target instead of the first one.
+/// Attach to a specific page target instead of the pooled one. Uses a **second
+/// session on the same pooled connection** — no extra WebSocket. Used by
+/// `open_tab` to install init scripts on a freshly created tab without
+/// disturbing the session page tools are using.
 async fn attach_target(profile_id: &str, target_id: &str) -> Result<Attached> {
-    let cdp = Tracker::shared()
-        .cdp(profile_id)
-        .ok_or_else(|| anyhow!("profile {profile_id} is not running with CDP — start it first"))?;
-    let (ws, _) = tokio_tungstenite::connect_async(&cdp.web_socket_debugger_url)
-        .await
-        .context("connect to browser CDP")?;
-    let mut st = Attached { ws, session: String::new(), next_id: 1 };
-    let attached = raw_call(
-        &mut st,
-        None,
-        "Target.attachToTarget",
-        json!({ "targetId": target_id, "flatten": true }),
-    )
-    .await?;
-    st.session = attached
-        .pointer("/result/sessionId")
-        .and_then(|s| s.as_str())
-        .unwrap_or_default()
-        .to_string();
-    if st.session.is_empty() {
-        return Err(anyhow!("attach returned no sessionId"));
-    }
-    Ok(st)
+    let st = browser_handle(profile_id).await?;
+    let session = attach_session(&st.handle, target_id).await?;
+    Ok(Attached { handle: st.handle, session, target_id: target_id.to_string() })
 }
 
 /// Activate (focus) a tab by target id and remember it — the target that
@@ -755,10 +822,12 @@ pub async fn switch_tab(profile_id: &str, target_id: &str) -> Result<Value> {
     if let Some(err) = res.get("error") {
         return Err(anyhow!("switch_tab: {err}"));
     }
-    // Validate the target is really attachable, then remember it so
-    // subsequent attach() calls pick this tab.
-    attach_target(profile_id, target_id).await?;
+    // Validate the target is really attachable, then make it the tab page tools
+    // talk to from now on: 记住它（连接重建后仍选它）+ 把池里那条连接的 session
+    // 切过去（否则后续命令还打在旧标签页上）。
+    let st = attach_target(profile_id, target_id).await?;
     remember_target(profile_id, target_id);
+    pool_put(profile_id, &st);
     Ok(json!({ "switched": true, "target_id": target_id }))
 }
 
@@ -913,23 +982,23 @@ pub async fn extract_table(profile_id: &str, selector: &str, format: &str) -> Re
 /// Handle a currently-open JavaScript dialog (alert/confirm/prompt/beforeunload).
 /// Enables Page events, waits briefly for a dialog, then accepts/dismisses it.
 pub async fn handle_dialog(profile_id: &str, accept: bool, prompt_text: &str) -> Result<Value> {
-    let mut st = attach(profile_id).await?;
-    let _ = page_call(&mut st, "Page.enable", json!({})).await;
+    let st = attach(profile_id).await?;
+    let session = st.session.clone();
+    // 订阅必须早于 `Page.enable`：对话框如果已经弹出来了，`Page.enable` 本身就会
+    // 补发一条 `javascriptDialogOpening`，而事件总线不带历史。
+    let mut events = st.subscribe();
+    let _ = page_call(&st, "Page.enable", json!({})).await;
     // Wait up to 2s for Page.javascriptDialogOpening.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    let mut dialog = Value::Null;
-    loop {
-        let msg = tokio::time::timeout_at(deadline, st.ws.next())
-            .await
-            .map_err(|_| anyhow!("no dialog appeared within 2s"))?;
-        let msg = msg.ok_or_else(|| anyhow!("CDP socket closed"))??;
-        let Message::Text(text) = msg else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-        if v.get("method").and_then(|m| m.as_str()) == Some("Page.javascriptDialogOpening") {
-            dialog = v.get("params").cloned().unwrap_or(Value::Null);
-            break;
-        }
-    }
+    let opened = events
+        .wait_event(
+            Some(&session),
+            "Page.javascriptDialogOpening",
+            |_| true,
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .map_err(|_| anyhow!("no dialog appeared within 2s"))?;
+    let dialog = opened.get("params").cloned().unwrap_or(Value::Null);
     let message = dialog
         .get("message")
         .and_then(|m| m.as_str())
@@ -940,7 +1009,7 @@ pub async fn handle_dialog(profile_id: &str, accept: bool, prompt_text: &str) ->
     if accept && !prompt_text.is_empty() {
         params["promptText"] = json!(prompt_text);
     }
-    page_call(&mut st, "Page.handleJavaScriptDialog", params).await?;
+    page_call(&st, "Page.handleJavaScriptDialog", params).await?;
     Ok(json!({ "handled": true, "type": kind, "message": message, "accept": accept }))
 }
 

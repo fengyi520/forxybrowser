@@ -136,6 +136,10 @@ impl Tracker {
             // CDP endpoint is gone, so retrying would just spin.
             crate::fetch_intercept::stop_worker(&profile_id);
             crate::packet_capture::stop_worker(&profile_id);
+            // Drop the pooled CDP connection for the page tools: the socket is
+            // dead anyway, and a stale entry would make the next launch look up
+            // a target on a browser that no longer exists.
+            crate::cdp_min::forget_profile(&profile_id);
             // Bump the persisted total runtime; non-temporary only (temp
             // profiles get deleted next line so their counter is moot).
             if !temporary {
