@@ -139,12 +139,28 @@ struct WorkerHandle {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// 当前缓冲里的数据来自哪里。装载历史后 UI 需要区分"实时抓的"和"从盘上捞回来的"。
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PacketSource {
+    /// 进程内抓包。
+    #[default]
+    Live,
+    /// 从该 profile 的 JSONL 尾部装载。
+    Persisted {
+        loaded: usize,
+        path: String,
+    },
+}
+
 #[derive(Default)]
 struct ProfileCapture {
     config: PacketCaptureConfig,
     /// 主存储 + 索引（P0）。记录不再以裸 `VecDeque` 保存：插入、逐出与索引
     /// 更新必须经由 `PacketStore` 的方法一起发生，索引才不会漂移。
     store: PacketStore,
+    /// 数据来源（实时 / 历史装载），只影响展示，不参与查询。
+    source: PacketSource,
     /// WebSocket / SSE frames, interleaved in arrival order. Frames vastly
     /// outnumber requests (a chatty socket sends hundreds per page), hence the
     /// larger default cap. P0：与记录同构的 seq 主存储 + `by_ws_id` 索引。
@@ -191,12 +207,15 @@ fn status_json(profile_id: &str) -> Value {
             "config": PacketCaptureConfig::default(),
             "worker_alive": false,
             "count": 0,
+            "source": PacketSource::Live,
         }),
         Some(cap) => json!({
             "profile_id": profile_id,
             "config": cap.config,
             "worker_alive": cap.worker.is_some(),
             "count": cap.store.len(),
+            "evicted": cap.store.evicted(),
+            "source": cap.source,
         }),
     }
 }
@@ -377,6 +396,135 @@ pub fn list_frames(
         "total": total,
         "frames": rows,
     })
+}
+
+// ======================= 历史装载（P0 / S5） =======================
+
+/// 默认装载条数 / 上限。一次装太多会把内存缓冲填满并逐出正在抓的记录。
+const DEFAULT_TAIL_LOAD: usize = 2_000;
+const MAX_TAIL_LOAD: usize = 50_000;
+/// 尾部回读的块大小。
+const TAIL_CHUNK: u64 = 64 * 1024;
+
+/// 从文件**尾部**回读最多 `limit` 行，返回正序（旧→新）的行。
+///
+/// 不把整个文件读进内存：一个跑了几天的 profile，JSONL 可能上百 MB。做法是从末尾
+/// 按 64 KB 块往回读、拼成"尾部字节"，数够 `limit` 个换行就停；块边界上的半行会被
+/// 丢掉（所以实际可能多读不到一块）。
+fn read_tail_lines(path: &std::path::Path, limit: usize) -> Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len == 0 || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut tail: Vec<u8> = Vec::new();
+    let mut pos = len;
+    while pos > 0 {
+        let start = pos.saturating_sub(TAIL_CHUNK);
+        f.seek(SeekFrom::Start(start))?;
+        let mut chunk = vec![0u8; (pos - start) as usize];
+        f.read_exact(&mut chunk)?;
+        chunk.extend_from_slice(&tail);
+        tail = chunk;
+        pos = start;
+        // tail 现在覆盖 [pos, len)。pos == 0 时最后一段也是完整行。
+        let newlines = tail.iter().filter(|b| **b == b'\n').count();
+        if newlines >= limit {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&tail);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if pos > 0 {
+        // 起点落在行中间：首段是半行，丢掉。
+        lines.remove(0);
+    }
+    // 文件末尾一般带换行，会切出一个空段；若写入中断在半行上，这段是残留也丢掉。
+    if lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    let picked: Vec<String> = lines
+        .iter()
+        .rev()
+        .take(limit)
+        .map(|l| l.to_string())
+        .collect();
+    Ok(picked.into_iter().rev().collect())
+}
+
+/// 把 profile 落盘的 JSONL 尾部装载进内存缓冲：历史数据从此和实时抓包**同一份
+/// 存储**（同一套索引、同一套查询），所以搜索/过滤/get 一视同仁。
+///
+/// 装载是按 `seq` 顺序插到队尾的 —— 如果内存缓冲已满，被逐出的会是**先入的**
+/// 那些（也就是当前正抓的），所以返回里带上 `evicted`，调用方可以提示用户。
+pub fn load_persisted(profile_id: &str, limit: Option<usize>) -> Result<Value> {
+    let want = match limit {
+        Some(n) if n > 0 => n.min(MAX_TAIL_LOAD),
+        _ => DEFAULT_TAIL_LOAD,
+    };
+    // 长驻 sink 里可能还压着最近几行没落盘，先刷出去再读。
+    sink_flush(profile_id);
+    let path = packets_jsonl(profile_id).ok_or_else(|| anyhow!("没有可用的数据目录"))?;
+    if !path.exists() {
+        return Err(anyhow!("{profile_id} 没有落盘的抓包文件"));
+    }
+    let lines = read_tail_lines(&path, want)?;
+    let parsed: Vec<PacketRecord> = lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<PacketRecord>(l).ok())
+        .collect();
+    let scanned = parsed.len();
+
+    let frames_path = frames_jsonl(profile_id).filter(|p| p.exists());
+    let frame_lines = match frames_path.as_deref() {
+        Some(p) => read_tail_lines(p, want)?,
+        None => Vec::new(),
+    };
+    let parsed_frames: Vec<WsFrame> = frame_lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<WsFrame>(l).ok())
+        .collect();
+
+    let (inserted, frames_inserted, in_store, evicted) = {
+        let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        let c = st.captures.entry(profile_id.to_string()).or_default();
+        let mut inserted = 0usize;
+        let mut evicted = 0usize;
+        for rec in parsed {
+            // 已经在内存里的（同一次会话刚抓过又装载）跳过，避免出现重复行。
+            if c.store.get(&rec.id).is_some() {
+                continue;
+            }
+            evicted += c.store.insert(rec);
+            inserted += 1;
+        }
+        let mut frames_inserted = 0usize;
+        for f in parsed_frames {
+            if c.frames.by_ws(&f.ws_id).any(|x| x.id == f.id) {
+                continue;
+            }
+            evicted += c.frames.insert(f);
+            frames_inserted += 1;
+        }
+        c.source = PacketSource::Persisted {
+            loaded: inserted,
+            path: path.to_string_lossy().to_string(),
+        };
+        (inserted, frames_inserted, c.store.len(), evicted)
+    };
+
+    Ok(json!({
+        "ok": true,
+        "profile_id": profile_id,
+        "requested": want,
+        "scanned_lines": scanned,
+        "loaded": inserted,
+        "frames_loaded": frames_inserted,
+        "in_store": in_store,
+        "evicted": evicted,
+        "path": path.to_string_lossy(),
+    }))
 }
 
 pub fn clear_frames(profile_id: &str) -> Value {
@@ -1029,6 +1177,7 @@ pub fn clear(profile_id: &str) -> Value {
         // Frames belong to the same session view: clearing the console should
         // not leave orphaned socket frames behind.
         c.frames.clear();
+        c.source = PacketSource::Live;
         n
     });
     // 先关 sink 再删文件：长驻句柄没关掉时 Windows 会拒绝删除（共享冲突）。
