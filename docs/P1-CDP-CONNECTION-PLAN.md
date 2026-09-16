@@ -1,6 +1,6 @@
 # P1-CDP-CONNECTION-PLAN — CDP 连接层（长连接池）与查询分页游标
 
-> 状态：**待评审（未改任何源码）**
+> 状态：**P1-α / P1-γ 已落地**（见 §6 实施记录）；P1-β 按结论不做
 > 提出：2026-09-17，源自抓包模块架构级差距评估（P1 项）
 > 范围：**只做 P1**。不含 P2 Connection/Stream 领域模型、P3 解析器注册表、P4 聚合下沉、P5 可观测性。
 > 硬约束：`PacketListResult` 现有字段（`profile_id`/`count`/`packets`）**只增不改**；REST 路由与 MCP 工具名不变。
@@ -169,3 +169,70 @@ PoolEntry { handle: CdpHandle, session: String, target_id: String, last_used: In
 2. **首屏分页大小**：建议 300（现在 2000）。
 3. **`total`**：建议不加（会毁掉提前终止）；确实要就单开 `packet_count` 命令。
 4. **旧路径是否保留**：建议删掉——不留"池化/非池化"开关。
+
+---
+
+## 6. 实施记录（2026-09-17 完成）
+
+### 6.1 批次 → 提交
+
+| §4 批次 | 提交 | 内容 |
+|---|---|---|
+| 1 | `feat(cdp): add a reusable cdp connection with a callable handle` | `cdp_conn.rs`（`CdpConn`/`CdpHandle`/`EventStream`/`Timeout`/`ConnStats`）+ 2 条 coherence |
+| 2 | `refactor(capture): move the packet worker onto the shared connection` | 行为不变；`Timeout::After(10s)` |
+| 3 | `refactor(intercept): move the fetch worker onto the shared connection` | 行为不变；`Timeout::None`（socket 死了要能 drain） |
+| 4 | `perf(cdp): pool one long-lived connection per profile` | `cdp_min` 池 + `forget_profile` 接进 profile 退出路径 |
+| 5 | `test(cdp): assert one connection per poll loop and a switch_tab handover` | 连接计数门禁（16 次 evaluate = 1 条连接） |
+| 6 | `feat(packet): page the packet list with a seq cursor` | `PacketQuery.before_seq` + 三件套 |
+| 7+8 | `feat(frames): page the ws frame list with a seq cursor` | 帧侧同款 + `FrameQuery` 收敛 + 两个出口接线 |
+| 9 | `feat(console): page the packet list and the frame panel with seq cursors` | 前端首屏 300 + 「加载更早」+ `mergeOlder()` |
+
+### 6.2 与计划不同的地方（实现时定下来的）
+
+1. **`next_cursor` 只在 `has_more == true` 时给出**（计划里写的是"无更多时 null"）。把
+   `next_cursor.is_some() == has_more` 升成硬约束，客户端就算只判断游标存在与否也
+   不会空转。
+2. **`stale` 的判据收紧成 `before_seq < oldest_seq()`**（逐出只从最旧端发生，所以这
+   条判据是精确的）。由此得到两条可依赖的性质：`stale = true ⟹ rows 为空`；
+   **"翻到底"不是 stale** —— 前者要提示"更早的记录已被逐出"，后者只是"没有更多了"。
+3. **帧的游标取本页最旧那一帧，方向与抓包列表相反**：帧按"旧→新"返回、`limit` 截的
+   是最新 N 条，所以"加载更早"是拿着本页最旧那一帧的 seq 往前翻。另外 `WsFrame`
+   **没有 seq 字段**（seq 是存储主键，不是帧的属性），本页最旧的 seq 只能在遍历时
+   顺手记下来 —— 不为了游标改对外数据模型。
+4. **帧的 `total` = 游标窗口内忽略 limit 的命中数**。不带游标时窗口就是全集，也就是
+   历史语义（老调用方读到的值一字不变）；带游标时它表示"这个窗口里还有 M 条"，
+   前端据此显示"更早的还有 K 条"。
+5. **`FrameQuery` 收敛**：`api.rs` 里那份私有 REST DTO 合并进
+   `packet_store::FrameQuery`，REST 与 Tauri 命令共用同一个结构（同 `PacketQuery`
+   的做法）。Tauri `packet_frames` 的 5 个扁平参数随之改成 `{ profileId, query }`，
+   前端同步。**这正是"两个入口不能漂移"的落地方式。**
+6. **第 8 批（MCP）实际不需要**：本仓库没有 `list_packets` / `list_ws_frames` 工具
+   面，出口只有 Tauri 命令 + REST。REST 因为直接 `Query<PacketQuery>` 反序列化，
+   `before_seq` 自动就有，无需改代码。
+7. **前端不做触底自动加载**：列表自己就是滚动容器，而实时流会不断往头部插新行，
+   "触底"语义不稳定。改成显式按钮，也没有必要把 `loadedOldestSeq` 暴露成 state ——
+   游标就是 `next_cursor`，前端不需要知道 seq。
+
+### 6.3 已知取舍（写下来免得起疑）
+
+- **轮询会重置分页**：WS 实时流断开时才走 3s 轮询，而轮询走的是"刷新第一页"这条路，
+  会把已经翻出来的更早几页丢掉。理由：换了新的一页边界之后，中间缺失的区间无法在
+  客户端正确补全（`PacketSummary` 不带 seq）。想要"翻页期间不被轮询打断"，正解是让
+  实时流常在线。
+- **`STREAM_KEEP`（5000）与翻页记录共用额度**：到顶之后最旧的（也就是翻出来的那批）
+  会被挤掉。这是既有的内存边界，P1-γ 没有改它；真正的保留策略是后端「缓冲上限」。
+- **帧的 `stale` 用的是全局最旧 seq**（逐出是全局的），而不是按 `ws_id` 分桶算的。
+  极端情况下"这条连接更早的帧被逐出、但全局还有更旧的帧"会表现为"没有更早的了"
+  而不是 `stale`。要精确到连接粒度得给每帧再记一个逐出序号，不值。
+
+### 6.4 验收结果
+
+- `cargo check --all-targets`：干净（仅剩既有的 14 条 lib dead-code 警告）。
+- `cargo test --test coherence`：**32/32 通过**（新增
+  `cdp_conn_*`×2、`cdp_pool_*`、`packet_cursor_pages_without_gaps_or_duplicates`、
+  `frame_cursor_pages_older_frames_and_flags_eviction`，并把游标维度加进了既有的
+  "索引 vs 暴力全扫"对照）。
+- `tsc --noEmit` 干净；`vitest run` **42/42**（新增 `merge.test.ts` 4 条）。
+- `vite build` 通过；产物 `dist/assets/index-*.js` 里能 grep 到 `before_seq` 与两处
+  「加载更早的」。
+
