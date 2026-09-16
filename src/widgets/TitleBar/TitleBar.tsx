@@ -9,7 +9,7 @@ export function TitleBar() {
       data-tauri-drag-region
     >
       <span className="pointer-events-none text-label-xs tracking-[0.4px] text-text-soft-400">
-        forxybrowser
+        Forxy
       </span>
       {/* Custom min/max/close on Win/Linux (macOS uses native traffic lights). */}
       {HOST_OS !== "macOS" && (

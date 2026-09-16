@@ -24,16 +24,22 @@ import {
   NavSmsIcon,
   FolderIcon,
   RecordIcon,
+  CheckCircleIcon,
 } from "../../shared/icons";
 import type { Section } from "../../shared/types";
 import { useNav } from "../../shared/model/navigation";
 import { useT } from "../../shared/i18n";
 import { openToolWindow } from "../../shared/lib/toolWindow";
+import { useAgentDock } from "../../entities/agent";
 import { ThemeSwitch } from "../../features/ThemeSwitch";
 
 export function Sidebar() {
   const section = useNav((s) => s.section);
   const setSection = useNav((s) => s.setSection);
+  /// The AI assistant is a dock inside this window, not a section and not a
+  /// separate window — so the entry toggles it and lights up while it is open.
+  const agentDockVisible = useAgentDock((s) => s.mode !== "hidden");
+  const toggleAgentDock = useAgentDock((s) => s.toggle);
   const t = useT();
 
   const sections: {
@@ -65,6 +71,7 @@ export function Sidebar() {
         { id: "proxies", label: t("Proxies"), svg: <RouteIcon className="size-[18px]" /> },
         { id: "proxy-pool", label: t("Proxy pools"), svg: <NavProxiesIcon className="size-[18px]" /> },
         { id: "network-hooks", label: t("Network hooks"), svg: <FilterIcon className="size-[18px]" /> },
+        { id: "test-cases", label: t("Test cases"), svg: <CheckCircleIcon className="size-[18px]" /> },
         { id: "replays", label: t("Replays"), svg: <NavPacketsIcon className="size-[18px]" /> },
       ],
       /// The packet console has two hosts: this entry opens the floating
@@ -159,15 +166,25 @@ export function Sidebar() {
         ))}
       </nav>
       <div className="mt-auto shrink-0 flex flex-col gap-1.5 border-t border-stroke-soft-200 pt-2">
-        {/* Agent and the packet console are full tools, not sections of the
-            launcher — they open as their own windows. The Agent one is pinned
-            down here; capture is listed with the network tools it belongs to. */}
+        {/* The packet console is a full tool, not a section of the launcher —
+            it opens as its own window. The Agent is *not* listed with it any
+            more: it is a dock inside this window, so it gets a toggle. */}
         <button
-          className="relative flex cursor-pointer items-center gap-2.5 rounded-lg border-0 bg-transparent px-2.5 py-[7px] text-left text-label-xs text-text-sub-600 transition-colors hover:bg-bg-weak-50 hover:text-text-strong-950"
-          onClick={() => void openToolWindow("agent")}
-          title={t("Open AI assistant")}
+          className={cn(
+            "relative flex cursor-pointer items-center gap-2.5 rounded-lg border-0 px-2.5 py-[7px] text-left text-label-xs transition-colors",
+            agentDockVisible
+              ? "bg-primary-alpha-10 text-primary-base"
+              : "bg-transparent text-text-sub-600 hover:bg-bg-weak-50 hover:text-text-strong-950",
+          )}
+          onClick={toggleAgentDock}
+          title={t("Toggle AI sidebar")}
         >
-          <span className="grid w-5 place-items-center text-icon-soft-400">
+          <span
+            className={cn(
+              "grid w-5 place-items-center",
+              agentDockVisible ? "text-primary-base" : "text-icon-soft-400",
+            )}
+          >
             <NavAgentIcon className="size-[18px]" />
           </span>
           <span>{t("AI Assistant")}</span>

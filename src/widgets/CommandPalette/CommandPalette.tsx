@@ -16,6 +16,7 @@ import { toast } from "../../shared/lib/toast";
 import { openToolWindow, type ToolWindow } from "../../shared/lib/toolWindow";
 import type { Section } from "../../shared/types";
 import { processKill, processList, useProfile, type ProfileMeta } from "../../entities/profile";
+import { useAgentDock } from "../../entities/agent";
 import { NavAgentIcon, NavPacketsIcon } from "../../shared/icons";
 
 type NavCommand = {
@@ -35,8 +36,8 @@ type RunCommand = {
   running: boolean;
 };
 
-/// A command that raises a floating tool window (AI assistant, packet console)
-/// rather than navigating the launcher window.
+/// A command that raises a floating tool window (packet console) rather than
+/// navigating the launcher window.
 type ToolCommand = {
   id: string;
   kind: "tool";
@@ -45,7 +46,16 @@ type ToolCommand = {
   icon: React.ReactNode;
 };
 
-type Command = NavCommand | RunCommand | ToolCommand;
+/// A command that shows/hides the in-window AI sidebar — neither a navigation
+/// nor a separate window.
+type DockCommand = {
+  id: string;
+  kind: "dock";
+  label: string;
+  icon: React.ReactNode;
+};
+
+type Command = NavCommand | RunCommand | ToolCommand | DockCommand;
 
 /// Ctrl/Cmd+K quick launcher. Searches every profile by name / quick code /
 /// folder / note, toggles its running state, and jumps to the main pages.
@@ -56,6 +66,7 @@ export function CommandPalette() {
   const running = useProfile((s) => s.running);
   const startStop = useProfile((s) => s.startStop);
   const reload = useProfile((s) => s.reload);
+  const toggleAgentDock = useAgentDock((s) => s.toggle);
 
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -113,8 +124,17 @@ export function CommandPalette() {
       { id: "nav-settings", kind: "nav", label: t("Open settings"), section: "settings", icon: <NavSettingsIcon className="size-4" /> },
     ];
     const tools: ToolCommand[] = [
-      { id: "tool-agent", kind: "tool", label: t("Open AI assistant"), window: "agent", icon: <NavAgentIcon className="size-4" /> },
+      {
+        id: "tool-agent-window",
+        kind: "tool",
+        label: t("Open AI assistant in a separate window"),
+        window: "agent",
+        icon: <NavAgentIcon className="size-4" />,
+      },
       { id: "tool-packets", kind: "tool", label: t("Open packet console"), window: "packets", icon: <NavPacketsIcon className="size-4" /> },
+    ];
+    const docks: DockCommand[] = [
+      { id: "dock-agent", kind: "dock", label: t("Toggle AI sidebar"), icon: <NavAgentIcon className="size-4" /> },
     ];
     const runs: RunCommand[] = profiles.map((p) => ({
       id: `run-${p.id}`,
@@ -124,7 +144,7 @@ export function CommandPalette() {
       profile: p,
       running: !!running[p.id],
     }));
-    return [...nav, ...tools, ...runs];
+    return [...nav, ...docks, ...tools, ...runs];
   }, [profiles, running, t]);
 
   const filtered = useMemo(() => {
@@ -132,7 +152,7 @@ export function CommandPalette() {
     if (!q) return commands.slice(0, 40);
     return commands
       .filter((c) => {
-        if (c.kind === "nav" || c.kind === "tool") return c.label.toLowerCase().includes(q);
+        if (c.kind === "nav" || c.kind === "tool" || c.kind === "dock") return c.label.toLowerCase().includes(q);
         const p = c.profile;
         return (
           (p.name ?? "").toLowerCase().includes(q) ||
@@ -151,6 +171,11 @@ export function CommandPalette() {
       if (cmd.kind === "nav") {
         setSection(cmd.section);
         close();
+        return;
+      }
+      if (cmd.kind === "dock") {
+        close();
+        toggleAgentDock();
         return;
       }
       if (cmd.kind === "tool") {
@@ -180,7 +205,7 @@ export function CommandPalette() {
         setBusy((prev) => { const n = new Set(prev); n.delete(id); return n; });
       }
     },
-    [close, refreshLive, setSection, startStop, t],
+    [close, refreshLive, setSection, startStop, t, toggleAgentDock],
   );
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -246,7 +271,7 @@ export function CommandPalette() {
                 )}
               >
                 <span className={cn("grid size-6 shrink-0 place-items-center rounded-8", i === active ? "text-primary-base" : "text-text-soft-400")}>
-                  {cmd.kind === "nav" || cmd.kind === "tool" ? cmd.icon : cmd.running ? <StopIcon className="size-4" /> : <PlayIcon className="size-4" />}
+                  {cmd.kind === "nav" || cmd.kind === "tool" || cmd.kind === "dock" ? cmd.icon : cmd.running ? <StopIcon className="size-4" /> : <PlayIcon className="size-4" />}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-label-xs text-text-strong-950">{cmd.label}</span>
@@ -261,6 +286,9 @@ export function CommandPalette() {
                 )}
                 {cmd.kind === "nav" && (
                   <span className="shrink-0 text-paragraph-xs text-text-soft-400">{t("Navigation")}</span>
+                )}
+                {cmd.kind === "dock" && (
+                  <span className="shrink-0 text-paragraph-xs text-text-soft-400">{t("Toggles sidebar")}</span>
                 )}
                 {cmd.kind === "tool" && (
                   <span className="shrink-0 text-paragraph-xs text-text-soft-400">{t("Opens window")}</span>

@@ -291,3 +291,23 @@
       minmax(170px, 1.5fr) 64px 80px minmax(130px, 1fr) minmax(150px, auto);
   }
 }
+
+/* SMS 接码中心订单表列：号码 · 最新短信 · 验证码 · 状态 · 价格 · 时间 · 操作 */
+.sms-cols {
+  display: grid;
+  gap: 10px;
+  padding: 10px 16px;
+  align-items: center;
+  /* 轨道最小值合计 870px + 6×10 gap = 930，低于此宽度由外层 overflow-x-auto 接管 */
+  min-width: 940px;
+  grid-template-columns:
+    minmax(148px, 1fr) minmax(190px, 1.6fr) minmax(100px, 0.7fr)
+    92px 72px minmax(116px, 0.9fr) minmax(152px, auto);
+}
+@media (max-width: 1366px) {
+  .sms-cols {
+    grid-template-columns:
+      minmax(132px, 1fr) minmax(168px, 1.5fr) minmax(92px, 0.7fr)
+      86px 66px minmax(108px, 0.9fr) minmax(142px, auto);
+  }
+}

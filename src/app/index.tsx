@@ -50,7 +50,7 @@ function Root() {
         ) : helperProfile ? (
           <HelperPanel profile={helperProfile} />
         ) : toolPanel === "agent" ? (
-          <AgentPage embedded />
+          <AgentPage variant="window" />
         ) : toolPanel === "packets" ? (
           <PacketsWindow embedded />
         ) : (

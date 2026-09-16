@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Breadcrumb, Button, Modal, Textarea } from "@proxyshard/shardx-ui-kit";
 import { cn } from "@proxyshard/shardx-ui-kit";
 import { Markdown } from "../../shared/ui/Markdown";
@@ -10,8 +10,11 @@ import {
   DeleteIcon,
   EditIcon,
   NavAgentIcon,
+  PinIconApp,
+  PinOffIconApp,
   SparkleIcon,
 } from "../../shared/icons";
+import { pinToolWindow } from "../../shared/lib/toolWindow";
 import {
   useAgent,
   agentConfig,
@@ -34,6 +37,15 @@ async function focusMainWindow() {
   await main.setFocus();
 }
 
+/// Default close action for the floating tool window: close the OS window this
+/// page is rendered in. The dock passes `onClose` instead — it is not a window,
+/// so closing it means hiding a panel inside the launcher.
+function closeOwnToolWindow() {
+  void import("@tauri-apps/api/core").then(({ invoke }) =>
+    invoke("tool_window_close", { window: "agent" }),
+  );
+}
+
 /// Clickable starter questions shown when the chat is empty.
 const SUGGESTIONS = [
   "Create a new browser window",
@@ -48,12 +60,32 @@ const SUGGESTIONS = [
   "Create a daily schedule to run the cookies robot on my profiles",
 ];
 
-/// `embedded` renders the same conversation as a floating tool window instead
-/// of a page: no session rail (the rail is a workspace concern, and the window
-/// is already narrow), no breadcrumb, and the "go to Settings" affordance is
-/// replaced by focusing the main window — a nav-store click from a second
-/// window would change a store the user cannot see.
-export function AgentPage({ embedded = false }: { embedded?: boolean } = {}) {
+/// The three hosts of one conversation. They share every bit of chat logic and
+/// differ only in chrome:
+///
+/// - `page`   — the workspace page: full session rail, breadcrumb, no close
+///              button.
+/// - `window` — the optional floating tool window (`agent-window`): no rail
+///              (the rail is a workspace concern and the window is narrow), no
+///              breadcrumb, close button closes that OS window.
+/// - `dock`   — the in-window sidebar (`AgentDock`). Like `window` it drops the
+///              rail for a slide-over drawer, but it is *inside* the launcher
+///              layout, so "go to Settings" can navigate for real instead of
+///              raising another window.
+export type AgentPageVariant = "page" | "window" | "dock";
+
+export function AgentPage({
+  variant = "page",
+  onClose,
+  headerExtra,
+}: {
+  variant?: AgentPageVariant;
+  /// Overrides what the header close button does. Defaults to closing the
+  /// floating tool window, which is only meaningful for `variant="window"`.
+  onClose?: () => void;
+  /// Extra buttons appended to the header (the dock puts pin / separate here).
+  headerExtra?: ReactNode;
+} = {}) {
   const t = useT();
   const {
     messages,
@@ -73,15 +105,30 @@ export function AgentPage({ embedded = false }: { embedded?: boolean } = {}) {
     deleteSession,
   } = useAgent();
   const setSection = useNav((s) => s.setSection);
+  /// Narrow hosts have no room for the 240px session rail or a breadcrumb:
+  /// both become a chip + slide-over drawer.
+  const narrow = variant !== "page";
+  const isDock = variant === "dock";
   const [input, setInput] = useState("");
   const [cfg, setCfg] = useState<AgentConfig | null>(null);
   const [renameTarget, setRenameTarget] = useState<AgentSessionMeta | null>(null);
   const [renameName, setRenameName] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<AgentSessionMeta | null>(null);
-  /// Floating window only: the session rail is a 240px column, which would
-  /// leave ~150px of chat in a 420px window. A slide-over drawer gives the
-  /// same session switching without eating the conversation width.
+  /// Narrow hosts only: the session rail is a 240px column, which would leave
+  /// ~150px of chat in a 420px window or a 400px dock. A slide-over drawer
+  /// gives the same session switching without eating the conversation width.
   const [drawerOpen, setDrawerOpen] = useState(false);
+  /// Floating window only: keep the assistant above every other window while
+  /// the user works in the browser. Persisted locally so the choice survives
+  /// reopening the window.
+  const [pinned, setPinned] = useState(
+    () => localStorage.getItem("forxybrowser.agentWindowPin") === "1",
+  );
+  useEffect(() => {
+    if (variant !== "window") return;
+    void pinToolWindow("agent", pinned).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [variant]);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -121,6 +168,15 @@ export function AgentPage({ embedded = false }: { embedded?: boolean } = {}) {
     void createSession(t("New chat"));
   };
 
+  const toggleWindowPin = () => {
+    const next = !pinned;
+    setPinned(next);
+    localStorage.setItem("forxybrowser.agentWindowPin", next ? "1" : "0");
+    void pinToolWindow("agent", next).catch(() => {
+      // The window may already be closing; keep the state for the next open.
+    });
+  };
+
   const openRename = (s: AgentSessionMeta) => {
     setRenameName(s.name);
     setRenameTarget(s);
@@ -135,15 +191,19 @@ export function AgentPage({ embedded = false }: { embedded?: boolean } = {}) {
 
   return (
     <div
-      className={cn("flex min-h-0 gap-3", embedded && "relative flex-col overflow-hidden p-3")}
+      className={cn("flex min-h-0 gap-3", narrow && "relative flex-col overflow-hidden p-3")}
       style={{
-        height: embedded
-          ? "100vh"
-          : "calc(100vh - var(--titlebar-h) - 3rem)",
+        // The dock is a flex child of the content row, so it fills its host
+        // rather than the viewport; the other two host a whole window / page.
+        height: isDock
+          ? "100%"
+          : variant === "window"
+            ? "100vh"
+            : "calc(100vh - var(--titlebar-h) - 3rem)",
       }}
     >
       {/* ---- session sidebar (item 6: 多会话) ---- */}
-      {!embedded && (
+      {!narrow && (
       <aside className="flex w-60 shrink-0 flex-col rounded-xl border border-stroke-soft-200 bg-bg-white-0">
         <SessionList
           sessions={sessions}
@@ -158,8 +218,8 @@ export function AgentPage({ embedded = false }: { embedded?: boolean } = {}) {
 
       {/* ---- main chat ---- */}
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="mb-3 flex items-center justify-between gap-3">
-          {embedded ? (
+        <div className="mb-3 flex items-center justify-between gap-2">
+          {narrow ? (
             <div className="flex min-w-0 items-center gap-1.5">
               <button
                 className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border border-stroke-soft-200 bg-bg-white-0 px-2 py-1 text-left transition-colors hover:bg-bg-weak-50"
@@ -182,24 +242,48 @@ export function AgentPage({ embedded = false }: { embedded?: boolean } = {}) {
           ) : (
             <Breadcrumb items={[{ label: t("Workspace") }, { label: t("Agent") }]} />
           )}
-          <div className="flex items-center gap-2">
-            {cfg?.model ? (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {/* The dock is the narrowest host — a model id there would crowd
+                the session chip out, so it is dropped. */}
+            {cfg?.model && !isDock ? (
               <span className="text-label-xs text-text-soft-400">{cfg.model}</span>
             ) : null}
-            {messages.length > 0 && (
-              <Button variant="neutral" mode="ghost" size="2xsmall" leftIcon={<DeleteIcon className="size-3.5" />} onClick={reset}>
-                {t("Clear chat")}
-              </Button>
-            )}
-            {embedded && (
+            {messages.length > 0 &&
+              (isDock ? (
+                <button
+                  className="rounded p-1 text-text-soft-400 transition-colors hover:bg-bg-weak-50 hover:text-text-strong-950"
+                  title={t("Clear chat")}
+                  onClick={reset}
+                >
+                  <DeleteIcon className="size-3.5" />
+                </button>
+              ) : (
+                <Button variant="neutral" mode="ghost" size="2xsmall" leftIcon={<DeleteIcon className="size-3.5" />} onClick={reset}>
+                  {t("Clear chat")}
+                </Button>
+              ))}
+            {headerExtra}
+            {variant === "window" && (
               <button
-                className="rounded p-1 text-text-soft-400 hover:bg-bg-weak-50 hover:text-text-strong-950"
+                className={cn(
+                  "rounded p-1 transition-colors hover:bg-bg-weak-50 hover:text-text-strong-950",
+                  pinned ? "text-primary-base" : "text-text-soft-400",
+                )}
+                title={pinned ? t("Unpin window") : t("Pin window on top")}
+                onClick={toggleWindowPin}
+              >
+                {pinned ? (
+                  <PinOffIconApp className="size-3.5" />
+                ) : (
+                  <PinIconApp className="size-3.5" />
+                )}
+              </button>
+            )}
+            {narrow && (
+              <button
+                className="rounded p-1 text-text-soft-400 transition-colors hover:bg-bg-weak-50 hover:text-text-strong-950"
                 title={t("Close")}
-                onClick={() => {
-                  void import("@tauri-apps/api/core").then(({ invoke }) =>
-                    invoke("tool_window_close", { window: "agent" }),
-                  );
-                }}
+                onClick={onClose ?? closeOwnToolWindow}
               >
                 <CloseIcon className="size-3.5" />
               </button>
@@ -223,7 +307,10 @@ export function AgentPage({ embedded = false }: { embedded?: boolean } = {}) {
               variant="primary"
               size="small"
               onClick={() => {
-                if (embedded) void focusMainWindow();
+                // Only the floating window cannot drive the launcher's nav
+                // store (the user would not see the page change) — raise the
+                // launcher instead. Page and dock navigate for real.
+                if (variant === "window") void focusMainWindow();
                 else setSection("settings");
               }}
             >
@@ -333,8 +420,8 @@ export function AgentPage({ embedded = false }: { embedded?: boolean } = {}) {
         </div>
       </div>
 
-      {/* ---- session drawer (floating window only) ---- */}
-      {embedded && drawerOpen && (
+      {/* ---- session drawer (narrow hosts: floating window / dock) ---- */}
+      {narrow && drawerOpen && (
         <div className="absolute inset-0 z-20 flex flex-col overflow-hidden rounded-lg bg-bg-white-0 shadow-xl ring-1 ring-inset ring-stroke-soft-200">
           <div className="flex items-center justify-between gap-2 border-b border-stroke-soft-200 px-3 py-2">
             <span className="text-label-sm text-text-strong-950">{t("Sessions")}</span>

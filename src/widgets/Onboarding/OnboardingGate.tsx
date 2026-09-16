@@ -120,7 +120,7 @@ export function OnboardingGate({ children }: { children: ReactNode }) {
         <div className="fixed inset-0 z-1000 grid place-items-center bg-bg-weak-50 px-6 text-text-strong-950">
           <div className="w-[620px] max-w-full rounded-card bg-bg-white-0 p-7 shadow-[var(--shadow-md)] ring-1 ring-inset ring-stroke-soft-200">
             <div className="mb-5 flex items-center gap-2 text-label-sm font-bold tracking-tight text-text-strong-950">
-              <span className="text-primary-base">forxybrowser</span>
+              <span className="text-primary-base">Forxy</span>
               <span className="text-text-soft-400">·</span>
               <span className="text-text-soft-400">{t("First-run setup")}</span>
             </div>
@@ -141,7 +141,7 @@ export function OnboardingGate({ children }: { children: ReactNode }) {
               <div>
                 <h1 className="m-0 text-title-h5">{t("Run many browser accounts as separate, believable devices.")}</h1>
                 <p className="mt-3 text-paragraph-sm text-text-sub-600">
-                  {t("forxybrowser starts a real Chromium-based engine for every profile, then keeps fingerprints, proxies, cookies and window state isolated. This short setup gets your first profile running.")}
+                  {t("Forxy starts a real Chromium-based engine for every profile, then keeps fingerprints, proxies, cookies and window state isolated. This short setup gets your first profile running.")}
                 </p>
                 <div className="mt-5 grid grid-cols-3 gap-3">
                   {[

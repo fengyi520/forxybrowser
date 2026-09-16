@@ -16,3 +16,9 @@ export function openToolWindow(window: ToolWindow): Promise<void> {
 export function closeToolWindow(window: ToolWindow): Promise<void> {
   return invoke("tool_window_close", { window });
 }
+
+/// Pin (always-on-top) or unpin a floating tool window. Persisting the choice
+/// is the caller's job; this only applies it to the live window.
+export function pinToolWindow(window: ToolWindow, pin: boolean): Promise<void> {
+  return invoke("tool_window_pin", { window, pin });
+}

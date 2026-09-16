@@ -8,8 +8,8 @@ import { ToastHost } from "../widgets/ToastHost/ToastHost";
 import { CommandPalette } from "../widgets/CommandPalette/CommandPalette";
 import { ConfirmHost } from "../widgets/ConfirmHost/ConfirmHost";
 import { HelperWatcher } from "../widgets/HelperWatcher";
-import { AgentPage } from "../pages/agent";
-import { useAgent } from "../entities/agent";
+import { AgentDock } from "../widgets/AgentDock";
+import { useAgent, useAgentDock } from "../entities/agent";
 import { useConfirmStore } from "../shared/model/confirm";
 import { translate, useT } from "../shared/i18n";
 import { BrowsersPage } from "../pages/browsers";
@@ -18,6 +18,7 @@ import { AccountsPage } from "../pages/accounts";
 import { ScriptsPage } from "../pages/scripts";
 import { ProxiesPage } from "../pages/proxies";
 import { NetworkHooksPage } from "../pages/network-hooks";
+import { TestCasesPage } from "../pages/test-cases";
 import { PacketsPage } from "../pages/packets";
 import { ReplaysPage } from "../pages/replays";
 import { UiReplaysPage } from "../pages/ui-replays";
@@ -42,6 +43,7 @@ import { initLang } from "../shared/i18n/store";
 
 export function App() {
   const section = useNav((s) => s.section);
+  const agentDockVisible = useAgentDock((s) => s.mode !== "hidden");
 
   useEffect(() => { void trackSection(section); }, [section]);
   useEffect(() => { void initLang(); }, []);
@@ -66,6 +68,7 @@ export function App() {
     <ErrorBoundary>
       <TitleBar />
       <HelperWatcher />
+      <AgentDockHotkey />
       <FirstRunGate>
         <OnboardingGate>
         <div
@@ -73,42 +76,70 @@ export function App() {
           style={{ height: "100vh", paddingTop: "var(--titlebar-h)" }}
         >
           <Sidebar />
-          <main className="overflow-y-auto px-7 py-6">
-            {section === "agent" && <AgentPage />}
-            {section === "browsers" && <BrowsersPage />}
-            {section === "runtime" && <RuntimePage />}
-            {section === "accounts" && <AccountsPage />}
-            {section === "scripts" && <ScriptsPage />}
-            {section === "proxies" && <ProxiesPage />}
-            {section === "proxy-pool" && <ProxyPoolPage />}
-            {section === "network-hooks" && <NetworkHooksPage />}
-            {section === "packets" && <PacketsPage />}
-            {section === "replays" && <ReplaysPage />}
-            {section === "ui-replays" && <UiReplaysPage />}
-{section === "sms" && <SmsPage />}
-            {section === "sync" && <SyncPage />}
-            {section === "fingerprints" && <FingerprintsPage />}
-            {section === "fingerprint-templates" && <FingerprintTemplatesPage />}
-            {section === "projects" && <ProjectsPage />}
-            {section === "fingerprint-check" && <FingerprintCheckPage />}
-            {section === "engines" && <EnginesPage />}
-            {section === "extensions" && <ExtensionsPage />}
-            {section === "bookmarks" && <BookmarksPage />}
-            {section === "schedules" && <SchedulesPage />}
-            {section === "reports" && <ReportsPage />}
-            {section === "trash" && <TrashPage />}
-            {section === "api" && <ApiPage />}
-            {section === "settings" && <SettingsPage />}
-          </main>
+          {/* The content row: `<main>` plus the AI dock. The dock is a flex
+              sibling so pinning it squeezes `<main>`; overlay mode takes it
+              out of flow instead. `relative` is the overlay's containing
+              block. */}
+          <div className="relative flex min-w-0 overflow-hidden">
+            <main className="min-w-0 flex-1 overflow-y-auto px-7 py-6">
+              {section === "browsers" && <BrowsersPage />}
+              {section === "runtime" && <RuntimePage />}
+              {section === "accounts" && <AccountsPage />}
+              {section === "scripts" && <ScriptsPage />}
+              {section === "proxies" && <ProxiesPage />}
+              {section === "proxy-pool" && <ProxyPoolPage />}
+              {section === "network-hooks" && <NetworkHooksPage />}
+              {section === "test-cases" && <TestCasesPage />}
+              {section === "packets" && <PacketsPage />}
+              {section === "replays" && <ReplaysPage />}
+              {section === "ui-replays" && <UiReplaysPage />}
+              {section === "sms" && <SmsPage />}
+              {section === "sync" && <SyncPage />}
+              {section === "fingerprints" && <FingerprintsPage />}
+              {section === "fingerprint-templates" && <FingerprintTemplatesPage />}
+              {section === "projects" && <ProjectsPage />}
+              {section === "fingerprint-check" && <FingerprintCheckPage />}
+              {section === "engines" && <EnginesPage />}
+              {section === "extensions" && <ExtensionsPage />}
+              {section === "bookmarks" && <BookmarksPage />}
+              {section === "schedules" && <SchedulesPage />}
+              {section === "reports" && <ReportsPage />}
+              {section === "trash" && <TrashPage />}
+              {section === "api" && <ApiPage />}
+              {section === "settings" && <SettingsPage />}
+            </main>
+            {agentDockVisible && <AgentDock />}
+          </div>
           <CommandPalette />
           <ToastHost />
           <ConfirmHost />
-          {section !== "agent" && <AgentConfirmBridge />}
+          {/* A visible dock renders its own confirmation dialog, so the
+              cross-page bridge must stay out of the way — otherwise a parked
+              batch_stop would raise two dialogs at once. */}
+          {!agentDockVisible && <AgentConfirmBridge />}
         </div>
         </OnboardingGate>
       </FirstRunGate>
     </ErrorBoundary>
   );
+}
+
+/** ⌘/Ctrl+J toggles the AI sidebar from anywhere in the launcher window.
+ *  Lives outside `AgentDock` on purpose: the dock unmounts when hidden, and a
+ *  shortcut that only works while the panel is already open is useless. */
+function AgentDockHotkey() {
+  const toggle = useAgentDock((s) => s.toggle);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        toggle();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggle]);
+  return null;
 }
 
 /** 前端运行时错误上报入口：仅在 Tauri 环境调用后端命令，浏览器预览时静默。 */
