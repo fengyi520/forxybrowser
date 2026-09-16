@@ -2,7 +2,6 @@ export type Theme = "dark" | "light";
 export type Section =
   | "browsers"
   | "runtime"
-  | "agent"
   | "accounts"
   | "proxies"
   | "proxy-pool"
@@ -17,6 +16,7 @@ export type Section =
   | "reports"
   | "sync"
   | "network-hooks"
+  | "test-cases"
   | "packets"
   | "replays"
   | "ui-replays"

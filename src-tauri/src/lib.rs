@@ -14,8 +14,11 @@ mod cookie_formats;
 mod cookies;
 mod detect;
 mod extensions;
-mod fetch_intercept;
-mod packet_capture;
+pub mod fetch_intercept;
+pub mod packet_capture;
+pub mod packet_diff;
+pub mod test_case;
+mod packet_ai;
 mod packet_replay;
 mod fingerprints;
 mod launch;
@@ -43,9 +46,17 @@ mod fingerprint_templates;
 mod projects;
 mod project_health;
 mod public_cache;
+/// pub：集成测试（tests/coherence.rs）直接覆盖命中统计的落盘/合并逻辑；
+/// lib 单测在 Windows 上挂不上（`[lib] test = false`），约定走 tests/。
+pub mod http_cache_stats;
 mod ui_replay;
 mod proxy_pool;
 mod store;
+/// 供集成测试临时重指 data_root（store 模块私有，见 tests/coherence.rs）。
+#[doc(hidden)]
+pub use store::set_data_root;
+/// Test-only override of the config root (where net-rules.json lives).
+pub use store::set_config_root_for_test;
 mod sync_bus;
 mod sync_tabs;
 mod trash;
@@ -303,17 +314,28 @@ fn host_ram_gb() -> Option<u32> {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        // 0x08000000 = CREATE_NO_WINDOW — suppress the brief console flash a GUI
-        // app gets when shelling out to a console-subsystem binary.
-        let out = std::process::Command::new("wmic")
-            .args(["ComputerSystem", "get", "TotalPhysicalMemory"])
-            .creation_flags(0x08000000)
-            .output()
-            .ok()?;
-        let txt = String::from_utf8_lossy(&out.stdout);
-        let bytes: u64 = txt.lines().filter_map(|l| l.trim().parse::<u64>().ok()).next()?;
-        return Some((bytes / (1024 * 1024 * 1024)) as u32);
+        // GlobalMemoryStatusEx instead of `wmic`: wmic is deprecated and
+        // removed on Windows 11 24H2+, which silently degraded every
+        // deviceMemory to the 16 GB fallback. windows-sys is already a
+        // dependency (vault.rs DPAPI).
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        unsafe {
+            let mut status = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                dwMemoryLoad: 0,
+                ullTotalPhys: 0,
+                ullAvailPhys: 0,
+                ullTotalPageFile: 0,
+                ullAvailPageFile: 0,
+                ullTotalVirtual: 0,
+                ullAvailVirtual: 0,
+                ullAvailExtendedVirtual: 0,
+            };
+            if GlobalMemoryStatusEx(&mut status) != 0 && status.ullTotalPhys > 0 {
+                return Some((status.ullTotalPhys / (1024 * 1024 * 1024)) as u32);
+            }
+        }
+        return None;
     }
     #[allow(unreachable_code)]
     None
@@ -1171,6 +1193,28 @@ fn fingerprint_dir() -> Result<String, String> {
 
 #[tauri::command]
 fn read_text_file(path: String) -> Result<String, String> {
+    // The intended use is reading a file the user just picked in the native
+    // dialog (cookie JSON, fingerprint import, docs import). Constrain the
+    // command to text/document files and a sane size so a compromised
+    // webview cannot sweep arbitrary binaries or endless logs off disk.
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let ext_ok = std::path::Path::new(&path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "json" | "txt" | "md" | "mdx" | "markdown" | "csv"
+            )
+        })
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err("only .json/.txt/.md/.mdx/.markdown/.csv files can be read here".into());
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_BYTES {
+        return Err(format!("file too large (max {} MiB)", MAX_BYTES / 1024 / 1024));
+    }
     std::fs::read_to_string(&path).map_err(|e| e.to_string())
 }
 
@@ -1835,6 +1879,23 @@ fn tool_window_close(app: tauri::AppHandle, window: String) -> Result<(), String
     Ok(())
 }
 
+/// Pin (always-on-top) or unpin a floating tool window by role. The choice
+/// itself is persisted by the front end (localStorage) so it survives
+/// reopening; this command only applies it to the live window.
+#[tauri::command]
+fn tool_window_pin(app: tauri::AppHandle, window: String, pin: bool) -> Result<(), String> {
+    use tauri::Manager;
+    let label = match window.as_str() {
+        "agent" => "agent-window",
+        "packets" => "packets-window",
+        other => return Err(format!("unknown tool window: {other}")),
+    };
+    if let Some(w) = app.get_webview_window(label) {
+        w.set_always_on_top(pin).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 // ---- Cookies ----
 
 /// True if profile has a running browser process.
@@ -2018,9 +2079,11 @@ fn sync_dir_get() -> Result<Option<String>, String> {
 /// Set (or clear, when None) the backup / sync directory.
 #[tauri::command]
 fn sync_dir_set(path: Option<String>) -> Result<(), String> {
-    let mut s = settings::load().map_err(|e| e.to_string())?;
-    s.sync_backup_dir = path;
-    settings::save(&s).map_err(|e| e.to_string())
+    settings::update(|s| {
+        s.sync_backup_dir = path;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[derive(serde::Serialize)]
@@ -2244,6 +2307,18 @@ fn agent_config() -> Result<Value, String> {
     Ok(crate::openai_api::gateway_status())
 }
 
+/// Probe the AI gateway upstream from the settings page: connection latency
+/// plus the model ids its `/models` endpoint exposes. Empty `base_url` /
+/// `api_key` fall back to the saved settings; the page passes what the user
+/// typed so the probe reflects the form, not the last auto-save.
+#[tauri::command]
+async fn ai_gateway_test(
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<crate::openai_api::GatewayTestResult, String> {
+    crate::openai_api::gateway_test(base_url, api_key).await
+}
+
 /// Resolve a pending destructive-op confirmation raised by the Agent tool
 /// loop (the UI renders it with the global ConfirmHost modal). On `ok=true`
 /// the parked tool runs and its result is returned; on decline/failure a
@@ -2387,6 +2462,9 @@ async fn ip_env_probe() -> Result<proxy::GeoInfo, String> {
 
 #[tauri::command]
 fn settings_save(mut value: settings::Settings) -> Result<(), String> {
+    // Lock spans load→merge→save so a concurrent engine pick / agent-tool
+    // write cannot be reverted by this form's snapshot.
+    let _g = settings::io_lock();
     // Owned by the migration, not the form — which round-trips the whole struct
     // and would reset it while the data sits on another disk.
     if let Ok(cur) = settings::load() {
@@ -2571,6 +2649,232 @@ fn net_rules_clear(profile_id: String) -> Result<Value, String> {
     crate::fetch_intercept::clear_rules(&profile_id).map_err(|e| e.to_string())
 }
 
+/// All saved rule sets (REST GET /net-rule-sets). Rule sets persist to
+/// `<config_root>/net-rules.json` and can be applied to any profile.
+#[tauri::command]
+fn net_rule_sets() -> Result<Value, String> {
+    crate::fetch_intercept::list_rule_sets().map_err(|e| e.to_string())
+}
+
+/// Save (or replace) a named rule set (REST POST /net-rule-sets).
+#[tauri::command]
+fn net_rule_set_save(name: String, rules: Value) -> Result<Value, String> {
+    let rules: Vec<crate::fetch_intercept::NetRule> =
+        serde_json::from_value(rules).map_err(|e| format!("invalid rule set: {e}"))?;
+    crate::fetch_intercept::save_rule_set(&name, rules).map_err(|e| e.to_string())
+}
+
+/// Delete a saved rule set (REST DELETE /net-rule-sets/:name).
+#[tauri::command]
+fn net_rule_set_delete(name: String) -> Result<Value, String> {
+    crate::fetch_intercept::delete_rule_set(&name).map_err(|e| e.to_string())
+}
+
+/// Copy a saved rule set onto a profile, replacing its current rules
+/// (REST POST /profiles/:id/net-rules/apply-set).
+#[tauri::command]
+fn net_rule_set_apply(profile_id: String, name: String) -> Result<Value, String> {
+    crate::fetch_intercept::apply_rule_set(&profile_id, &name).map_err(|e| e.to_string())
+}
+
+/// Current network shaping for a profile (REST GET /profiles/:id/throttle).
+#[tauri::command]
+fn net_throttle_get(profile_id: String) -> Result<Value, String> {
+    Ok(json!({
+        "profile_id": profile_id,
+        "throttle": crate::fetch_intercept::throttle_of(&profile_id),
+    }))
+}
+
+/// Set or clear network shaping (latency / bandwidth cap / offline), injecting
+/// slow-network conditions into a live browser (REST PUT /profiles/:id/throttle).
+#[tauri::command]
+fn net_throttle_set(profile_id: String, throttle: Value) -> Result<Value, String> {
+    let th: Option<crate::fetch_intercept::Throttle> = if throttle.is_null() {
+        None
+    } else {
+        Some(serde_json::from_value(throttle).map_err(|e| format!("invalid throttle: {e}"))?)
+    };
+    crate::fetch_intercept::set_throttle(&profile_id, th).map_err(|e| e.to_string())
+}
+
+// ---- HAR baseline diff (接口契约回归) ----
+
+/// Snapshot the profile's current capture as a named baseline
+/// (REST POST /profiles/:id/har-baselines).
+#[tauri::command]
+fn har_baseline_create(profile_id: String, name: String) -> Result<Value, String> {
+    crate::packet_diff::create_baseline(&profile_id, &name).map_err(|e| e.to_string())
+}
+
+/// List saved baselines for a profile (REST GET /profiles/:id/har-baselines).
+#[tauri::command]
+fn har_baselines_list(profile_id: String) -> Result<Value, String> {
+    crate::packet_diff::list_baselines(&profile_id).map_err(|e| e.to_string())
+}
+
+/// Diff the profile's current capture against a baseline
+/// (REST GET /profiles/:id/har-baselines/:name/diff).
+#[tauri::command]
+fn har_baseline_diff(profile_id: String, name: String) -> Result<Value, String> {
+    crate::packet_diff::diff(&profile_id, &name).map_err(|e| e.to_string())
+}
+
+/// Delete a baseline (REST DELETE /profiles/:id/har-baselines/:name).
+#[tauri::command]
+fn har_baseline_delete(profile_id: String, name: String) -> Result<Value, String> {
+    crate::packet_diff::delete_baseline(&profile_id, &name).map_err(|e| e.to_string())
+}
+
+// ---- test cases (用例与断言) ----
+
+/// All saved test cases (REST GET /test-cases).
+#[tauri::command]
+fn test_cases_list() -> Result<Value, String> {
+    let cases = crate::test_case::list().map_err(|e| e.to_string())?;
+    Ok(json!({ "count": cases.len(), "cases": cases }))
+}
+
+/// Create or update a test case (REST POST /test-cases).
+#[tauri::command]
+fn test_case_save(input: Value) -> Result<Value, String> {
+    let input: crate::test_case::CaseInput =
+        serde_json::from_value(input).map_err(|e| format!("invalid test case: {e}"))?;
+    crate::test_case::save(input)
+        .map(|c| json!(c))
+        .map_err(|e| e.to_string())
+}
+
+/// Delete a test case (REST DELETE /test-cases/:id).
+#[tauri::command]
+fn test_case_delete(id: String) -> Result<Value, String> {
+    crate::test_case::delete(&id).map_err(|e| e.to_string())
+}
+
+/// Assertion kinds the runner understands, for the editor's picker.
+#[tauri::command]
+fn test_case_kinds() -> Result<Value, String> {
+    Ok(crate::test_case::kinds())
+}
+
+/// Run a case against a profile: set up environment, observe, assert, restore
+/// (REST POST /profiles/:id/test-cases/:case_id/run).
+#[tauri::command]
+async fn test_case_run(profile_id: String, case_id: String) -> Result<Value, String> {
+    crate::test_case::run(&profile_id, &case_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Run one case across several environments and compare the outcomes
+/// (REST POST /test-cases/:case_id/run-matrix).
+#[tauri::command]
+async fn test_case_run_matrix(
+    case_id: String,
+    profile_ids: Vec<String>,
+    timeout_ms: Option<u64>,
+) -> Result<Value, String> {
+    crate::test_case::run_matrix(
+        &case_id,
+        &crate::test_case::MatrixInput {
+            profile_ids,
+            timeout_ms,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Save a self-contained HTML report for a case (last run, optionally with a
+/// matrix result) and return the file path (REST GET /test-cases/:id/report).
+#[tauri::command]
+fn test_case_report(case_id: String, matrix: Option<Value>) -> Result<Value, String> {
+    crate::test_case::save_report(&case_id, matrix.as_ref()).map_err(|e| e.to_string())
+}
+
+// ---- interactive breakpoints ----
+
+/// Current breakpoint config + parked requests (REST GET /profiles/:id/breakpoint).
+#[tauri::command]
+fn breakpoint_get(profile_id: String) -> Result<Value, String> {
+    let cfg = crate::fetch_intercept::breakpoint_of(&profile_id);
+    let holds = crate::fetch_intercept::list_holds(&profile_id);
+    Ok(json!({
+        "profile_id": profile_id,
+        "breakpoint": cfg,
+        "holds": holds["holds"],
+        "count": holds["count"],
+    }))
+}
+
+/// Enable/disable the interactive breakpoint (REST PUT /profiles/:id/breakpoint).
+#[tauri::command]
+fn breakpoint_set(profile_id: String, config: Value) -> Result<Value, String> {
+    let cfg: crate::fetch_intercept::BreakpointConfig =
+        serde_json::from_value(config).map_err(|e| format!("invalid breakpoint config: {e}"))?;
+    crate::fetch_intercept::set_breakpoint(&profile_id, cfg).map_err(|e| e.to_string())
+}
+
+/// Release a parked request, optionally with edits (REST POST .../continue).
+#[tauri::command]
+fn breakpoint_continue(
+    profile_id: String,
+    key: String,
+    url: Option<String>,
+    method: Option<String>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+    post_data: Option<String>,
+) -> Result<Value, String> {
+    crate::fetch_intercept::bp_continue(&profile_id, &key, url, method, headers, post_data)
+        .map_err(|e| e.to_string())
+}
+
+/// Fail a parked request (REST POST .../fail).
+#[tauri::command]
+fn breakpoint_fail(profile_id: String, key: String, reason: Option<String>) -> Result<Value, String> {
+    crate::fetch_intercept::bp_fail(&profile_id, &key, reason).map_err(|e| e.to_string())
+}
+
+/// Release every parked request unchanged (REST POST .../continue-all).
+#[tauri::command]
+fn breakpoint_continue_all(profile_id: String) -> Result<Value, String> {
+    crate::fetch_intercept::bp_continue_all(&profile_id).map_err(|e| e.to_string())
+}
+
+// ---- HAR import & session archives ----
+
+/// Import a HAR document into the profile's capture buffer
+/// (REST POST /profiles/:id/packets/import-har).
+#[tauri::command]
+fn packet_import_har(profile_id: String, har: Value) -> Result<Value, String> {
+    crate::packet_capture::import_har(&profile_id, &har).map_err(|e| e.to_string())
+}
+
+/// Save the current capture as a named archive (REST POST /profiles/:id/packet-archives).
+#[tauri::command]
+fn packet_archive_save(profile_id: String, name: String) -> Result<Value, String> {
+    crate::packet_capture::archive_save(&profile_id, &name).map_err(|e| e.to_string())
+}
+
+/// List saved archives (REST GET /packet-archives).
+#[tauri::command]
+fn packet_archive_list() -> Result<Value, String> {
+    crate::packet_capture::archive_list().map_err(|e| e.to_string())
+}
+
+/// Load an archive into the profile's buffer, replacing it
+/// (REST POST /profiles/:id/packet-archives/:name/load).
+#[tauri::command]
+fn packet_archive_load(profile_id: String, name: String) -> Result<Value, String> {
+    crate::packet_capture::archive_load(&profile_id, &name).map_err(|e| e.to_string())
+}
+
+/// Delete an archive (REST DELETE /packet-archives/:name).
+#[tauri::command]
+fn packet_archive_delete(name: String) -> Result<Value, String> {
+    crate::packet_capture::archive_delete(&name).map_err(|e| e.to_string())
+}
+
 /// List engine-level init scripts for a profile (REST GET /init-scripts).
 #[tauri::command]
 fn init_scripts_list(profile_id: String) -> Result<Value, String> {
@@ -2594,6 +2898,15 @@ fn init_script_remove(profile_id: String, index: usize) -> Result<Value, String>
 
 // ---- packet capture (抓包面板) ----
 
+/// Capture targets for the packet console dropdown: profile ids with
+/// in-memory records or persisted JSONL, newest first. Includes API /
+/// temporary profiles that the profiles list hides (and profiles already
+/// deleted on close — their captures survive until the launcher restarts).
+#[tauri::command]
+fn packet_targets() -> Result<Vec<String>, String> {
+    Ok(crate::packet_capture::capture_targets())
+}
+
 /// Capture status for a profile (worker alive, ring buffer size, config).
 /// Mirrors REST GET /profiles/:id/packets/status.
 #[tauri::command]
@@ -2615,22 +2928,9 @@ fn packet_configure(profile_id: String, patch: Value) -> Result<Value, String> {
 /// List captured packets, newest first, with optional filters (REST
 /// GET /profiles/:id/packets). `kind` maps to the record's resource type.
 #[tauri::command]
-fn packet_list(
-    profile_id: String,
-    limit: Option<usize>,
-    url: Option<String>,
-    status: Option<String>,
-    method: Option<String>,
-    kind: Option<String>,
-) -> Result<Value, String> {
-    Ok(crate::packet_capture::list(
-        &profile_id,
-        limit,
-        url.as_deref(),
-        status.as_deref(),
-        method.as_deref(),
-        kind.as_deref(),
-    ))
+fn packet_list(profile_id: String, query: Option<crate::packet_capture::PacketQuery>) -> Result<Value, String> {
+    let q = query.unwrap_or_default();
+    Ok(crate::packet_capture::list_query(&profile_id, &q))
 }
 
 /// One full capture record incl. headers + body (REST GET /profiles/:id/packets/:pid).
@@ -2639,11 +2939,52 @@ fn packet_get(profile_id: String, id: String) -> Result<Value, String> {
     crate::packet_capture::get(&profile_id, &id).map_err(|e| e.to_string())
 }
 
+/// AI protocol analysis of one or more captured packets (REST
+/// POST /profiles/:id/packets/analyze). Requires the opt-in setting.
+#[tauri::command]
+async fn packet_analyze(
+    profile_id: String,
+    packet_ids: Vec<String>,
+    question: Option<String>,
+) -> Result<Value, String> {
+    crate::packet_ai::analyze(
+        &profile_id,
+        &crate::packet_ai::AnalyzeInput { packet_ids, question },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// Empty the in-memory buffer and delete the profile's JSONL (REST
 /// DELETE /profiles/:id/packets).
 #[tauri::command]
 fn packet_clear(profile_id: String) -> Result<Value, String> {
     Ok(crate::packet_capture::clear(&profile_id))
+}
+
+/// Captured WebSocket / SSE frames, oldest first
+/// (REST GET /profiles/:id/ws-frames).
+#[tauri::command]
+fn packet_frames(
+    profile_id: String,
+    limit: Option<usize>,
+    ws_id: Option<String>,
+    direction: Option<String>,
+    url: Option<String>,
+) -> Result<Value, String> {
+    Ok(crate::packet_capture::list_frames(
+        &profile_id,
+        limit,
+        ws_id.as_deref(),
+        direction.as_deref(),
+        url.as_deref(),
+    ))
+}
+
+/// Drop every captured frame (REST DELETE /profiles/:id/ws-frames).
+#[tauri::command]
+fn packet_frames_clear(profile_id: String) -> Result<Value, String> {
+    Ok(crate::packet_capture::clear_frames(&profile_id))
 }
 
 /// Export captured packets to a HAR 1.2 document (REST
@@ -2666,6 +3007,20 @@ fn packet_export_har_to_file(profile_id: String, path: String) -> Result<usize, 
     }
     std::fs::write(p, text.as_bytes()).map_err(|e| format!("write {path}: {e}"))?;
     Ok(text.len())
+}
+
+/// Generic UTF-8 text file write for frontend exports (accounts CSV/JSON,
+/// replay code, import template CSV, …). The Tauri WebView silently drops
+/// blob anchor downloads (`<a download>`), so every export must go through
+/// a save dialog + this command instead. Returns bytes written.
+#[tauri::command]
+fn write_text_file(path: String, contents: String) -> Result<usize, String> {
+    let p = std::path::Path::new(&path);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(p, contents.as_bytes()).map_err(|e| format!("write {path}: {e}"))?;
+    Ok(contents.len())
 }
 
 // ---- Protocol replay (协议重放器) ----
@@ -2774,13 +3129,15 @@ fn api_info() -> Result<Value, String> {
 /// Rotate API secret; live-swap on running server invalidates prior tokens.
 #[tauri::command]
 fn api_regenerate_token() -> Result<Value, String> {
-    let mut s = settings::load().map_err(|e| e.to_string())?;
-    s.api_secret = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-    settings::save(&s).map_err(|e| e.to_string())?;
+    let s = settings::update(|s| {
+        s.api_secret = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        Ok(s.clone())
+    })
+    .map_err(|e| e.to_string())?;
     api::set_secret(&s.api_secret);
     let token = api::long_lived_token(&s.api_secret, s.api_token_ttl)?;
     Ok(serde_json::json!({
@@ -2995,6 +3352,11 @@ async fn sms_countries() -> Result<Vec<sms::SmsCountry>, String> {
 }
 
 #[tauri::command]
+async fn sms_products(country: String, operator: String) -> Result<Vec<sms::SmsProduct>, String> {
+    sms::products(&country, &operator).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn sms_delete(id: String) -> Result<(), String> {
     sms::delete(&id).map_err(|e| e.to_string())?;
     crate::notify_store_changed("sms");
@@ -3178,6 +3540,9 @@ fn projects_stats() -> Result<Vec<serde_json::Value>, String> {
         .into_iter()
         .map(|p| {
             let cache_mb = projects::cache_bytes(&p.id) as f64 / (1024.0 * 1024.0);
+            // 项目共享 HTTP 缓存的真实命中统计（CDP fromDiskCache 归因）：
+            // 本会话（内存）+ 累计（文件）合并视图。
+            let http_cache = http_cache_stats::project_stats(&p.id);
             json!({
                 "id": p.id,
                 "name": p.name,
@@ -3187,6 +3552,7 @@ fn projects_stats() -> Result<Vec<serde_json::Value>, String> {
                 "max_concurrency": p.max_concurrency,
                 "cache_budget_mb": p.cache_budget_mb,
                 "cache_mb": (cache_mb * 100.0).round() / 100.0,
+                "http_cache": http_cache,
                 "running": projects::running_count(&p.id),
                 "profiles": projects::profile_count(&p.id),
                 "effective_shards": projects::effective_shards(&p.id),
@@ -3234,6 +3600,30 @@ fn projects_cache_clear() -> Result<serde_json::Value, String> {
     let freed = public_cache::clear().map_err(|e| e.to_string())?;
     public_cache::reset_counters();
     Ok(serde_json::json!({ "ok": true, "freed_bytes": freed }))
+}
+
+/// Wipe one project's shared HTTP cache (every shard). Refused while any
+/// profile of the project is running; resets the cumulative hit-rate stats.
+#[tauri::command]
+fn projects_cache_clear_project(id: String) -> Result<serde_json::Value, String> {
+    let freed = projects::clear_cache(&id).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "ok": true, "freed_bytes": freed }))
+}
+
+/// File-level view of a project's shared HTTP cache (Chromium blockfile:
+/// shard / path / bytes / modified — entry URLs are not recoverable here).
+#[tauri::command]
+fn projects_cache_files(id: String) -> Result<serde_json::Value, String> {
+    projects::cache_files(&id).map_err(|e| e.to_string())
+}
+
+/// URL-level listing of the global public-asset cache (meta only). `q`
+/// filters by case-insensitive URL substring.
+#[tauri::command]
+fn projects_cache_entries(q: Option<String>) -> Result<serde_json::Value, String> {
+    let entries = public_cache::entries(q.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "count": entries.len(), "entries": entries }))
 }
 
 /// Bind/unbind a profile to a project (None clears). The profile's next launch
@@ -3493,6 +3883,7 @@ pub fn run() {
             agent_window_open,
             packets_window_open,
             tool_window_close,
+            tool_window_pin,
             helper_profiles,
             helper_fields,
             helper_fill,
@@ -3565,6 +3956,7 @@ pub fn run() {
             agent_chat,
             agent_chat_stream,
             agent_config,
+            ai_gateway_test,
             agent_confirm,
             agent_health_check,
             agent_weekly_report,
@@ -3585,16 +3977,48 @@ pub fn run() {
             net_rule_set,
             net_rule_remove,
             net_rules_clear,
+            net_rule_sets,
+            net_rule_set_save,
+            net_rule_set_delete,
+            net_rule_set_apply,
+            net_throttle_get,
+            net_throttle_set,
+            har_baseline_create,
+            har_baselines_list,
+            har_baseline_diff,
+            har_baseline_delete,
+            test_cases_list,
+            test_case_save,
+            test_case_delete,
+            test_case_kinds,
+            test_case_run,
+            test_case_run_matrix,
+            test_case_report,
+            breakpoint_get,
+            breakpoint_set,
+            breakpoint_continue,
+            breakpoint_fail,
+            breakpoint_continue_all,
+            packet_import_har,
+            packet_archive_save,
+            packet_archive_list,
+            packet_archive_load,
+            packet_archive_delete,
             init_scripts_list,
             init_script_inject,
             init_script_remove,
+            packet_targets,
             packet_status,
             packet_configure,
             packet_list,
             packet_get,
             packet_clear,
+            packet_frames,
+            packet_frames_clear,
+            packet_analyze,
             packet_export_har,
             packet_export_har_to_file,
+            write_text_file,
             replay_list,
             replay_get,
             replay_save,
@@ -3696,6 +4120,9 @@ pub fn run() {
             ui_replay_batch_stop,
             ui_replay_project,
             projects_cache_clear,
+            projects_cache_clear_project,
+            projects_cache_files,
+            projects_cache_entries,
             profile_set_project,
             profile_create_in_project,
             proxy_pool_list,
@@ -3714,6 +4141,7 @@ pub fn run() {
             sms_cancel,
             sms_history,
             sms_countries,
+            sms_products,
             captcha_providers,
             captcha_prefs_get,
             captcha_prefs_set,

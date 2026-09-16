@@ -7,13 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use axum::{
-    extract::{Path, Query, Request},
+    extract::{
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+        Extension, Path, Query, Request,
+    },
     http::{header::{AUTHORIZATION, HOST}, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -286,6 +290,25 @@ enum AuthCtx {
     Key(crate::api_keys::VerifiedKey),
 }
 
+/// A browser's `WebSocket` constructor cannot set request headers, so `/ws/*`
+/// endpoints also accept the bearer token as a `?token=` query parameter.
+/// Every other route stays header-only.
+fn websocket_query_token(req: &Request) -> Option<String> {
+    if !req.uri().path().starts_with("/ws/") {
+        return None;
+    }
+    let query = req.uri().query()?;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "token" && !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
 /// Authentication: accepts either the master JWT (HS256, full access) or a
 /// valid API key (hashed lookup + enabled + expiry). Failed identity -> 401.
 async fn auth(mut req: Request, next: Next) -> Result<Response, StatusCode> {
@@ -301,7 +324,8 @@ async fn auth(mut req: Request, next: Next) -> Result<Response, StatusCode> {
             h.strip_prefix("Bearer ")
                 .or_else(|| h.strip_prefix("bearer "))
         })
-        .map(|t| t.trim().to_string());
+        .map(|t| t.trim().to_string())
+        .or_else(|| websocket_query_token(&req));
     let Some(token) = token else {
         note_auth_failure();
         return Err(StatusCode::UNAUTHORIZED);
@@ -344,6 +368,18 @@ async fn authorize(req: Request, next: Next) -> Result<Response, StatusCode> {
                         return Err(StatusCode::FORBIDDEN);
                     }
                 }
+                // Project-scoped project routes: the :id in the path must be
+                // the key's own project (covers /projects/:id/replays/run).
+                if let Some(rest) = path.strip_prefix("/projects/") {
+                    let id = rest.split('/').next().unwrap_or("");
+                    if id != project {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                }
+                // Body-borne profile ids on the known routes.
+                if BODY_SCOPE_PREFIXES.iter().any(|p| path.starts_with(p)) {
+                    return enforce_body_project_scope(project, req, next).await;
+                }
             }
             Ok(next.run(req).await)
         }
@@ -358,6 +394,66 @@ fn profile_for_path(path: &str) -> Option<crate::profile::StoredProfile> {
         return None;
     }
     crate::profile::load_raw(id).ok()
+}
+
+/// 403 when a project-bound key reaches for a profile outside its project.
+fn ensure_profile_in_scope(project: &str, id: &str) -> Result<(), StatusCode> {
+    if let Ok(p) = crate::profile::load_raw(id) {
+        if p.meta.project_id.as_deref() != Some(project) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(())
+}
+
+/// Routes whose JSON bodies carry profile ids outside the URL path, so
+/// project binding must be enforced on the body too (batch launch/stop,
+/// schedules, replays, UI replays, exports). Top-level fields only.
+const BODY_SCOPE_PREFIXES: &[&str] = &[
+    "/profiles/batch/",
+    "/schedules",
+    "/replays/",
+    "/ui-replays/",
+    "/profiles/export",
+    "/backup/sync-dir/export",
+];
+
+/// Buffer a JSON request body (2 MB cap), reject it when a top-level
+/// `profile_id` / `profile_ids` / `profiles` field names a profile outside
+/// the key's project, then rebuild the request for the handler.
+async fn enforce_body_project_scope(
+    project: &str,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let (parts, body) = req.into_parts();
+    let is_json = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
+    if !is_json {
+        return Ok(next.run(Request::from_parts(parts, body)).await);
+    }
+    let bytes = axum::body::to_bytes(body, 2 * 1024 * 1024)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+        let mut ids: Vec<&str> = Vec::new();
+        if let Some(s) = v.get("profile_id").and_then(|x| x.as_str()) {
+            ids.push(s);
+        }
+        for field in ["profile_ids", "profiles"] {
+            if let Some(arr) = v.get(field).and_then(|x| x.as_array()) {
+                ids.extend(arr.iter().filter_map(|x| x.as_str()));
+            }
+        }
+        for id in ids {
+            ensure_profile_in_scope(project, id)?;
+        }
+    }
+    Ok(next.run(Request::from_parts(parts, axum::body::Body::from(bytes))).await)
 }
 
 // ---- handlers ----
@@ -1347,7 +1443,25 @@ async fn delete_schedule(Path(id): Path<String>) -> ApiResult {
     Ok(Json(json!({ "deleted": removed })))
 }
 
-async fn run_schedule(Path(id): Path<String>) -> ApiResult {
+async fn run_schedule(
+    Extension(ctx): Extension<AuthCtx>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    // The run endpoint carries no body: a project-bound key must not fire a
+    // schedule whose stored profile list reaches outside its project.
+    if let AuthCtx::Key(key) = &ctx {
+        if let Some(project) = key.project_id.as_deref() {
+            if let Some(task) = crate::scheduler::list()
+                .ok()
+                .and_then(|ts| ts.into_iter().find(|t| t.id == id))
+            {
+                for pid in &task.profile_ids {
+                    ensure_profile_in_scope(project, pid)
+                        .map_err(|c| err(c, "schedule targets profiles outside this API key's project scope"))?;
+                }
+            }
+        }
+    }
     let reports = crate::scheduler::run_now(&id)
         .await
         .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
@@ -1962,10 +2076,10 @@ struct LogsEnableReq {
 /// Persists to Settings so the next app start keeps the choice.
 async fn logs_enable(Json(body): Json<LogsEnableReq>) -> ApiResult {
     set_log_enabled(body.enabled);
-    if let Ok(mut s) = crate::settings::load() {
+    let _ = crate::settings::update(|s| {
         s.api_log_enabled = body.enabled;
-        let _ = crate::settings::save(&s);
-    }
+        Ok(())
+    });
     Ok(Json(json!({ "enabled": log_enabled(), "dir": log_dir().map(|d| d.display().to_string()).unwrap_or_default() })))
 }
 
@@ -2135,6 +2249,321 @@ async fn clear_net_rules(Path(id): Path<String>) -> ApiResult {
     Ok(Json(out))
 }
 
+// ---- WebSocket / SSE frames ----
+
+#[derive(Debug, Deserialize)]
+struct FrameQuery {
+    limit: Option<usize>,
+    /// Only frames of this connection (CDP request id).
+    ws_id: Option<String>,
+    /// "send" | "recv" | "lifecycle"
+    direction: Option<String>,
+    /// URL glob to scope to one socket.
+    url: Option<String>,
+}
+
+/// GET /profiles/:id/ws-frames — captured WebSocket / SSE frames, oldest
+/// first. Without this the only trace of a socket is its HTTP upgrade.
+async fn list_frames_ep(Path(id): Path<String>, Query(q): Query<FrameQuery>) -> ApiResult {
+    Ok(Json(crate::packet_capture::list_frames(
+        &id,
+        q.limit,
+        q.ws_id.as_deref(),
+        q.direction.as_deref(),
+        q.url.as_deref(),
+    )))
+}
+
+/// DELETE /profiles/:id/ws-frames — drop every captured frame.
+async fn clear_frames_ep(Path(id): Path<String>) -> ApiResult {
+    Ok(Json(crate::packet_capture::clear_frames(&id)))
+}
+
+// ---- interactive breakpoints (断点) ----
+
+/// GET /profiles/:id/breakpoint — config + parked requests, oldest first.
+async fn get_breakpoint_ep(Path(id): Path<String>) -> ApiResult {
+    let holds = crate::fetch_intercept::list_holds(&id);
+    Ok(Json(json!({
+        "profile_id": id,
+        "breakpoint": crate::fetch_intercept::breakpoint_of(&id),
+        "count": holds["count"],
+        "holds": holds["holds"],
+    })))
+}
+
+/// PUT /profiles/:id/breakpoint — enable/disable. Disabling never strands
+/// parked requests: they stay listed until released.
+async fn set_breakpoint_ep(
+    Path(id): Path<String>,
+    Json(cfg): Json<crate::fetch_intercept::BreakpointConfig>,
+) -> ApiResult {
+    let out = crate::fetch_intercept::set_breakpoint(&id, cfg)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// GET /profiles/:id/breakpoint/holds — parked requests only.
+async fn list_holds_ep(Path(id): Path<String>) -> ApiResult {
+    Ok(Json(crate::fetch_intercept::list_holds(&id)))
+}
+
+#[derive(Deserialize)]
+struct BpContinueBody {
+    url: Option<String>,
+    method: Option<String>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+    post_data: Option<String>,
+}
+
+/// POST /profiles/:id/breakpoint/holds/:key/continue — release, optionally
+/// with edits applied on the way out.
+async fn bp_continue_ep(
+    Path((id, key)): Path<(String, String)>,
+    Json(body): Json<BpContinueBody>,
+) -> ApiResult {
+    let out = crate::fetch_intercept::bp_continue(&id, &key, body.url, body.method, body.headers, body.post_data)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct BpFailBody {
+    reason: Option<String>,
+}
+
+/// POST /profiles/:id/breakpoint/holds/:key/fail — fail the parked request.
+async fn bp_fail_ep(Path((id, key)): Path<(String, String)>, Json(body): Json<BpFailBody>) -> ApiResult {
+    let out = crate::fetch_intercept::bp_fail(&id, &key, body.reason)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// POST /profiles/:id/breakpoint/holds/continue-all — release everything.
+async fn bp_continue_all_ep(Path(id): Path<String>) -> ApiResult {
+    let out = crate::fetch_intercept::bp_continue_all(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+// ---- HAR import & session archives ----
+
+/// POST /profiles/:id/packets/import-har — import a HAR document into the
+/// buffer (rows are marked type "Imported").
+async fn import_har_ep(Path(id): Path<String>, Json(har): Json<Value>) -> ApiResult {
+    let out = crate::packet_capture::import_har(&id, &har)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct ArchiveSaveBody {
+    name: String,
+}
+
+/// POST /profiles/:id/packet-archives — snapshot the current capture.
+async fn archive_save_ep(Path(id): Path<String>, Json(body): Json<ArchiveSaveBody>) -> ApiResult {
+    let out = crate::packet_capture::archive_save(&id, &body.name)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// GET /packet-archives — saved archives, newest first.
+async fn archive_list_ep() -> ApiResult {
+    let out = crate::packet_capture::archive_list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// POST /profiles/:id/packet-archives/:name/load — load back, replacing the
+/// profile's current buffer.
+async fn archive_load_ep(Path((id, name)): Path<(String, String)>) -> ApiResult {
+    let out = crate::packet_capture::archive_load(&id, &name)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// DELETE /packet-archives/:name — drop an archive.
+async fn archive_delete_ep(Path(name): Path<String>) -> ApiResult {
+    let out = crate::packet_capture::archive_delete(&name)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// GET /test-cases/:case_id/report — render + save the HTML report, return
+/// the file path.
+async fn test_case_report_ep(Path(case_id): Path<String>) -> ApiResult {
+    let out = crate::test_case::save_report(&case_id, None)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+// ---- reusable rule sets (可复用规则组) ----
+
+/// GET /net-rule-sets — every saved rule set, newest first.
+async fn list_rule_sets_ep() -> ApiResult {
+    let out = crate::fetch_intercept::list_rule_sets()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct RuleSetBody {
+    name: String,
+    rules: Vec<crate::fetch_intercept::NetRule>,
+}
+
+/// POST /net-rule-sets — create or replace a named rule set.
+async fn save_rule_set_ep(Json(body): Json<RuleSetBody>) -> ApiResult {
+    let out = crate::fetch_intercept::save_rule_set(&body.name, body.rules)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// DELETE /net-rule-sets/:name — drop a saved rule set.
+async fn delete_rule_set_ep(Path(name): Path<String>) -> ApiResult {
+    let out = crate::fetch_intercept::delete_rule_set(&name)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct ApplyRuleSetBody {
+    name: String,
+}
+
+/// POST /profiles/:id/net-rules/apply-set — copy a saved set onto a profile,
+/// replacing its current rules. This is what makes an interception setup
+/// reusable across environments and runs.
+async fn apply_rule_set_ep(Path(id): Path<String>, Json(body): Json<ApplyRuleSetBody>) -> ApiResult {
+    let out = crate::fetch_intercept::apply_rule_set(&id, &body.name)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(out))
+}
+
+// ---- network shaping (限速 / 弱网 / 离线) ----
+
+/// GET /profiles/:id/throttle — current shaping, or null (real network).
+async fn get_throttle_ep(Path(id): Path<String>) -> ApiResult {
+    Ok(Json(json!({
+        "profile_id": id,
+        "throttle": crate::fetch_intercept::throttle_of(&id),
+    })))
+}
+
+/// PUT /profiles/:id/throttle — inject slow-network conditions into a live
+/// browser. Body: { latency_ms?, download_bps?, upload_bps?, offline? }.
+/// An empty body (or `null`) clears the shaping.
+async fn set_throttle_ep(Path(id): Path<String>, Json(body): Json<Value>) -> ApiResult {
+    let th: Option<crate::fetch_intercept::Throttle> = if body.is_null() {
+        None
+    } else {
+        serde_json::from_value(body)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid throttle: {e}")))?
+    };
+    let out = crate::fetch_intercept::set_throttle(&id, th)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+// ---- HAR baselines (接口契约回归) ----
+
+#[derive(Deserialize)]
+struct BaselineBody {
+    name: String,
+}
+
+/// POST /profiles/:id/har-baselines — snapshot the current capture as a
+/// baseline.
+async fn create_baseline_ep(Path(id): Path<String>, Json(body): Json<BaselineBody>) -> ApiResult {
+    let out = crate::packet_diff::create_baseline(&id, &body.name)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// GET /profiles/:id/har-baselines — saved baselines for a profile.
+async fn list_baselines_ep(Path(id): Path<String>) -> ApiResult {
+    let out = crate::packet_diff::list_baselines(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// GET /profiles/:id/har-baselines/:name/diff — compare the current capture
+/// against a baseline: added / removed endpoints, status changes, request and
+/// response field changes, latency regressions.
+async fn diff_baseline_ep(Path((id, name)): Path<(String, String)>) -> ApiResult {
+    let out = crate::packet_diff::diff(&id, &name)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// DELETE /profiles/:id/har-baselines/:name — drop a baseline.
+async fn delete_baseline_ep(Path((id, name)): Path<(String, String)>) -> ApiResult {
+    let out = crate::packet_diff::delete_baseline(&id, &name)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+// ---- test cases (用例与断言) ----
+
+/// GET /test-cases — every saved case, newest first.
+async fn list_test_cases_ep() -> ApiResult {
+    let cases = crate::test_case::list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "count": cases.len(), "cases": cases })))
+}
+
+/// GET /test-cases/kinds — assertion kinds the runner understands.
+async fn test_case_kinds_ep() -> ApiResult {
+    Ok(Json(crate::test_case::kinds()))
+}
+
+/// POST /test-cases — create or update a case.
+async fn save_test_case_ep(Json(body): Json<crate::test_case::CaseInput>) -> ApiResult {
+    let case = crate::test_case::save(body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!(case)))
+}
+
+/// DELETE /test-cases/:id — drop a case.
+async fn delete_test_case_ep(Path(id): Path<String>) -> ApiResult {
+    let out = crate::test_case::delete(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// POST /profiles/:id/test-cases/:case_id/run — run a case against a profile.
+/// Blocks for the case's observation window, so callers should use a generous
+/// client timeout (window_ms + a few seconds).
+async fn run_test_case_ep(Path((id, case_id)): Path<(String, String)>) -> ApiResult {
+    let out = crate::test_case::run(&id, &case_id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct MatrixBody {
+    profile_ids: Vec<String>,
+    timeout_ms: Option<u64>,
+}
+
+/// POST /test-cases/:case_id/run-matrix — run one case across several
+/// environments, serially, and compare. CI-friendly: `all_passed` gates a
+/// pipeline.
+async fn run_test_case_matrix_ep(Path(case_id): Path<String>, Json(body): Json<MatrixBody>) -> ApiResult {
+    let out = crate::test_case::run_matrix(
+        &case_id,
+        &crate::test_case::MatrixInput {
+            profile_ids: body.profile_ids,
+            timeout_ms: body.timeout_ms,
+        },
+    )
+    .await
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
 /// GET /profiles/:id/save-data — current data-saver mode for a profile.
 async fn get_save_data_ep(Path(id): Path<String>) -> ApiResult {
     let mode = crate::fetch_intercept::save_data_mode(&id)
@@ -2221,27 +2650,14 @@ async fn delete_init_script_ep(Path((id, index)): Path<(String, usize)>) -> ApiR
 
 // ---- packet capture (抓包面板) ----
 
-#[derive(Deserialize)]
-struct PacketListQuery {
-    limit: Option<usize>,
-    url: Option<String>,
-    status: Option<String>,
-    method: Option<String>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-}
+// GET /profiles/:id/packets takes `crate::packet_capture::PacketQuery` directly:
+// limit / url / status ("404" | "4xx" | "error" | ">=500" | "<300") / method /
+// type / q (full-text AND terms) / domain / mime / min_size / slower_than.
 
 /// GET /profiles/:id/packets — list captured packets, newest first, with
 /// optional query filters ?limit=&url=&status=&method=&type=.
-async fn list_packets_ep(Path(id): Path<String>, Query(q): Query<PacketListQuery>) -> ApiResult {
-    Ok(Json(crate::packet_capture::list(
-        &id,
-        q.limit,
-        q.url.as_deref(),
-        q.status.as_deref(),
-        q.method.as_deref(),
-        q.kind.as_deref(),
-    )))
+async fn list_packets_ep(Path(id): Path<String>, Query(q): Query<crate::packet_capture::PacketQuery>) -> ApiResult {
+    Ok(Json(crate::packet_capture::list_query(&id, &q)))
 }
 
 /// GET /profiles/:id/packets/:pid — one full record incl. headers + body.
@@ -2277,10 +2693,94 @@ async fn packet_status_ep(Path(id): Path<String>) -> ApiResult {
 /// GET /profiles/:id/packets/export.har — all captured packets as an
 /// HTTP Archive (HAR 1.2) document. Sensitive headers are already masked
 /// when the profile's redact_sensitive config is on.
+/// POST /profiles/:id/packets/analyze — ask the AI gateway to explain the given
+/// captured requests (protocol reverse-engineering). Requires the
+/// `ai_packet_analysis` opt-in; payloads are masked and capped before leaving
+/// the machine.
+async fn packet_analyze_ep(
+    Path(id): Path<String>,
+    Json(body): Json<crate::packet_ai::AnalyzeInput>,
+) -> ApiResult {
+    let out = crate::packet_ai::analyze(&id, &body)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
 async fn export_packets_har_ep(Path(id): Path<String>) -> ApiResult {
     let har = crate::packet_capture::export_har(&id)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(har))
+}
+
+// ---- live packet stream (websocket) ----
+
+#[derive(Debug, Deserialize)]
+struct PacketWsQuery {
+    /// Profile to follow for this connection. Re-connect to follow another.
+    profile_id: String,
+}
+
+/// GET /ws/packets?profile_id=<id>[&token=<jwt>] — push captured packets as
+/// they finish instead of polling `/profiles/:id/packets`.
+///
+/// Frames are JSON objects:
+/// - `{"type":"hello","profile_id":...}` immediately after the handshake
+/// - `{"type":"packet","profile_id":...,"packet":<PacketSummary>}` per request
+/// - `{"type":"lag","profile_id":...,"dropped":n}` when this consumer fell more
+///   than the 1024-frame bus capacity behind (the connection stays open).
+///
+/// Bodies are never pushed: fetch the full record with
+/// `GET /profiles/:id/packets/:pid` when you need headers/body.
+async fn packets_ws_ep(ws: WebSocketUpgrade, Query(q): Query<PacketWsQuery>) -> Response {
+    ws.on_upgrade(move |socket| async move { packets_ws_stream(socket, q.profile_id).await })
+}
+
+async fn packets_ws_stream(socket: WebSocket, profile_id: String) {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let mut rx = crate::packet_capture::subscribe(&profile_id);
+    let (mut sink, mut source) = socket.split();
+
+    let hello = json!({ "type": "hello", "profile_id": profile_id });
+    if sink.send(WsMessage::Text(hello.to_string())).await.is_err() {
+        return;
+    }
+
+    // `break` inside `select!` only leaves the select, so the outer loop is
+    // labelled and every exit path breaks out of it explicitly.
+    'stream: loop {
+        tokio::select! {
+            // Client side: only close/ping matter; anything else is ignored so
+            // a chatty client cannot wedge the stream.
+            inbound = source.next() => match inbound {
+                Some(Ok(WsMessage::Close(_))) | None => break 'stream,
+                Some(Ok(WsMessage::Ping(data))) => {
+                    if sink.send(WsMessage::Pong(data)).await.is_err() { break 'stream; }
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) => break 'stream,
+            },
+            outbound = rx.recv() => {
+                let payload = match outbound {
+                    Ok(summary) => json!({
+                        "type": "packet",
+                        "profile_id": profile_id,
+                        "packet": summary,
+                    }),
+                    Err(RecvError::Lagged(n)) => json!({
+                        "type": "lag",
+                        "profile_id": profile_id,
+                        "dropped": n,
+                    }),
+                    Err(RecvError::Closed) => break 'stream,
+                };
+                if sink.send(WsMessage::Text(payload.to_string())).await.is_err() {
+                    break 'stream;
+                }
+            }
+        }
+    }
 }
 
 // ---- protocol replay (协议重放器) ----
@@ -2859,6 +3359,9 @@ async fn projects_stats_ep() -> ApiResult {
         .into_iter()
         .map(|p| {
             let cache_mb = crate::projects::cache_bytes(&p.id) as f64 / (1024.0 * 1024.0);
+            // 项目共享 HTTP 缓存的真实命中统计（CDP fromDiskCache 归因）：
+            // 本会话（内存）+ 累计（文件）合并视图。
+            let http_cache = crate::http_cache_stats::project_stats(&p.id);
             json!({
                 "id": p.id,
                 "name": p.name,
@@ -2868,6 +3371,7 @@ async fn projects_stats_ep() -> ApiResult {
                 "max_concurrency": p.max_concurrency,
                 "cache_budget_mb": p.cache_budget_mb,
                 "cache_mb": (cache_mb * 100.0).round() / 100.0,
+                "http_cache": http_cache,
                 "running": crate::projects::running_count(&p.id),
                 "profiles": crate::projects::profile_count(&p.id),
                 "effective_shards": crate::projects::effective_shards(&p.id),
@@ -2892,6 +3396,45 @@ async fn clear_global_cache_ep() -> ApiResult {
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     crate::public_cache::reset_counters();
     Ok(Json(json!({ "ok": true, "freed_bytes": freed })))
+}
+
+/// GET /projects/cache-entries?q= — URL-level listing of the global
+/// public-asset cache (the per-project blockfile cache has no recoverable
+/// URLs; file-level view lives at /projects/:id/cache/files).
+async fn global_cache_entries_ep(
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let entries = crate::public_cache::entries(q.get("q").map(|s| s.trim()).filter(|s| !s.is_empty()))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "count": entries.len(), "entries": entries })))
+}
+
+/// DELETE /projects/:id/cache — wipe a project's shared HTTP cache (shard
+/// directories recreated empty). Refused with 409 while any profile of the
+/// project is running.
+async fn clear_project_cache_ep(Path(id): Path<String>) -> ApiResult {
+    match crate::projects::clear_cache(&id) {
+        Ok(freed) => Ok(Json(json!({ "ok": true, "freed_bytes": freed }))),
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains("running profile") {
+                StatusCode::CONFLICT
+            } else if msg.contains("not found") || msg.contains("invalid project id") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err(err(code, msg))
+        }
+    }
+}
+
+/// GET /projects/:id/cache/files — file-level view of a project's shared
+/// HTTP cache (Chromium blockfile: shard / path / bytes / modified).
+async fn project_cache_files_ep(Path(id): Path<String>) -> ApiResult {
+    crate::projects::cache_files(&id)
+        .map(|v| Json(v))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn get_project_ep(Path(id): Path<String>) -> ApiResult {
@@ -3179,9 +3722,11 @@ struct SyncDirSetReq {
 
 /// PUT /backup/sync-dir — set (or clear, when `path` is null) the sync directory.
 async fn sync_dir_set_ep(Json(body): Json<SyncDirSetReq>) -> ApiResult {
-    let mut s = crate::settings::load().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    s.sync_backup_dir = body.path;
-    crate::settings::save(&s).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::settings::update(|s| {
+        s.sync_backup_dir = body.path.clone();
+        Ok(())
+    })
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -3367,6 +3912,21 @@ fn api_router() -> Router {
         .route("/profiles/:id/script/test", post(script_test_ep))
         .route("/profiles/:id/net-rules", get(list_net_rules).put(set_net_rule).delete(clear_net_rules))
         .route("/profiles/:id/net-rules/:rule_id", delete(delete_net_rule))
+        .route("/profiles/:id/net-rules/apply-set", post(apply_rule_set_ep))
+        .route("/net-rule-sets", get(list_rule_sets_ep).post(save_rule_set_ep))
+        .route("/net-rule-sets/:name", delete(delete_rule_set_ep))
+        .route("/profiles/:id/throttle", get(get_throttle_ep).put(set_throttle_ep))
+        .route(
+            "/profiles/:id/har-baselines",
+            get(list_baselines_ep).post(create_baseline_ep),
+        )
+        .route("/profiles/:id/har-baselines/:name", delete(delete_baseline_ep))
+        .route("/profiles/:id/har-baselines/:name/diff", get(diff_baseline_ep))
+        .route("/test-cases", get(list_test_cases_ep).post(save_test_case_ep))
+        .route("/test-cases/kinds", get(test_case_kinds_ep))
+        .route("/test-cases/:id", delete(delete_test_case_ep))
+        .route("/profiles/:id/test-cases/:case_id/run", post(run_test_case_ep))
+        .route("/test-cases/:case_id/run-matrix", post(run_test_case_matrix_ep))
         .route("/profiles/:id/save-data", get(get_save_data_ep).put(set_save_data_ep))
         .route("/profiles/:id/project", put(set_profile_project_ep).delete(clear_profile_project_ep))
         .route("/profiles/:id/init-scripts", get(list_init_scripts_ep).post(inject_init_script_ep))
@@ -3374,8 +3934,34 @@ fn api_router() -> Router {
         .route("/profiles/:id/packets", get(list_packets_ep).delete(clear_packets_ep))
         .route("/profiles/:id/packets/status", get(packet_status_ep))
         .route("/profiles/:id/packets/capture", post(set_packet_capture_ep))
+        .route("/profiles/:id/packets/analyze", post(packet_analyze_ep))
         .route("/profiles/:id/packets/export.har", get(export_packets_har_ep))
         .route("/profiles/:id/packets/:pid", get(get_packet_ep))
+        .route("/profiles/:id/ws-frames", get(list_frames_ep).delete(clear_frames_ep))
+        .route(
+            "/profiles/:id/breakpoint",
+            get(get_breakpoint_ep).put(set_breakpoint_ep),
+        )
+        .route("/profiles/:id/breakpoint/holds", get(list_holds_ep))
+        .route(
+            "/profiles/:id/breakpoint/holds/continue-all",
+            post(bp_continue_all_ep),
+        )
+        .route(
+            "/profiles/:id/breakpoint/holds/:key/continue",
+            post(bp_continue_ep),
+        )
+        .route("/profiles/:id/breakpoint/holds/:key/fail", post(bp_fail_ep))
+        .route("/profiles/:id/packets/import-har", post(import_har_ep))
+        .route("/profiles/:id/packet-archives", post(archive_save_ep))
+        .route(
+            "/profiles/:id/packet-archives/:name/load",
+            post(archive_load_ep),
+        )
+        .route("/packet-archives", get(archive_list_ep))
+        .route("/packet-archives/:name", delete(archive_delete_ep))
+        .route("/test-cases/:case_id/report", get(test_case_report_ep))
+        .route("/ws/packets", get(packets_ws_ep))
         .route("/replays", get(list_replays_ep).post(create_replay_ep))
         .route("/replays/export-code", post(export_replay_code_ep))
         .route("/replays/inline", post(inline_replay_ep))
@@ -3385,11 +3971,14 @@ fn api_router() -> Router {
         .route("/projects", get(list_projects_ep).post(create_project_ep))
         .route("/projects/stats", get(projects_stats_ep))
         .route("/projects/cache-stats", get(global_cache_stats_ep))
+        .route("/projects/cache-entries", get(global_cache_entries_ep))
         .route("/projects/cache", delete(clear_global_cache_ep))
         .route("/projects/:id", get(get_project_ep).patch(update_project_ep).delete(delete_project_ep))
         .route("/projects/:id/profiles", post(create_project_profiles_ep))
         .route("/projects/:id/clone", post(clone_project_ep))
         .route("/projects/:id/health", get(project_health_ep))
+        .route("/projects/:id/cache", delete(clear_project_cache_ep))
+        .route("/projects/:id/cache/files", get(project_cache_files_ep))
 
         .route("/projects/:id/health/check", post(project_health_check_ep))
         .route("/profiles/export", post(profile_export_ep))
@@ -3608,7 +4197,7 @@ mod tests {
         // process-global test override. Hold the shared store lock and point
         // it at a private temp dir so this test cannot race (or be clobbered
         // by) `agent_docs::tests` / other config-root tests.
-        let _serial = crate::store::DATA_ROOT_TEST_SERIAL.lock().unwrap();
+        let _serial = crate::store::DATA_ROOT_TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let docs_dir = std::env::temp_dir().join(format!(
             "forxy-api-docs-{}",
             uuid::Uuid::new_v4().simple()

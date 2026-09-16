@@ -18,6 +18,8 @@ import {
   WindowsNewIcon,
   TerminalIcon,
   PinIcon,
+  PinOffIcon,
+  ArrowUpRight01Icon,
   Search01Icon,
   Download04Icon,
   Upload04Icon,
@@ -58,6 +60,9 @@ import {
   ChartHistogramIcon,
   Radar02Icon,
   SmsCodeIcon,
+  Wallet01Icon,
+  Timer01Icon,
+  CheckmarkCircle01Icon,
 } from "@hugeicons/core-free-icons";
 import type { ComponentProps } from "react";
 
@@ -120,6 +125,8 @@ export const GlobeIcon = make(Globe02Icon);
 export const ClockIcon = make(Clock01Icon);
 export const BuildingIcon = make(Building02Icon);
 export const PinIconApp = make(PinIcon);
+export const PinOffIconApp = make(PinOffIcon);
+export const ExternalIcon = make(ArrowUpRight01Icon);
 export const PlayIcon = make(HugePlayIcon);
 export const StopIcon = make(HugeStopIcon);
 export const MoreIcon = make(MoreVerticalIcon);
@@ -130,6 +137,11 @@ export const SparkleIcon = make(SparklesIcon);
 export const RecordIcon = make(HugeRecordIcon);
 export const CloseIcon = make(Cancel01Icon);
 export const PauseIcon = make(HugePauseIcon);
+
+/* ── SMS 接码中心 ── */
+export const WalletIcon = make(Wallet01Icon);
+export const TimerIcon = make(Timer01Icon);
+export const CheckCircleIcon = make(CheckmarkCircle01Icon);
 
 export function ShardLogo() {
   return (

@@ -464,7 +464,7 @@ server.tool(
 
 server.tool(
   "set_network_rule",
-  "Upsert one protocol-level network interception rule for a profile. Body: { id, url (glob, * wildcard), method?, block?, request?{url,method,headers,post_data}, response?{status,headers,content_type,body,mock,mock_status} }. Rule is re-applied when the profile launches, so the profile may be stopped.",
+  "Upsert one protocol-level network interception rule for a profile. Body: { id, url (glob, * wildcard), method?, block?, request?{url,method,headers,post_data}, response?{status,headers,content_type,body,mock,mock_status}, fault?{delay_ms,error_rate,error_reason} }. `fault` injects latency and/or failures (error_rate is 0-100 percent of matched requests, error_reason is a CDP error such as Failed / TimedOut / ConnectionReset / Aborted). Rules persist to disk and are re-applied when the profile launches, so the profile may be stopped.",
   { profile_id: z.string(), rule: z.record(z.string(), z.any()) },
   async ({ profile_id, rule }) => text(await api(`/profiles/${profile_id}/net-rules`, { method: "PUT", body: rule })),
 );
@@ -489,6 +489,50 @@ server.tool(
   "Remove every network interception rule for a profile and stop its worker.",
   { profile_id: z.string() },
   async ({ profile_id }) => text(await api(`/profiles/${profile_id}/net-rules`, { method: "DELETE" })),
+);
+
+server.tool(
+  "list_network_rule_sets",
+  "List saved network rule sets (named bundles of interception rules that can be applied to any profile). Rule sets are persisted, so a fault-injection or mocking setup can be reused across environments and runs.",
+  {},
+  async () => text(await api(`/net-rule-sets`)),
+);
+
+server.tool(
+  "save_network_rule_set",
+  "Save (or replace) a named network rule set from an explicit list of rules. Each rule has the same shape as set_network_rule (id, url, method?, block?, request?, response?, fault?).",
+  { name: z.string(), rules: z.array(z.record(z.string(), z.any())).min(1) },
+  async ({ name, rules }) => text(await api(`/net-rule-sets`, { method: "POST", body: { name, rules } })),
+);
+
+server.tool(
+  "apply_network_rule_set",
+  "Copy a saved rule set onto a profile, REPLACING its current rules. Use this to switch a profile into a prepared test scenario (e.g. all third-party APIs failing) and back out of it later.",
+  { profile_id: z.string(), name: z.string() },
+  async ({ profile_id, name }) =>
+    text(await api(`/profiles/${profile_id}/net-rules/apply-set`, { method: "POST", body: { name } })),
+);
+
+server.tool(
+  "delete_network_rule_set",
+  "Delete a saved network rule set by name. Profiles that already adopted it keep their copy.",
+  { name: z.string() },
+  async ({ name }) => text(await api(`/net-rule-sets/${encodeURIComponent(name)}`, { method: "DELETE" })),
+);
+
+server.tool(
+  "set_network_throttle",
+  "Inject slow/degraded network conditions into a running profile (CDP Network.emulateNetworkConditions): latency_ms, download_bps, upload_bps (bytes/sec, omit for unlimited), offline (true cuts the network). Useful for testing loading states, retries and timeouts. Call with {} or null-free body to clear. Applied to every tab the profile opens.",
+  { profile_id: z.string(), throttle: z.record(z.string(), z.any()) },
+  async ({ profile_id, throttle }) =>
+    text(await api(`/profiles/${profile_id}/throttle`, { method: "PUT", body: throttle })),
+);
+
+server.tool(
+  "get_network_throttle",
+  "Current network shaping (latency / bandwidth / offline) for a profile, or null when it is on the real network.",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/throttle`)),
 );
 
 server.tool(
@@ -592,6 +636,206 @@ server.tool(
   "Return the packet-capture status for a profile: whether the worker is alive, enabled/body/persist flags, buffer size / remaining slots, and the count of captured packets.",
   { profile_id: z.string() },
   async ({ profile_id }) => text(await api(`/profiles/${profile_id}/packets/status`)),
+);
+
+server.tool(
+  "analyze_packets",
+  "Ask the AI gateway to reverse-engineer one or more captured requests: what the endpoint does, the role of every parameter (constant / environment / timing / server-issued / computed), how the signature is derived, and where each dynamic value comes from upstream. Data is masked before it leaves the machine (Cookie and token values keep 4 leading + 4 trailing chars, bodies capped at 2 KB). Requires the 'allow packet data to leave the machine' opt-in in the launcher settings, plus a configured AI gateway.",
+  {
+    profile_id: z.string(),
+    packet_ids: z.array(z.string()).min(1),
+    question: z.string().optional(),
+  },
+  async ({ profile_id, packet_ids, question }) =>
+    text(
+      await api(`/profiles/${profile_id}/packets/analyze`, {
+        method: "POST",
+        body: { packet_ids, question: question ?? null },
+      }),
+    ),
+);
+
+server.tool(
+  "list_ws_frames",
+  "List captured WebSocket / SSE frames for a profile, oldest first. Each frame has direction (send/recv/lifecycle), kind (text/binary/ping/pong/sse/open/close/error), payload, byte length and the socket URL it belongs to. Use it to see what a socket actually carries — the request list only shows the HTTP upgrade.",
+  {
+    profile_id: z.string(),
+    limit: z.number().int().positive().optional(),
+    ws_id: z.string().optional().describe("only frames of one connection (CDP request id)"),
+    direction: z.enum(["send", "recv", "lifecycle"]).optional(),
+    url: z.string().optional().describe("URL glob to scope to one socket"),
+  },
+  async ({ profile_id, limit, ws_id, direction, url }) => {
+    const qs = new URLSearchParams();
+    if (limit) qs.set("limit", String(limit));
+    if (ws_id) qs.set("ws_id", ws_id);
+    if (direction) qs.set("direction", direction);
+    if (url) qs.set("url", url);
+    const q = qs.toString();
+    return text(await api(`/profiles/${profile_id}/ws-frames${q ? `?${q}` : ""}`));
+  },
+);
+
+server.tool(
+  "clear_ws_frames",
+  "Drop all captured WebSocket / SSE frames for a profile (the request list is untouched).",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/ws-frames`, { method: "DELETE" })),
+);
+
+// ---------- interactive breakpoints (断点) ----------
+// A breakpoint parks matching requests at the Fetch pause until a verdict is
+// issued — the human-in-the-loop counterpart to rules. The browser waits, so
+// resolve holds promptly.
+
+server.tool(
+  "set_breakpoint",
+  "Enable or disable a profile's interactive breakpoint. Enabled requests whose URL matches the glob (empty = all) are PARKED until released: use list_breakpoint_holds to see them, then resolve_breakpoint to continue (optionally with edits) or fail each one. Always release holds when done — parked requests hang their page.",
+  { profile_id: z.string(), enabled: z.boolean(), url: z.string().optional(), method: z.string().optional() },
+  async ({ profile_id, enabled, url, method }) =>
+    text(await api(`/profiles/${profile_id}/breakpoint`, { method: "PUT", body: { enabled, url: url ?? "", method: method ?? "" } })),
+);
+
+server.tool(
+  "list_breakpoint_holds",
+  "List requests currently parked by the breakpoint: key, method, URL, headers, body, when they were held.",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/breakpoint/holds`)),
+);
+
+server.tool(
+  "resolve_breakpoint",
+  "Resolve one parked request: action \"continue\" releases it (optionally with edited url / method / headers / post_data), \"fail\" kills it with a CDP error reason. Or action \"continue-all\" releases everything unchanged. Hold keys come from list_breakpoint_holds.",
+  {
+    profile_id: z.string(),
+    key: z.string().optional(),
+    action: z.enum(["continue", "fail", "continue-all"]),
+    url: z.string().optional(),
+    method: z.string().optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    post_data: z.string().optional(),
+    reason: z.string().optional(),
+  },
+  async ({ profile_id, key, action, url, method, headers, post_data, reason }) => {
+    if (action === "continue-all") {
+      return text(await api(`/profiles/${profile_id}/breakpoint/holds/continue-all`, { method: "POST" }));
+    }
+    if (!key) throw new Error("resolve_breakpoint needs the hold `key` (unless action is continue-all)");
+    const path = action === "continue" ? "continue" : "fail";
+    const body = action === "continue" ? { url, method, headers, post_data } : { reason };
+    return text(await api(`/profiles/${profile_id}/breakpoint/holds/${encodeURIComponent(key)}/${path}`, { method: "POST", body }));
+  },
+);
+
+// ---------- HAR import & session archives ----------
+
+server.tool(
+  "import_har",
+  "Import a HAR document into a profile's capture buffer so its requests can be searched, analyzed and diffed like live captures. Rows are marked type \"Imported\". Useful to bring in traffic captured by another tool for AI analysis or baseline building.",
+  { profile_id: z.string(), har: z.record(z.string(), z.any()).describe("full HAR JSON with log.entries") },
+  async ({ profile_id, har }) =>
+    text(await api(`/profiles/${profile_id}/packets/import-har`, { method: "POST", body: har })),
+);
+
+server.tool(
+  "save_packet_archive",
+  "Snapshot a profile's current capture (requests + socket frames) into a named, encrypted archive. Load it back later with load_packet_archive to restore the exact session view.",
+  { profile_id: z.string(), name: z.string() },
+  async ({ profile_id, name }) =>
+    text(await api(`/profiles/${profile_id}/packet-archives`, { method: "POST", body: { name } })),
+);
+
+server.tool(
+  "list_packet_archives",
+  "List saved capture archives (name, size, last modified).",
+  {},
+  async () => text(await api(`/packet-archives`)),
+);
+
+server.tool(
+  "load_packet_archive",
+  "Load a saved archive into a profile's buffer, REPLACING its current capture view. The profile does not need to be running.",
+  { profile_id: z.string(), name: z.string() },
+  async ({ profile_id, name }) =>
+    text(await api(`/profiles/${profile_id}/packet-archives/${encodeURIComponent(name)}/load`, { method: "POST" })),
+);
+
+server.tool(
+  "export_test_report",
+  "Render a test case's last run (and, if provided, a matrix result) as a self-contained HTML report, save it under the data root's reports/ directory, and return the file path. Attach it to tickets or CI artifacts as-is.",
+  { case_id: z.string() },
+  async ({ case_id }) => text(await api(`/test-cases/${encodeURIComponent(case_id)}/report`)),
+);
+
+// ---------- HAR baselines (接口契约回归) ----------
+// A baseline is a fingerprint of the endpoints a flow calls (paths, query/body
+// parameter names, response JSON key sets, status codes, latency). Build one
+// after a known-good run, re-run the flow later, then diff to see what the
+// interface did — no backend schema needed.
+
+server.tool(
+  "create_har_baseline",
+  "Snapshot a profile's CURRENT capture buffer as a named HAR baseline. Let the profile run the flow you want to lock down first, then call this. Values are already masked by the capture layer, so the baseline stores structure, not secrets.",
+  { profile_id: z.string(), name: z.string() },
+  async ({ profile_id, name }) =>
+    text(await api(`/profiles/${profile_id}/har-baselines`, { method: "POST", body: { name } })),
+);
+
+server.tool(
+  "list_har_baselines",
+  "List saved HAR baselines for a profile (name, created_at, endpoint count, sample count).",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/har-baselines`)),
+);
+
+server.tool(
+  "diff_har_baseline",
+  "Compare a profile's current capture against a saved baseline and report what changed: endpoints that appeared or disappeared, status code changes, request/response field additions and removals, and latency regressions. Returns ok=true when nothing structural changed, so it can gate a release.",
+  { profile_id: z.string(), name: z.string() },
+  async ({ profile_id, name }) =>
+    text(await api(`/profiles/${profile_id}/har-baselines/${encodeURIComponent(name)}/diff`)),
+);
+
+server.tool(
+  "delete_har_baseline",
+  "Delete a saved HAR baseline.",
+  { profile_id: z.string(), name: z.string() },
+  async ({ profile_id, name }) =>
+    text(await api(`/profiles/${profile_id}/har-baselines/${encodeURIComponent(name)}`, { method: "DELETE" })),
+);
+
+// ---------- test cases (用例与断言) ----------
+// A test case = optional rule set + optional network shaping + an observation
+// window + assertions over what was actually captured. Running one sets the
+// environment up, waits, asserts, then restores everything.
+
+server.tool(
+  "list_test_cases",
+  "List saved test cases with their last run outcome (passed, failed assertion count, when). Use it to see which scenarios currently pass.",
+  {},
+  async () => text(await api(`/test-cases`)),
+);
+
+server.tool(
+  "save_test_case",
+  "Create or update a test case. Body: { id? (omit to create), name, description?, rule_set? (name of a saved network rule set), throttle? {latency_ms,download_bps,upload_bps,offline}, window_ms? (1000-600000, default 10000), script_id? (automation script that drives the flow), clear_before? (default true), assertions: [{kind, url?, method?, value?, label?}] }. Assertion kinds: status_is, no_server_errors, no_request_failures, url_present, url_absent, body_contains, max_duration_ms, min_requests, max_requests.",
+  { input: z.record(z.string(), z.any()) },
+  async ({ input }) => text(await api(`/test-cases`, { method: "POST", body: input })),
+);
+
+server.tool(
+  "delete_test_case",
+  "Delete a saved test case by id.",
+  { id: z.string() },
+  async ({ id }) => text(await api(`/test-cases/${encodeURIComponent(id)}`, { method: "DELETE" })),
+);
+
+server.tool(
+  "run_test_case",
+  "Run a test case against a profile: applies its rule set and network shaping, opens the observation window (or runs its script), evaluates every assertion against what was captured, then restores the environment. BLOCKS for window_ms, so allow a generous timeout. Returns per-assertion pass/fail with details.",
+  { profile_id: z.string(), case_id: z.string() },
+  async ({ profile_id, case_id }) =>
+    text(await api(`/profiles/${profile_id}/test-cases/${encodeURIComponent(case_id)}/run`, { method: "POST" })),
 );
 
 // ---------- protocol replay (协议重放) ----------

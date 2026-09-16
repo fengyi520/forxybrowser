@@ -1,6 +1,6 @@
 [package]
 name = "forxybrowser"
-version = "2.0.1"
+version = "2.0.6"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -40,8 +40,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "json", "stream"] }
 base64 = "0.22"
-# Local automation HTTP API (axum) + JWT bearer auth.
-axum = "0.7"
+# Local automation HTTP API (axum) + JWT bearer auth. `ws` powers the live
+# packet-capture stream (GET /ws/packets).
+axum = { version = "0.7", features = ["ws"] }
 jsonwebtoken = "9"
 # Cookie import/export from the profile's Chromium Cookies SQLite DB.
 # Values are v10 (AES-128-CBC) with a SHA-256 domain prefix; the OSCrypt
@@ -75,6 +76,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",            # HLOCAL + LocalFree live here in 0.59
     "Win32_Security_Cryptography", # CryptProtectData / CryptUnprotectData
     "Win32_System_Console",        # SetStdHandle: stderr -> logs/ (observability)
+    "Win32_System_SystemInformation", # GlobalMemoryStatusEx: physical RAM for deviceMemory
     "Win32_Storage_FileSystem",    # CreateFileW: open the stderr redirect target
 ] }
 
