@@ -6,7 +6,9 @@
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{OnceLock, RwLock};
+#[cfg(test)]
+use std::sync::Mutex;
 
 /// Test-only replacement for `config_root`; lets unit tests write into a
 /// temp dir instead of the real `%APPDATA%/forxybrowser`. The override is
@@ -21,7 +23,9 @@ fn config_root_cell() -> &'static RwLock<Option<PathBuf>> {
 /// tests cannot clobber each other's global store location.
 pub static DATA_ROOT_TEST_SERIAL: Mutex<()> = Mutex::new(());
 
-#[cfg(test)]
+/// Repoint the config root. Not gated behind `cfg(test)` because integration
+/// tests (tests/*.rs) compile the lib *without* cfg(test), and they need the
+/// same isolation `set_data_root` gives them. Production code never calls it.
 pub fn set_config_root_for_test(root: Option<PathBuf>) {
     if let Ok(mut g) = config_root_cell().write() {
         *g = root;
@@ -191,4 +195,109 @@ pub fn bookmarks_path() -> Result<PathBuf> {
 
 pub fn api_keys_path() -> Result<PathBuf> {
     Ok(config_root()?.join("api_keys.json"))
+}
+
+// ------------------------ 安全写盘 / 损坏防护 ------------------------
+
+/// Atomically replace `path` with `bytes`: write a unique temp file in the
+/// same directory, fsync, then rename over the target. A crash mid-write
+/// leaves the previous content intact instead of a truncated file (rename on
+/// Windows maps to MoveFileExW with MOVEFILE_REPLACE_EXISTING, so it
+/// overwrites an existing destination).
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create dir {}", parent.display()))?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let mut tmp_name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "file".into());
+    tmp_name.push(format!(".tmp-{}-{nanos}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let outcome = (|| -> Result<()> {
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        let _ = f.sync_all();
+        std::fs::rename(&tmp, path).with_context(|| {
+            format!("rename {} -> {}", tmp.display(), path.display())
+        })
+    })();
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    outcome
+}
+
+/// Preserve a corrupt file next to its original: rename it to
+/// `<name>.corrupt-<unix_ts>` (so the next save() starts from a clean slate
+/// and the data stays recoverable), falling back to a copy when rename is
+/// refused. Returns the backup path for logging.
+fn backup_corrupt(path: &Path) -> String {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "file".into());
+    name.push(format!(".corrupt-{ts}"));
+    let dest = path.with_file_name(name);
+    if std::fs::rename(path, &dest).is_ok() {
+        return dest.display().to_string();
+    }
+    let mut fb = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "file".into());
+    fb.push(".corrupt-last");
+    let fb = path.with_file_name(fb);
+    if std::fs::copy(path, &fb).is_ok() {
+        return fb.display().to_string();
+    }
+    "backup-failed".to_string()
+}
+
+/// Parse JSON text into `T` with corruption protection: a file that exists
+/// but fails to parse (truncated write, wrong vault key, bit rot) is
+/// preserved as `.corrupt-<ts>` and the incident is logged, then defaults
+/// are returned. This replaces the old `unwrap_or_default()` pattern that
+/// silently reset data_root / api_secret / proxy lists and let a later
+/// save() overwrite the real file with an empty store.
+pub fn parse_json_or_backup<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    body: &str,
+) -> Result<T> {
+    if body.trim().is_empty() {
+        return Ok(T::default());
+    }
+    match serde_json::from_str(body) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let backup = backup_corrupt(path);
+            crate::log::write_json(
+                "error",
+                "store",
+                "config file is corrupt; defaults applied, original preserved",
+                Some(serde_json::json!({
+                    "path": path.display().to_string(),
+                    "backup": backup,
+                    "error": e.to_string(),
+                })),
+            );
+            eprintln!(
+                "[store] corrupt config {}: {e} (original preserved at {backup})",
+                path.display()
+            );
+            Ok(T::default())
+        }
+    }
 }

@@ -216,7 +216,7 @@ pub fn save_report(kind: &str, value: &Value) -> Result<String, String> {
     let id = format!("{kind}-{ts}");
     let path = reports_dir()?.join(format!("{id}.json"));
     let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    crate::store::atomic_write(&path, body.as_bytes()).map_err(|e| e.to_string())?;
     Ok(id)
 }
 

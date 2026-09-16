@@ -56,7 +56,7 @@ pub fn attach(group: &str, members: Vec<TabMember>) {
         members: members.clone(),
         halt,
     };
-    hub().groups.lock().unwrap().insert(group.to_string(), state);
+    hub().groups.lock().unwrap_or_else(|p| p.into_inner()).insert(group.to_string(), state);
 
     let member_count = members.len();
     // One watcher per member: it listens on the shared connection and sends
@@ -76,14 +76,14 @@ pub fn attach(group: &str, members: Vec<TabMember>) {
 
 /// Stop watching a group and drop its state.
 pub fn detach(group: &str) {
-    if let Some(st) = hub().groups.lock().unwrap().remove(group) {
+    if let Some(st) = hub().groups.lock().unwrap_or_else(|p| p.into_inner()).remove(group) {
         let _ = st.halt.send(true);
         eprintln!("[tabs] group '{group}': detached");
     }
 }
 
 pub fn set_enabled(group: &str, on: bool) {
-    if let Some(st) = hub().groups.lock().unwrap().get_mut(group) {
+    if let Some(st) = hub().groups.lock().unwrap_or_else(|p| p.into_inner()).get_mut(group) {
         st.enabled = on;
         eprintln!("[tabs] group '{group}': tabs sync {}", if on { "on" } else { "off" });
     }
@@ -100,7 +100,7 @@ pub fn is_enabled(group: &str) -> bool {
 
 /// Is this profile part of a tabs-synced group?
 pub fn group_of(profile: &str) -> Option<String> {
-    let groups = hub().groups.lock().unwrap();
+    let groups = hub().groups.lock().unwrap_or_else(|p| p.into_inner());
     for (g, st) in groups.iter() {
         if st.members.iter().any(|m| m.profile == profile) {
             return Some(g.clone());
@@ -157,7 +157,7 @@ async fn watch_member(group: &str, member: &TabMember) {
 
         // Fan out createTarget to every other member through their own socket.
         let targets: Vec<TabMember> = {
-            let groups = hub().groups.lock().unwrap();
+            let groups = hub().groups.lock().unwrap_or_else(|p| p.into_inner());
             groups
                 .get(group)
                 .map(|st| {
@@ -216,7 +216,7 @@ async fn watch_member(group: &str, member: &TabMember) {
 
 /// True = first sighting, go ahead. False = seen inside the echo window.
 fn mark_synced(url: &str) -> bool {
-    let mut recent = hub().recent.lock().unwrap();
+    let mut recent = hub().recent.lock().unwrap_or_else(|p| p.into_inner());
     let now = Instant::now();
     recent.retain(|_, at| now.duration_since(*at) < ECHO_WINDOW);
     if let Some(at) = recent.get(url) {
@@ -232,6 +232,6 @@ fn mark_synced(url: &str) -> bool {
 /// several windows open the same link at once). Not currently needed by
 /// callers; kept for symmetry with `mark_synced`.
 pub fn recently_synced_urls() -> HashSet<String> {
-    let recent = hub().recent.lock().unwrap();
+    let recent = hub().recent.lock().unwrap_or_else(|p| p.into_inner());
     recent.keys().cloned().collect()
 }

@@ -580,7 +580,7 @@ fn load_prefs() -> Result<CaptchaPrefs> {
     if body.trim().is_empty() {
         return Ok(CaptchaPrefs::default());
     }
-    Ok(serde_json::from_str(&body).unwrap_or_default())
+    crate::store::parse_json_or_backup(&p, &body)
 }
 
 fn save_prefs(prefs: &CaptchaPrefs) -> Result<()> {

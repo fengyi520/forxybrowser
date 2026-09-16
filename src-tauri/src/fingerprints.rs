@@ -155,7 +155,7 @@ pub fn import(json_text: &str, id_hint: Option<String>) -> Result<LibraryEntry> 
     let id = ensure_unique_id(&raw_id)?;
     let entry = wrap_payload(&id, &payload);
     let path = path_for(&id)?;
-    fs::write(path, serde_json::to_string_pretty(&entry)?)?;
+    crate::store::atomic_write(&path, serde_json::to_string_pretty(&entry)?.as_bytes())?;
     Ok(entry)
 }
 

@@ -168,7 +168,7 @@ fn load() -> Result<ReplayStore> {
     let body = crate::vault::read_text(&p)
         .or_else(|_| std::fs::read_to_string(&p))
         .unwrap_or_default();
-    Ok(serde_json::from_str(&body).unwrap_or_default())
+    crate::store::parse_json_or_backup(&p, &body)
 }
 
 fn save(st: &ReplayStore) -> Result<()> {

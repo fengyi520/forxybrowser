@@ -468,7 +468,7 @@ fn load_manifest() -> Manifest {
 fn save_manifest(m: &Manifest) -> Result<()> {
     let p = manifest_path()?;
     fs::create_dir_all(p.parent().unwrap())?;
-    fs::write(p, serde_json::to_string_pretty(m)?)?;
+    crate::store::atomic_write(&p, serde_json::to_string_pretty(m)?.as_bytes())?;
     Ok(())
 }
 
@@ -535,7 +535,8 @@ async fn save_cached_manifest(m: &RemoteManifest) -> Result<()> {
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent)?;
     }
-    tokio::fs::write(&p, serde_json::to_string_pretty(m)?).await?;
+    crate::store::atomic_write(&p, serde_json::to_string_pretty(m)?.as_bytes())
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
     Ok(())
 }
 
@@ -679,7 +680,7 @@ fn migrate_dir_to(
         }
 
         if changed {
-            fs::write(&p, serde_json::to_string_pretty(&cfg)?)?;
+            crate::store::atomic_write(&p, serde_json::to_string_pretty(&cfg)?.as_bytes())?;
             n += 1;
         }
     }
@@ -854,9 +855,11 @@ pub async fn runtime_set_engine(engine_id: Option<String>) -> Result<Vec<EngineS
             ));
         }
     }
-    let mut s = crate::settings::load().map_err(|e| e.to_string())?;
-    s.engine_id = engine_id;
-    crate::settings::save(&s).map_err(|e| e.to_string())?;
+    crate::settings::update(|s| {
+        s.engine_id = engine_id;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
     runtime_engines().await
 }
 
@@ -1029,7 +1032,14 @@ async fn download_to(window: &Window, spec: &ArchiveSpec, cache_dir: &Path, dst:
         .map(|s| s.trim_matches('"').to_string())
         .unwrap_or_default();
 
-    let tmp = cache_dir.join(format!("{}.tmp", spec.key));
+    // Unique temp name: two concurrent installs of the same engine (double
+    // click, API + UI) used to share one `{key}.tmp` and truncate each
+    // other's download, which always failed the zip validation.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = cache_dir.join(format!("{}.tmp-{}-{nanos}", spec.key, std::process::id()));
     {
         let mut out = tokio::fs::File::create(&tmp).await?;
         let mut received: u64 = 0;
@@ -1452,11 +1462,14 @@ pub async fn runtime_uninstall(engine_id: String) -> Result<RuntimeStatus, Strin
     m.engines.remove(&spec.id);
     // If the removed engine was the selected launch engine, reset the pick so
     // the next window does not silently fall back to the platform default.
-    if let Ok(mut s) = crate::settings::load() {
-        if s.engine_id.as_deref() == Some(spec.id.as_str()) {
+    let was_selected = crate::settings::load()
+        .map(|s| s.engine_id.as_deref() == Some(spec.id.as_str()))
+        .unwrap_or(false);
+    if was_selected {
+        let _ = crate::settings::update(|s| {
             s.engine_id = None;
-            let _ = crate::settings::save(&s);
-        }
+            Ok(())
+        });
     }
     // The legacy single-engine stamps mirror the default engine only. Clear
     // them when that is the engine being removed.

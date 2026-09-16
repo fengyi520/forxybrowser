@@ -129,9 +129,10 @@ fn do_run(app: &tauri::AppHandle, dst: &Path) -> Result<u64> {
 
 /// Persist the new root and point the process at it.
 fn finish(dst: &Path) -> Result<()> {
-    let mut s = settings::load()?;
-    s.data_root = Some(dst.display().to_string());
-    settings::save(&s)?;
+    settings::update(|s| {
+        s.data_root = Some(dst.display().to_string());
+        Ok(())
+    })?;
     store::set_data_root(Some(dst.to_path_buf()));
     Ok(())
 }

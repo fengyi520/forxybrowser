@@ -291,7 +291,7 @@ mod win {
             json = serde_json::json!({});
         }
         json["os_crypt"]["encrypted_key"] = serde_json::Value::String(b64);
-        std::fs::write(ls_path, serde_json::to_string(&json)?)?;
+        crate::store::atomic_write(&ls_path, serde_json::to_string(&json)?.as_bytes())?;
         Ok(())
     }
 }

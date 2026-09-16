@@ -35,11 +35,12 @@ fn load_store() -> Result<BookmarkStore> {
     if !path.exists() {
         return Ok(BookmarkStore::default());
     }
-    Ok(serde_json::from_str(&fs::read_to_string(path)?).unwrap_or_default())
+    let body = fs::read_to_string(&path)?;
+    store::parse_json_or_backup(&path, &body)
 }
 
 fn save_store(s: &BookmarkStore) -> Result<()> {
-    fs::write(store::bookmarks_path()?, serde_json::to_string_pretty(s)?)?;
+    store::atomic_write(&store::bookmarks_path()?, serde_json::to_string_pretty(s)?.as_bytes())?;
     Ok(())
 }
 
@@ -205,7 +206,7 @@ pub fn apply_to_profile(udd: &Path, folder: &str) -> Result<usize> {
     tree["checksum"] = json!("");
 
     fs::create_dir_all(&default_dir)?;
-    fs::write(&path, serde_json::to_string(&tree)?)?;
+    store::atomic_write(&path, serde_json::to_string(&tree)?.as_bytes())?;
     Ok(wanted.len())
 }
 

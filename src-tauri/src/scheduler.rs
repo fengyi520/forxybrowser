@@ -197,19 +197,16 @@ fn load_tasks() -> Result<Vec<ScheduledTask>> {
 
 fn save_tasks(tasks: &[ScheduledTask]) -> Result<()> {
     let p = path()?;
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    std::fs::write(&p, serde_json::to_string_pretty(tasks)?)?;
+    store::atomic_write(&p, serde_json::to_string_pretty(tasks)?.as_bytes())?;
     Ok(())
 }
 
 fn lock_cache() -> Result<std::sync::MutexGuard<'static, Option<Vec<ScheduledTask>>>> {
     // SAFETY: TASKS is a 'static, never-moved global; the guard borrows it
     // for as long as it lives, which is what MutexGuard does normally.
-    let g = TASKS
-        .lock()
-        .map_err(|_| anyhow!("scheduler registry poisoned"))?;
+    // Recover from poisoning instead of failing every call forever after a
+    // single panic inside a critical section.
+    let g = TASKS.lock().unwrap_or_else(|p| p.into_inner());
     Ok(g)
 }
 
@@ -397,8 +394,20 @@ async fn run_robot_on_profiles(ids: &[String]) -> Vec<RunReport> {
     }
     let mut out = Vec::with_capacity(handles.len());
     for h in handles {
-        if let Ok(r) = h.await {
-            out.push(r);
+        match h.await {
+            Ok(r) => out.push(r),
+            Err(e) if e.is_panic() => {
+                eprintln!("[scheduler] worker panicked: {e}");
+                crate::log::write_json(
+                    "error",
+                    "scheduler",
+                    "task worker panicked; report lost",
+                    Some(serde_json::json!({ "error": e.to_string() })),
+                );
+            }
+            Err(e) => {
+                eprintln!("[scheduler] worker cancelled: {e}");
+            }
         }
     }
     out
@@ -426,8 +435,20 @@ async fn run_script_on_profiles(ids: &[String], script_id: &str) -> Vec<RunRepor
     }
     let mut out = Vec::with_capacity(handles.len());
     for h in handles {
-        if let Ok(r) = h.await {
-            out.push(r);
+        match h.await {
+            Ok(r) => out.push(r),
+            Err(e) if e.is_panic() => {
+                eprintln!("[scheduler] worker panicked: {e}");
+                crate::log::write_json(
+                    "error",
+                    "scheduler",
+                    "task worker panicked; report lost",
+                    Some(serde_json::json!({ "error": e.to_string() })),
+                );
+            }
+            Err(e) => {
+                eprintln!("[scheduler] worker cancelled: {e}");
+            }
         }
     }
     out
@@ -515,28 +536,50 @@ async fn loop_fn() {
     eprintln!("[scheduler] loop started");
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let tasks = match list() {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("[scheduler] list failed: {e}");
-                continue;
-            }
-        };
-        let now = chrono::Local::now();
-        for task in tasks {
-            if is_due(&task, &now) {
-                eprintln!(
-                    "[scheduler] firing {name} ({id})",
-                    name = task.name,
-                    id = task.id
+        // Supervisor pattern: each tick runs in its own task. A panic inside
+        // the tick surfaces as a JoinError instead of unwinding through and
+        // killing the loop itself; the loop just starts the next tick, so the
+        // scheduler self-heals instead of dying silently.
+        if let Err(e) = tokio::spawn(tick()).await {
+            if e.is_panic() {
+                eprintln!("[scheduler] tick panicked: {e}");
+                crate::log::write_json(
+                    "error",
+                    "scheduler",
+                    "tick panicked; supervisor continues",
+                    Some(serde_json::json!({ "error": e.to_string() })),
                 );
-                execute_and_mark(&task).await;
+                // Back off so a deterministically panicking tick cannot spin.
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            } else {
+                eprintln!("[scheduler] tick cancelled: {e}");
             }
         }
-        // Autonomous weekly 养号 report (Settings → report_schedule). Fires
-        // at most once per week and re-arms on restart.
-        crate::alerts::maybe_fire_scheduled_report(&now);
     }
+}
+
+async fn tick() {
+    let tasks = match list() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[scheduler] list failed: {e}");
+            return;
+        }
+    };
+    let now = chrono::Local::now();
+    for task in tasks {
+        if is_due(&task, &now) {
+            eprintln!(
+                "[scheduler] firing {name} ({id})",
+                name = task.name,
+                id = task.id
+            );
+            execute_and_mark(&task).await;
+        }
+    }
+    // Autonomous weekly 养号 report (Settings → report_schedule). Fires
+    // at most once per week and re-arms on restart.
+    crate::alerts::maybe_fire_scheduled_report(&now);
 }
 
 #[cfg(test)]

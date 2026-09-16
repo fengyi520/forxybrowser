@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn backup_restore_round_trip() {
-        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap();
+        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let src = temp_root("src");
         let dst = temp_root("dst");
         store::set_data_root(Some(src.clone()));

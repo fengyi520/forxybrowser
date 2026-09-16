@@ -113,7 +113,7 @@ pub fn move_to_trash(id: &str) -> Result<Option<TrashEntry>> {
         expires_at: deleted_at + RETENTION_SECS,
         size_bytes: fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0),
     };
-    fs::write(&meta_path, serde_json::to_string_pretty(&entry)?)?;
+    crate::store::atomic_write(&meta_path, serde_json::to_string_pretty(&entry)?.as_bytes())?;
 
     profile::delete(id)?;
     Ok(Some(entry))
@@ -283,7 +283,7 @@ mod tests {
     fn already_gone_and_temporary_never_reach_trash() {
         // `set_data_root` is process-global; hold the shared test lock so this
         // test cannot repoint the store under a concurrently running test.
-        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap();
+        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let dir = temp_root("one");
         store::set_data_root(Some(dir.clone()));
 

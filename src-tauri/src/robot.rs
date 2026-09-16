@@ -83,10 +83,7 @@ pub fn load(profile_id: &str) -> Result<RobotConfig> {
 
 pub fn save(profile_id: &str, cfg: &RobotConfig) -> Result<()> {
     let path = config_path(profile_id)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    std::fs::write(&path, serde_json::to_string_pretty(cfg)?)?;
+    crate::store::atomic_write(&path, serde_json::to_string_pretty(cfg)?.as_bytes())?;
     Ok(())
 }
 

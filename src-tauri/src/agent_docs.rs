@@ -302,9 +302,10 @@ pub fn save_entry(
         added_at: now_iso(),
     };
     let path = user_docs_dir()?.join(format!("{id}.json"));
-    fs::write(&path, serde_json::to_string_pretty(&doc)?).with_context(|| {
-        format!("write doc {id}")
-    })?;
+    crate::store::atomic_write(&path, serde_json::to_string_pretty(&doc)?.as_bytes())
+        .with_context(|| {
+            format!("write doc {id}")
+        })?;
     Ok(doc)
 }
 
@@ -434,7 +435,7 @@ mod tests {
     fn save_remove_roundtrip() {
         // Redirect the config dir before touching disk so this test never
         // writes user docs into the real `%APPDATA%/forxybrowser/docs`.
-        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap();
+        let _serial = store::DATA_ROOT_TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "forxy-agent-docs-{}",
             uuid::Uuid::new_v4().simple()

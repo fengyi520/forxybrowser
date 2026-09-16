@@ -109,8 +109,7 @@ pub fn save_entry(mut t: FingerprintTemplate) -> Result<FingerprintTemplate> {
         anyhow::bail!("template payload must be a fingerprint config object");
     }
     let p = path_for(&t.id)?;
-    fs::create_dir_all(p.parent().unwrap())?;
-    fs::write(&p, serde_json::to_string_pretty(&t)?)?;
+    crate::store::atomic_write(&p, serde_json::to_string_pretty(&t)?.as_bytes())?;
     Ok(t)
 }
 
