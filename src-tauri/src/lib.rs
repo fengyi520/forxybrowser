@@ -13,6 +13,8 @@ mod api;
 mod bookmarks;
 mod chain;
 mod cdp_min;
+/// 可复用的 CDP 连接层（长连接 + 可从任意处调用的句柄）。
+pub mod cdp_conn;
 mod captcha;
 pub mod coherence;
 mod cookie_formats;

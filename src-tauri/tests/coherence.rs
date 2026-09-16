@@ -1492,3 +1492,208 @@ fn test_case_evaluation_is_served_by_one_snapshot() {
     );
     assert!(lookup("no-such-id").is_none());
 }
+
+// ==================== CDP 连接层（cdp_conn） ====================
+
+/// 极简的环回 CDP 服务器 —— 验证连接层不需要真浏览器。
+///
+/// 行为由命令名驱动：
+/// - 每条命令**之前**先推一条无关事件 `Noise.fired`：用来证明事件不会
+///   被误当成命令响应。
+/// - 默认：先推一条与命令同名的事件（带上命令的 `sessionId`），再回
+///   `{"id", "result": {"echo": <method>}}`。
+/// - `Test.silent`：不回响应，保持连接（测超时）。
+/// - `Test.hangup`：不回响应，直接关 socket（测未决调用被 drain）。
+///
+/// 返回 `(ws url, 接受连接次数, 已关闭连接次数)`。
+async fn fake_cdp() -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (a, c) = (accepts.clone(), closed.clone());
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { break };
+            a.fetch_add(1, Ordering::SeqCst);
+            let c = c.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                    let id = v.get("id").cloned().unwrap_or(Value::Null);
+                    let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
+
+                    let noise = json!({ "method": "Noise.fired", "params": { "n": 1 } });
+                    let _ = ws.send(Message::Text(noise.to_string())).await;
+
+                    if method == "Test.silent" {
+                        continue;
+                    }
+                    if method == "Test.hangup" {
+                        let _ = ws.close(None).await;
+                        break;
+                    }
+                    let mut ev = json!({ "method": method, "params": {} });
+                    if let Some(s) = v.get("sessionId") {
+                        ev["sessionId"] = s.clone();
+                    }
+                    let _ = ws.send(Message::Text(ev.to_string())).await;
+                    let resp = json!({ "id": id, "result": { "echo": method } });
+                    let _ = ws.send(Message::Text(resp.to_string())).await;
+                }
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    (format!("ws://{addr}"), accepts, closed)
+}
+
+/// 连接层的核心契约：一条连接被多个句柄并发使用、命令按 id 路由、事件走总线、
+/// 页级调用缺 session 不静默降级、超时可控、掉线时未决调用被收尾而不是挂死。
+#[tokio::test]
+async fn cdp_conn_routes_commands_events_and_survives_socket_death() {
+    use forxybrowser_lib::cdp_conn::{CdpConn, Timeout};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let (url, accepts, closed) = fake_cdp().await;
+    let conn = CdpConn::open(&url, Timeout::After(Duration::from_secs(5)))
+        .await
+        .expect("open loopback cdp");
+    let h = conn.handle();
+
+    // 1) 两个句柄并发调用，响应各归各的 id（不串台），且没有偷偷再建连接。
+    let h2 = conn.handle();
+    let (ra, rb) = tokio::join!(
+        h.call(Some("sess-1"), "Page.navigate", json!({ "url": "https://a.test" })),
+        h2.call(Some("sess-2"), "Runtime.evaluate", json!({ "expression": "1" })),
+    );
+    assert_eq!(ra.expect("call a")["echo"], "Page.navigate");
+    assert_eq!(rb.expect("call b")["echo"], "Runtime.evaluate");
+    assert_eq!(conn.stats().responses.load(Ordering::Relaxed), 2);
+    assert_eq!(accepts.load(Ordering::SeqCst), 1, "并发调用不该多开连接");
+
+    // 2) 事件进总线而不是被当成响应（服务器每条命令前都推一条 Noise.fired）。
+    //    订阅必须在触发命令之前 —— 这正是 navigate 等 loadEventFired 的时序。
+    let mut sub = h.subscribe();
+    assert_eq!(h.browser("Test.emit", json!({})).await.expect("emit")["echo"], "Test.emit");
+    let ev = sub
+        .wait_event(None, "Test.emit", |_| true, Duration::from_secs(2))
+        .await
+        .expect("event delivered");
+    assert_eq!(ev["method"], "Test.emit");
+    assert!(conn.stats().events.load(Ordering::Relaxed) >= 1, "噪声事件也该被计数");
+
+    // 会话限定的等待：sessionId 不匹配就继续等，不能把别的会话的同类事件当答案。
+    let mut sess_sub = h.subscribe();
+    let _ = h
+        .call(Some("sess-x"), "Test.emit", json!({}))
+        .await
+        .expect("emit on session");
+    let sess_ev = sess_sub
+        .wait_event(Some("sess-x"), "Test.emit", |_| true, Duration::from_secs(2))
+        .await
+        .expect("session-scoped event");
+    assert_eq!(sess_ev["sessionId"], "sess-x");
+
+    // 3) 页级命令缺 session：直接报错，不悄悄降级成浏览器级命令。
+    let err = h
+        .page("", "Runtime.evaluate", json!({}))
+        .await
+        .expect_err("empty session must fail")
+        .to_string();
+    assert!(err.contains("no attached page session"), "{err}");
+
+    // 4) 超时：`Test.silent` 服务器不回，调用必须在超时上限内失败。
+    let err = h
+        .browser("Test.silent", json!({}))
+        .await
+        .expect_err("silent call must time out")
+        .to_string();
+    assert!(err.contains("timeout"), "{err}");
+    assert_eq!(conn.stats().timeouts.load(Ordering::Relaxed), 1);
+
+    // 5) 掉线：未决调用被一次性失败掉（不是等它自己超时），后续调用立刻报错。
+    let hung = conn.handle();
+    let inflight = tokio::spawn(async move { hung.browser("Test.silent", json!({})).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let killer = conn.handle();
+    tokio::spawn(async move {
+        let _ = killer.browser("Test.hangup", json!({})).await;
+    });
+    let drained = tokio::time::timeout(Duration::from_secs(3), inflight)
+        .await
+        .expect("未决调用必须在掉线时被收尾，而不是干等到超时")
+        .expect("join");
+    assert!(drained.is_err(), "掉线后未决调用必须失败");
+    assert!(
+        conn.stats().dropped_pending.load(Ordering::Relaxed) >= 1,
+        "掉线要 drain 未决调用"
+    );
+
+    for _ in 0..100 {
+        if conn.is_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(conn.is_closed(), "socket 断了要把连接标记为关闭");
+    let after = h
+        .browser("Page.navigate", json!({}))
+        .await
+        .expect_err("closed conn must fail fast")
+        .to_string();
+    assert!(after.contains("closed"), "{after}");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1, "重连策略属于上层，连接层不自作主张");
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+}
+
+/// 最后一个句柄消失 → reader / writer 收尾、socket 真的关掉（不泄漏任务与 fd）。
+#[tokio::test]
+async fn cdp_conn_closes_when_the_last_handle_drops() {
+    use forxybrowser_lib::cdp_conn::{CdpConn, Timeout};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let (url, _accepts, closed) = fake_cdp().await;
+    let conn = CdpConn::open(&url, Timeout::None).await.expect("open");
+
+    // 无超时模式下正常调用也要通。
+    assert_eq!(
+        conn.handle().browser("Page.navigate", json!({})).await.expect("call")["echo"],
+        "Page.navigate"
+    );
+
+    let extra = conn.handle();
+    drop(conn);
+    assert!(
+        extra.browser("Page.navigate", json!({})).await.is_ok(),
+        "还有句柄握着就不该关"
+    );
+    drop(extra);
+
+    for _ in 0..100 {
+        if closed.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        closed.load(Ordering::SeqCst),
+        1,
+        "最后一个句柄消失后 socket 必须关闭（否则 reader/writer 任务与 fd 都泄漏）"
+    );
+}
