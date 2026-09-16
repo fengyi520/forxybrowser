@@ -33,8 +33,12 @@ export function ProjectHealthDialog({
     return () => window.clearInterval(handle);
   }, [loadHealth, project.id]);
 
-  const checked = snap?.checked && snap.checked_count != null;
-  const score = checked ? snap.score ?? null : null;
+  // Flat snapshot shape (project_health.rs): checked is a boolean and the
+  // result payload (checked_count / score / divergent_keys / profiles) sits at
+  // the top level. A check with zero running profiles has no score.
+  const checkedCount = snap?.checked_count ?? null;
+  const hasResults = snap?.checked === true && (checkedCount ?? 0) > 0;
+  const score = hasResults ? (snap.score ?? null) : null;
 
   return (
     <DialogModal
@@ -63,13 +67,13 @@ export function ProjectHealthDialog({
               {checkHealthRunning ? t("Checking…") : t("Run health check")}
             </Button>
           </div>
-          {healthLoading && !snap?.checked && (
+          {healthLoading && snap?.checked !== true && (
             <div className="mt-3 flex items-center gap-2 text-paragraph-xs text-text-sub-600">
               <RefreshIcon className="size-3.5 animate-spin" />
               {t("Loading health snapshot…")}
             </div>
           )}
-          {checked && score != null && (
+          {hasResults && score != null && (
             <div className="mt-3 flex items-center gap-3">
               <div
                 className={`grid size-14 shrink-0 place-items-center rounded-xl text-title-h4 font-semibold ring-1 ring-inset ${
@@ -99,9 +103,9 @@ export function ProjectHealthDialog({
               </div>
             </div>
           )}
-          {!checked && (
+          {!hasResults && (
             <div className="mt-3 text-paragraph-xs text-text-soft-400">
-              {snap?.checked && snap?.checked_count === 0
+              {snap?.checked === true && checkedCount === 0
                 ? t("No running profiles in this project — start at least one, then run the check.")
                 : t("No health snapshot yet — run the check while profiles are running.")}
             </div>
@@ -155,7 +159,7 @@ export function ProjectHealthDialog({
             {t("Profiles that could not be checked")}: {snap.errors.map((e) => e.profile_id).join(", ")}
           </div>
         )}
-        {checked && score != null && (
+        {hasResults && score != null && (
           <div className="flex items-center gap-1 text-right">
             <RefreshIcon className="size-3 text-text-soft-400" />
             <span className="text-[11px] text-text-soft-400">{t("Auto-refresh on next check; baseline = majority vote per fingerprint axis.")}</span>

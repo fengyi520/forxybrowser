@@ -23,8 +23,12 @@ export function ProjectEditor({
   const [saveData, setSaveData] = useState<string>(initial.save_data ?? "off");
   const [maxConcurrency, setMaxConcurrency] = useState(String(initial.max_concurrency));
   const [cacheBudget, setCacheBudget] = useState(String(initial.cache_budget_mb));
-  // Auto-delete TTL in minutes (0 = keep forever). Auto-created projects default 30.
-  const [ttlMinutes, setTtlMinutes] = useState(String(initial.ttl_seconds ? Math.round(initial.ttl_seconds / 60) : 0));
+  // Auto-delete TTL in minutes (0 = keep forever). Auto-created projects
+  // default 30. Fractions of a minute are kept (0.5 → 30 s) so a TTL set via
+  // the API with second precision survives an edit round-trip.
+  const [ttlMinutes, setTtlMinutes] = useState(
+    String(initial.ttl_seconds ? initial.ttl_seconds / 60 : 0),
+  );
 
   const confirm = async () => {
     if (!name.trim()) {
@@ -39,7 +43,7 @@ export function ProjectEditor({
       save_data: saveData === "off" ? null : (saveData as Project["save_data"]),
       max_concurrency: Math.max(1, Math.min(64, Math.floor(Number(maxConcurrency)) || 8)),
       cache_budget_mb: Math.max(32, Math.min(4096, Math.floor(Number(cacheBudget)) || 1024)),
-      ttl_seconds: Math.floor(Number(ttlMinutes)) > 0 ? Math.floor(Number(ttlMinutes)) * 60 : null,
+      ttl_seconds: Number(ttlMinutes) > 0 ? Math.round(Number(ttlMinutes) * 60) : null,
     });
   };
 

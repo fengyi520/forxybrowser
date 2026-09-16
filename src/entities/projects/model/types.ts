@@ -27,6 +27,69 @@ export type Project = {
   updated_at: string;
 };
 
+/** Per-scope (one project / the "unassigned" bucket) slice of the counters:
+ *  same taxonomy as the global stats, attributed to the project the profile
+ *  belonged to when the event happened. */
+export type ProjectCacheScopeStats = {
+  hits: number;
+  misses: number;
+  hit_rate: number;
+  saved_bytes: number;
+  saved_mb: number;
+  stored: number;
+  /** Same event taxonomy as the global `events` ("reject:*", "capture:*"). */
+  events?: Record<string, number>;
+};
+
+/** 项目共享 HTTP 缓存（Chromium `--disk-cache-dir`）真实命中统计的一个口径：
+ *  `session` = 本应用进程内未 flush 的计数；`total` = 落盘累计（重启保留）。 */
+export type ProjectHttpCacheScope = {
+  /** 磁盘缓存命中（真正省下载的命中，CDP fromDiskCache）。 */
+  hits: number;
+  /** 内存缓存命中（Chromium 进程内，CDP cachedTime / requestServedFromCache）。 */
+  mem_hits: number;
+  /** 未命中（真实网络下载）。 */
+  misses: number;
+  /** 启动器全局公共缓存直接 fulfill 的命中（白名单静态资源，未走网络）。 */
+  public_hits: number;
+  hit_rate: number;
+  saved_bytes: number;
+  saved_mb: number;
+  /** 实际消耗的网络流量（CDP `Network.loadingFinished.encodedDataLength`
+   *  累加；公共缓存 fulfill 的请求无网络传输，不计入）。 */
+  net_bytes: number;
+  net_mb: number;
+  /** 完全没有缓存时需要多少流量 = net_bytes + saved_bytes。 */
+  would_be_bytes: number;
+  would_be_mb: number;
+  /** saved_bytes / would_be_bytes，0..1。 */
+  saved_ratio: number;
+};
+
+/** 合并视图（total + session）+ 各口径明细。backend `http_cache_stats.rs`。 */
+export type ProjectHttpCacheStats = {
+  /** 本应用进程内未 flush 的会话口径（正在跑的窗口）。 */
+  session: ProjectHttpCacheScope;
+  /** 最近一次运行结束时的快照（窗口关掉后仍可看「本次运行」）。 */
+  last_run?: (ProjectHttpCacheScope & { ended_at?: string }) | null;
+  /** 「本次运行」的便捷视图：session 有数据则 session，否则 last_run
+   *  （后者自带 `ended_at`，窗口已关闭时也能看到本次运行的时间与流量）。 */
+  current: ProjectHttpCacheScope & { ended_at?: string };
+  /** 累计口径（落盘，重启保留）。 */
+  total: ProjectHttpCacheScope;
+  hits: number;
+  mem_hits: number;
+  misses: number;
+  public_hits: number;
+  hit_rate: number;
+  saved_bytes: number;
+  saved_mb: number;
+  net_bytes: number;
+  net_mb: number;
+  would_be_mb: number;
+  saved_ratio: number;
+};
+
 /** Global public-asset cache (cross-project shared). Whitelisted public CDN
  *  static resources (e.g. chatgpt.com/cdn/ JS/CSS) are cached once and reused
  *  by every profile/project — no refetch per temporary profile. Counters reset
@@ -50,6 +113,17 @@ export type ProjectCacheStats = {
   cache_size_mb: number;
   /** Whitelisted URL prefixes eligible for caching. */
   whitelist_prefixes: string[];
+  /** Diagnostic counters since app start: rejection reasons
+   *  ("reject:set-cookie", "reject:content-type", …) and capture-stage
+   *  traces ("capture:reached" proves the response stage fires). Empty
+   *  until something notable happens — a healthy run only shows
+   *  "capture:reached" alongside stored > 0. */
+  events?: Record<string, number>;
+  /** Per-project attribution of the counters (key = project id;
+   *  "unassigned" = profiles without a project or with a deleted one).
+   *  Same entry can be stored by one project and hit by another — this
+   *  reflects who caused each event. */
+  by_project?: Record<string, ProjectCacheScopeStats>;
 };
 
 /** Project + live stats (cache usage, running profiles, effective shards).
@@ -58,12 +132,41 @@ export type ProjectCacheStats = {
 export type ProjectStats = Project & {
   /** Current on-disk shared-cache usage in MB. */
   cache_mb: number;
+  /** Real hit-rate stats of the shared HTTP cache (merged total+session view). */
+  http_cache?: ProjectHttpCacheStats;
   /** Profiles of this project running right now. */
   running: number;
   /** Persisted profiles assigned to this project. */
   profiles: number;
   /** Shards in effect right now: clamp(running, 1, max_concurrency). */
   effective_shards: number;
+};
+
+/** 全局公共缓存的单条条目（meta，不含 body）。 */
+export type GlobalCacheEntry = {
+  key: string;
+  url: string;
+  status: number;
+  bytes: number;
+  fetched_at: number;
+  expires_at: number;
+  expired: boolean;
+};
+
+/** 项目共享缓存的一个文件（Chromium blockfile 格式，无 URL 可恢复）。 */
+export type ProjectCacheFile = {
+  shard: string;
+  path: string;
+  bytes: number;
+  modified?: number;
+};
+
+/** `projects_cache_files` 的返回。 */
+export type ProjectCacheFiles = {
+  files: ProjectCacheFile[];
+  count: number;
+  total_bytes: number;
+  total_mb: number;
 };
 
 /** One fingerprint key that drifted from the project baseline. */

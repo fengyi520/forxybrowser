@@ -1,5 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Project, ProjectCacheStats, ProjectHealthSnapshot, ProjectStats } from "./types";
+import type {
+  GlobalCacheEntry,
+  Project,
+  ProjectCacheFiles,
+  ProjectCacheStats,
+  ProjectHealthSnapshot,
+  ProjectStats,
+} from "./types";
 import type { ProfileMeta } from "../../profile/model/types";
 
 /** Compact project list for the UI cards. */
@@ -13,6 +20,19 @@ export const projectsCacheStats = () => invoke<ProjectCacheStats>("projects_cach
 
 /** Drop the global public-asset cache (frees disk; project caches untouched). */
 export const projectsCacheClear = () => invoke<{ ok: boolean; freed_bytes: number }>("projects_cache_clear");
+
+/** 清空单个项目的共享 HTTP 缓存（每个 shard）。运行中拒绝；同时重置该项目的
+ *  累计命中统计。 */
+export const projectsCacheClearProject = (id: string) =>
+  invoke<{ ok: boolean; freed_bytes: number }>("projects_cache_clear_project", { id });
+
+/** 项目共享缓存文件级列表（Chromium blockfile：shard/path/bytes/modified）。 */
+export const projectsCacheFiles = (id: string) =>
+  invoke<ProjectCacheFiles>("projects_cache_files", { id });
+
+/** 全局公共缓存条目（URL 级，meta only）。`q` = 大小写不敏感子串过滤。 */
+export const projectsCacheEntries = (q: string | null) =>
+  invoke<{ count: number; entries: GlobalCacheEntry[] }>("projects_cache_entries", { q });
 
 export const projectsGet = (id: string) => invoke<Project | null>("projects_get", { id });
 /** Latest project health snapshot (never-run -> { checked: false }). */

@@ -198,8 +198,7 @@ pub fn save_entry(mut p: Project) -> Result<Project> {
     p.cache_budget_mb = p.cache_budget_mb.clamp(32, 4096);
     p.updated_at = Utc::now().to_rfc3339();
     let path = config_path(&p.id)?;
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(&path, serde_json::to_string_pretty(&p)?)?;
+    crate::store::atomic_write(&path, serde_json::to_string_pretty(&p)?.as_bytes())?;
     Ok(p)
 }
 
@@ -424,7 +423,7 @@ pub fn pick_shard(project_id: &str, profile_id: &str) -> (u32, u64, u32) {
         .map(|r| r.profile_id)
         .collect();
     #[allow(clippy::mutable_key_type)]
-    let mut map = active_map().lock().unwrap();
+    let mut map = active_map().lock().unwrap_or_else(|p| p.into_inner());
     let slot = map.entry(project_id.to_string()).or_default();
     slot.retain(|pid, _| running_now.contains(pid));
 
@@ -509,6 +508,95 @@ pub fn cache_bytes(id: &str) -> u64 {
     total
 }
 
+
+// ---- 项目缓存维护（清空 / 文件查看） ----
+
+/// Clear a project's shared HTTP cache: wipe every shard directory and
+/// recreate an empty root. Refused while any profile of this project is
+/// running (its engine keeps the cache files open; a wipe underneath would
+/// corrupt the session). Returns the freed bytes. The cumulative hit-rate
+/// stats are reset together with the cache — a wiped cache starts from zero
+/// on disk and in the counters.
+pub fn clear_cache(id: &str) -> Result<u64> {
+    let id = safe_id(id)?;
+    if let Some(running) = running_profile_in_project(&id) {
+        anyhow::bail!("project has a running profile ({running}); close it first");
+    }
+    let bytes = cache_bytes(&id);
+    let root = cache_root(&id)?;
+    if root.exists() {
+        fs::remove_dir_all(&root)?;
+    }
+    fs::create_dir_all(&root)?;
+    invalidate_cache_bytes(&id);
+    crate::http_cache_stats::reset_project(&id);
+    Ok(bytes)
+}
+
+/// File-level listing of a project's shared HTTP cache.
+///
+/// The cache is Chromium's blockfile format (`index` + `data_0..3` +
+/// `f_xxxxxx` external files); entry URLs live inside the block files' linked
+/// structures and are not recoverable cheaply, so this lists files — not
+/// URLs. URL-level visibility for public CDN assets belongs to the global
+/// public cache (see `public_cache::entries`).
+pub fn cache_files(id: &str) -> Result<Value> {
+    let id = safe_id(id)?;
+    let root = cache_root(&id)?;
+    let mut files: Vec<Value> = Vec::new();
+    let mut total_bytes = 0u64;
+    if root.exists() {
+        fn walk(dir: &std::path::Path, rel: &str, files: &mut Vec<Value>, total: &mut u64) {
+            let Ok(rd) = fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                let rel_child = if rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel}/{name}")
+                };
+                if p.is_dir() {
+                    walk(&p, &rel_child, files, total);
+                } else if let Ok(md) = e.metadata() {
+                    *total += md.len();
+                    let shard = rel_child
+                        .split('/')
+                        .next()
+                        .filter(|s| s.starts_with("shard-"))
+                        .unwrap_or("")
+                        .to_string();
+                    files.push(json!({
+                        // shard-XX for shard files; "" for the top level
+                        "shard": shard,
+                        "path": rel_child,
+                        "bytes": md.len(),
+                        "modified": md.modified().ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs()),
+                    }));
+                }
+            }
+        }
+        walk(&root, "", &mut files, &mut total_bytes);
+    }
+    files.sort_by(|a, b| {
+        let ka = a.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let kb = b.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        kb.cmp(&ka).then_with(|| {
+            a.get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .cmp(b.get("path").and_then(|v| v.as_str()).unwrap_or(""))
+        })
+    });
+    Ok(json!({
+        "files": files,
+        "count": files.len(),
+        "total_bytes": total_bytes,
+        "total_mb": ((total_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0,
+    }))
+}
 
 // ---- Clone (项目级模板) ----
 

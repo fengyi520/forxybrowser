@@ -1,8 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import Badge from "../../shared/ui/Badge";
 import { Topbar } from "../../shared/ui/Topbar";
-import { AddIcon, CopyIcon, DeleteIcon, EditIcon, DownloadIcon, FolderIcon, PlayIcon } from "../../shared/icons";
+import { AddIcon, CopyIcon, DeleteIcon, EditIcon, DownloadIcon, FolderIcon, PlayIcon, EyeIcon } from "../../shared/icons";
 import { useT } from "../../shared/i18n";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
 import { confirmModal } from "../../shared/lib/confirm";
@@ -18,6 +18,8 @@ import { ProjectEditor } from "./ProjectEditor";
 import { CreateProfilesDialog } from "./CreateProfilesDialog";
 import { CloneProjectDialog } from "./CloneProjectDialog";
 import { ProjectHealthDialog } from "./ProjectHealthDialog";
+import { ProjectCacheDialog } from "./ProjectCacheDialog";
+import { GlobalCacheEntriesDialog } from "./GlobalCacheEntriesDialog";
 import { ReplayInProjectDialog } from "./ReplayInProjectDialog";
 
 function ProjectCard({ project }: { project: ProjectStats }) {
@@ -30,6 +32,7 @@ function ProjectCard({ project }: { project: ProjectStats }) {
   const setReplayDlg = useProjects((s) => s.setReplayDlg);
   const health = useProjects((s) => s.health);
   const remove = useProjects((s) => s.remove);
+  const [cacheDlg, setCacheDlg] = useState(false);
 
   const template = templates.find((tpl) => tpl.id === project.fingerprint_template_id);
   const perShardMb =
@@ -37,6 +40,8 @@ function ProjectCard({ project }: { project: ProjectStats }) {
       ? (project.cache_budget_mb / project.effective_shards).toFixed(0)
       : String(project.cache_budget_mb);
   const running = project.running > 0;
+  const http = project.http_cache;
+  const hitRate = http ? `${(http.hit_rate * 100).toFixed(1)}%` : "—";
 
   return (
     <div className="flex flex-col rounded-12 bg-bg-white-0 p-4 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
@@ -49,6 +54,12 @@ function ProjectCard({ project }: { project: ProjectStats }) {
           <HealthChip
             snap={health[project.id]}
             onClick={() => setHealthDlg(project)}
+          />
+          <Button
+            variant="neutral" mode="stroke" size="xsmall" onlyIcon
+            title={t("Project cache — hits, files and clear")}
+            onClick={() => setCacheDlg(true)}
+            leftIcon={<EyeIcon className="size-3.5" />}
           />
           <Button
             variant="neutral" mode="stroke" size="xsmall" onlyIcon
@@ -137,6 +148,41 @@ function ProjectCard({ project }: { project: ProjectStats }) {
             {project.running}
           </div>
         </div>
+        <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
+          <div className="text-subheading-2xs text-text-soft-400">{t("Cache hit rate")}</div>
+          <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-success-base">
+            {hitRate}
+            {http && (http.public_hits > 0) && (
+              <span className="ml-1 text-paragraph-xs font-normal text-text-soft-400" title={t("Public cache hits (whitelisted assets served by the global cache)")}>
+                +{http.public_hits} {t("Public cache hits")}
+              </span>
+            )}
+            {http && (http.mem_hits > 0) && (
+              <span className="ml-1 text-paragraph-xs font-normal text-text-soft-400" title={t("Memory cache hits")}>
+                +{http.mem_hits}
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
+          <div className="text-subheading-2xs text-text-soft-400">{t("Hits/Misses")}</div>
+          <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-text-strong-950">
+            {(http?.hits ?? 0) + (http?.mem_hits ?? 0) + (http?.public_hits ?? 0)}
+            <span className="text-paragraph-xs font-normal text-text-soft-400"> / {http?.misses ?? 0}</span>
+          </div>
+        </div>
+        <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
+          <div className="text-subheading-2xs text-text-soft-400">{t("Traffic used (this run)")}</div>
+          <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-text-strong-950">
+            {http?.current ? `${http.current.net_mb.toFixed(2)} MB` : "—"}
+          </div>
+        </div>
+        <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
+          <div className="text-subheading-2xs text-text-soft-400">{t("Traffic saved (total)")}</div>
+          <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-success-base">
+            {http ? `${http.saved_mb.toFixed(2)} MB` : "—"}
+          </div>
+        </div>
       </div>
 
       {project.notes && (
@@ -155,6 +201,8 @@ function ProjectCard({ project }: { project: ProjectStats }) {
           {t("Create profiles")}
         </Button>
       </div>
+
+      {cacheDlg && <ProjectCacheDialog project={project} onClose={() => setCacheDlg(false)} />}
     </div>
   );
 }
@@ -167,7 +215,9 @@ function ProjectCard({ project }: { project: ProjectStats }) {
 function GlobalCacheCard() {
   const t = useT();
   const stats = useProjects((s) => s.cacheStats);
+  const projects = useProjects((s) => s.projects);
   const reloadCacheStats = useProjects((s) => s.reloadCacheStats);
+  const [entriesDlg, setEntriesDlg] = useState(false);
 
   const clearCache = async () => {
     const confirmed = await confirmModal({
@@ -197,13 +247,22 @@ function GlobalCacheCard() {
             {t("Public CDN static assets (chatgpt.com/cdn/ JS/CSS) are cached once and shared by every profile & project — no refetch per temporary profile, huge traffic savings.")}
           </p>
         </div>
-        <Button
-          variant="neutral" mode="stroke" size="xsmall"
-          leftIcon={<DeleteIcon className="size-3.5" />}
-          onClick={() => void clearCache()}
-        >
-          {t("Clear")}
-        </Button>
+        <div className="flex shrink-0 gap-1.5">
+          <Button
+            variant="neutral" mode="stroke" size="xsmall"
+            leftIcon={<EyeIcon className="size-3.5" />}
+            onClick={() => setEntriesDlg(true)}
+          >
+            {t("View entries")}
+          </Button>
+          <Button
+            variant="neutral" mode="stroke" size="xsmall"
+            leftIcon={<DeleteIcon className="size-3.5" />}
+            onClick={() => void clearCache()}
+          >
+            {t("Clear")}
+          </Button>
+        </div>
       </div>
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
@@ -242,6 +301,76 @@ function GlobalCacheCard() {
           {t("Cache scope")}: <code className="rounded bg-bg-weak-50 px-1 py-0.5 text-[11px]">{stats.whitelist_prefixes.join(" ")}</code>
         </p>
       )}
+
+      {stats && Object.entries(stats.events ?? {}).filter(([, n]) => n > 0).length > 0 && (
+        <p className="m-0 text-paragraph-xs text-text-soft-400">
+          {t("Diagnostics")}:{" "}
+          <code className="rounded bg-bg-weak-50 px-1 py-0.5 text-[11px]">
+            {Object.entries(stats.events ?? {})
+              .filter(([, n]) => n > 0)
+              .sort((a, b) => b[1] - a[1])
+              .map(([k, n]) => `${k}×${n}`)
+              .join("  ")}
+          </code>
+        </p>
+      )}
+
+      {(() => {
+        const rows = Object.entries(stats?.by_project ?? {})
+          .map(([id, s]) => ({ id, ...s }))
+          .filter((r) => r.hits + r.misses > 0 || r.stored > 0)
+          .sort(
+            (a, b) =>
+              b.hits + b.misses - (a.hits + a.misses) || b.stored - a.stored,
+          );
+        if (rows.length === 0) return null;
+        return (
+          <div className="flex flex-col gap-1.5">
+            <div className="text-subheading-2xs font-medium text-text-soft-400">
+              {t("Per-project breakdown")}
+            </div>
+            {rows.map((r) => {
+              const total = r.hits + r.misses;
+              const rate = total > 0 ? `${((r.hits / total) * 100).toFixed(1)}%` : "—";
+              const name =
+                projects.find((p) => p.id === r.id)?.name ??
+                (r.id === "unassigned" ? t("Unassigned profiles") : r.id);
+              const reasons = Object.entries(r.events ?? {})
+                .filter(([, n]) => n > 0)
+                .sort((a, b) => b[1] - a[1])
+                .slice(0, 4)
+                .map(([k, n]) => `${k}×${n}`)
+                .join("  ");
+              return (
+                <div key={r.id} className="flex flex-col gap-0.5 rounded-lg bg-bg-weak-50 px-3 py-1.5">
+                  <div className="flex flex-wrap items-baseline gap-x-3 text-paragraph-xs text-text-strong-950">
+                    <span className="font-medium">{name}</span>
+                    <span className="tabular-nums text-text-soft-400">
+                      {t("Hits/Misses")}{" "}
+                      <span className="tabular-nums">
+                        {r.hits}/{r.misses}（{rate}）
+                      </span>
+                    </span>
+                    <span className="tabular-nums text-success-base">
+                      {t("Saved traffic")} {fmtSize(r.saved_mb)}
+                    </span>
+                    <span className="tabular-nums text-text-soft-400">
+                      {t("Stored")} {r.stored}
+                    </span>
+                  </div>
+                  {reasons && (
+                    <div className="text-paragraph-xs text-text-soft-400">
+                      {t("Miss reasons")}:{" "}
+                      <code className="rounded bg-bg-white-0 px-1 py-0.5 text-[11px]">{reasons}</code>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
+      {entriesDlg && <GlobalCacheEntriesDialog onClose={() => setEntriesDlg(false)} />}
     </div>
   );
 }
@@ -254,8 +383,10 @@ function HealthChip({
   onClick: () => void;
 }) {
   const t = useT();
-  const checked = snap?.checked && snap.checked_count != null;
-  const score = checked ? snap.score : null;
+  // A check that ran with zero running profiles has no meaningful score —
+  // keep showing "—" (the dialog explains the empty state).
+  const checked = snap?.checked === true && (snap.checked_count ?? 0) > 0;
+  const score = checked ? (snap.score ?? null) : null;
   const color =
     score == null ? "gray" : score >= 90 ? "success" : score >= 70 ? "warning" : "error";
   return (

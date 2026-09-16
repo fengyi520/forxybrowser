@@ -81,7 +81,39 @@ fn persist() {
 /// 最新一次健康检查快照; `None` = 还没跑过 (或无数据)。
 pub fn get_snapshot(project_id: &str) -> Option<Value> {
     load_snapshots();
-    snapshots().lock().ok()?.get(project_id).cloned()
+    snapshots()
+        .lock()
+        .ok()?
+        .get(project_id)
+        .cloned()
+        .map(normalize)
+}
+
+/// Legacy snapshots (written before the flat shape) kept `score` /
+/// `divergent_keys` / `profiles` / the checked-profile count under a nested
+/// `health` object, which the UI reads from the top level — so a finished
+/// check looked like "never run". Normalize on read: promote those fields to
+/// the top level and turn `checked` into a boolean. Already-flat snapshots
+/// pass through untouched.
+fn normalize(mut report: Value) -> Value {
+    let Some(health) = report.get("health").cloned() else {
+        return report;
+    };
+    if report.get("checked_count").is_some() {
+        return report;
+    }
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("checked".into(), Value::Bool(true));
+        if let Some(n) = health.get("checked").and_then(|v| v.as_u64()) {
+            obj.insert("checked_count".into(), json!(n));
+        }
+        for key in ["score", "divergent_keys", "profiles"] {
+            if let Some(v) = health.get(key) {
+                obj.insert(key.into(), v.clone());
+            }
+        }
+    }
+    report
 }
 
 // ---- value extraction helpers ----
@@ -232,13 +264,21 @@ pub async fn run_check(project_id: &str) -> Result<Value> {
         }
     }
 
+    let health = analyze(&results);
+    // Flat shape: the UI (HealthChip / ProjectHealthDialog) reads
+    // checked / checked_count / score / divergent_keys / profiles from the
+    // top level. `health` stays nested for REST consumers.
     let report = json!({
         "project_id": project_id,
         "checked_at": chrono::Utc::now().to_rfc3339(),
         "running": running.len(),
-        "checked": results.len(),
+        "checked": true,
+        "checked_count": results.len(),
+        "score": health.get("score").cloned().unwrap_or(Value::Null),
+        "divergent_keys": health.get("divergent_keys").cloned().unwrap_or(json!([])),
+        "profiles": health.get("profiles").cloned().unwrap_or(json!([])),
         "errors": errors,
-        "health": analyze(&results),
+        "health": health,
     });
 
     if let Ok(mut g) = snapshots().lock() {
