@@ -154,21 +154,53 @@ fn roll_percent(rate: u8) -> bool {
 
 // ======================= interactive breakpoints (断点) =======================
 
-/// Per-profile interactive breakpoint: matched requests are parked at the
-/// Fetch pause until the UI issues a verdict. Unlike rules this is a
-/// *dialogue*, not a policy — the point is to look at the request and change
-/// it before it goes out.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct BreakpointConfig {
+/// 一条断点规则。断点是**对话**不是策略：命中的请求停住，等人看一眼再决定
+/// 放行 / 改参 / 失败。旧模型（`BreakpointConfig`）每个 profile 只允许一条
+/// 规则、且只能停在请求发出前；现在多条并存、各自独立开关、各自带命中上限，
+/// 并且可以停在响应回来之后。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BreakpointRule {
+    /// 稳定 id（upsert 键）。
+    pub id: String,
+    /// 界面上的名字；空则用 id 前 8 位显示。
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "yes")]
     pub enabled: bool,
-    /// URL glob (same semantics as rules); empty = every request.
+    /// URL glob，语义同 `NetRule.url`；空 / "*" = 拦全部。
     #[serde(default)]
     pub url: String,
+    /// 方法（单个，大小写不敏感）；空 = 不限。
     #[serde(default)]
     pub method: String,
+    /// CDP `resourceType` 白名单，按原样大小写比较（"XHR"/"Fetch"/"Document"…）；
+    /// 空 = 不限。
+    #[serde(default)]
+    pub resource_types: Vec<String>,
+    /// 状态码条件，只在 `stage == "response"` 时有意义：
+    /// `">=400"` / `"4xx"` / `"404"` / `"error"`（语义同抓包查询的 status）。
+    #[serde(default)]
+    pub status: String,
+    /// 暂停点：`request` = 请求发出前（可改 URL / 方法 / 头 / 体）；
+    /// `response` = 响应回来后。**响应侧只能改状态码和响应头** ——
+    /// Chromium 152 起 `Fetch.continueResponse` 不收 body，要改 body 只能
+    /// 整体伪造（`Fetch.fulfillRequest`，真实服务端就不参与了）。
+    #[serde(default = "stage_request")]
+    pub stage: String,
+    /// 命中上限，0 = 不限。达到上限后规则自动停用（不删除，计数留着）。
+    #[serde(default)]
+    pub hits_limit: u32,
 }
 
-/// A parked request, waiting for continue / fail.
+fn yes() -> bool {
+    true
+}
+
+fn stage_request() -> String {
+    "request".to_string()
+}
+
+/// A parked request, waiting for continue / fail / fulfill.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BreakpointHold {
     /// "{session}::{request_id}" — the worker resolves this back to a target.
@@ -179,9 +211,22 @@ pub struct BreakpointHold {
     pub method: String,
     #[serde(default)]
     pub resource_type: Option<String>,
+    /// 请求头（响应侧暂停时也带上，方便直接看是哪个请求）。
     pub headers: Value,
+    /// 响应侧暂停时的状态码（请求侧为 null）。
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// 响应侧暂停时的响应头（请求侧为 null）。
+    #[serde(default)]
+    pub response_headers: Value,
     #[serde(default)]
     pub post_data: Option<String>,
+    /// 命中的规则 id / 名字，和 `stage` 一起回答「为什么停在这儿」。
+    pub rule_id: String,
+    #[serde(default)]
+    pub rule_name: String,
+    /// "request" | "response"
+    pub stage: String,
     pub held_at: String,
 }
 
@@ -189,12 +234,27 @@ pub struct BreakpointHold {
 /// so UI actions go through this queue instead of calling CDP directly).
 #[derive(Clone, Debug)]
 pub enum BpCommand {
+    /// 请求侧放行，可带改写。
     Continue {
         key: String,
         url: Option<String>,
         method: Option<String>,
         headers: Option<std::collections::BTreeMap<String, String>>,
         post_data: Option<String>,
+    },
+    /// 响应侧放行：只有状态码和响应头可改（见 `BreakpointRule::stage`）。
+    ContinueResponse {
+        key: String,
+        status: Option<u16>,
+        headers: Option<std::collections::BTreeMap<String, String>>,
+    },
+    /// 响应侧整体伪造：不发真实请求，直接编一个响应。
+    Fulfill {
+        key: String,
+        status: u16,
+        headers: std::collections::BTreeMap<String, String>,
+        body: String,
+        mime: Option<String>,
     },
     Fail {
         key: String,
@@ -266,8 +326,16 @@ struct State {
     throttle: HashMap<String, Throttle>,
     /// Named rule sets: reusable bundles a profile can adopt in one call.
     sets: HashMap<String, RuleSet>,
-    /// Interactive breakpoints: config, parked requests, verdicts to execute.
-    breakpoints: HashMap<String, BreakpointConfig>,
+    /// Interactive breakpoints: rules, parked requests, per-rule hit counts,
+    /// verdicts to execute, and a generation counter the worker uses to know
+    /// when to re-issue `Fetch.enable` with new Response-stage patterns.
+    breakpoints: HashMap<String, Vec<BreakpointRule>>,
+    /// profile → rule_id → 命中次数（规则删除后一起清掉）。
+    bp_hits: HashMap<String, HashMap<String, u64>>,
+    /// profile → 规则表版本号。改规则时 +1；worker 的 tick 发现对不上就重发
+    /// `Fetch.enable`。**不重启 worker** —— 重启会掐掉 CDP 连接，正停在断点上的
+    /// 请求会被一起带走，用户刚看到的那条就消失了。
+    bp_gen: HashMap<String, u64>,
     holds: HashMap<String, Vec<BreakpointHold>>,
     bp_commands: HashMap<String, Vec<BpCommand>>,
     workers: HashMap<String, WorkerHandle>,
@@ -564,47 +632,284 @@ pub fn set_throttle(profile_id: &str, th: Option<Throttle>) -> Result<Value> {
 
 // ======================= interactive breakpoints API =======================
 
-/// Set or clear the profile's interactive breakpoint.
-pub fn set_breakpoint(profile_id: &str, cfg: BreakpointConfig) -> Result<Value> {
-    {
-        let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        if cfg.enabled {
-            st.breakpoints.insert(profile_id.to_string(), cfg.clone());
-        } else {
-            st.breakpoints.remove(profile_id);
-        }
-    }
-    // Parked requests survive a disable on purpose: disabling while requests
-    // are held would strand the browser's open pauses forever.
-    let bp = if cfg.enabled { json!(cfg) } else { Value::Null };
-    Ok(json!({
-        "ok": true,
-        "profile_id": profile_id,
-        "breakpoint": bp,
-        "holds": list_holds(profile_id)["count"],
-    }))
+fn bump_bp_gen(profile_id: &str) -> u64 {
+    let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let g = st.bp_gen.entry(profile_id.to_string()).or_insert(0);
+    *g += 1;
+    *g
 }
 
-pub fn breakpoint_of(profile_id: &str) -> Option<BreakpointConfig> {
+pub fn bp_gen_of(profile_id: &str) -> u64 {
+    STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .bp_gen
+        .get(profile_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bp_rules_of(profile_id: &str) -> Vec<BreakpointRule> {
     STATE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .breakpoints
         .get(profile_id)
         .cloned()
+        .unwrap_or_default()
 }
 
-fn breakpoint_hits(profile_id: &str, url: &str, method: &str) -> bool {
-    let Some(cfg) = breakpoint_of(profile_id) else {
-        return false;
-    };
-    if !cfg.method.trim().is_empty() && !method.eq_ignore_ascii_case(cfg.method.trim()) {
+/// 规则 + 运行时状态（命中数 / 是否已停用）。命中数是**运行时**的，别混进
+/// `BreakpointRule` —— 那份结构是用户配置，读回来要能原样写回去。
+fn bp_view(profile_id: &str) -> Value {
+    let rules = bp_rules_of(profile_id);
+    let hits = STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .bp_hits
+        .get(profile_id)
+        .cloned()
+        .unwrap_or_default();
+    let rows: Vec<Value> = rules
+        .iter()
+        .map(|r| {
+            let n = hits.get(&r.id).copied().unwrap_or(0);
+            let exhausted = r.hits_limit > 0 && n >= r.hits_limit as u64;
+            json!({
+                "id": r.id,
+                "name": r.name,
+                "enabled": r.enabled,
+                "url": r.url,
+                "method": r.method,
+                "resource_types": r.resource_types,
+                "status": r.status,
+                "stage": r.stage,
+                "hits_limit": r.hits_limit,
+                "hits": n,
+                "exhausted": exhausted,
+                "active": r.enabled && !exhausted,
+            })
+        })
+        .collect();
+    Value::Array(rows)
+}
+
+/// 规则 + 运行状态（命中数 / 是否已停用），REST / Tauri / MCP 的读出口。
+pub fn list_breakpoint_rules(profile_id: &str) -> Value {
+    json!({
+        "profile_id": profile_id,
+        "count": bp_rules_of(profile_id).len(),
+        "rules": bp_view(profile_id),
+    })
+}
+
+fn validate_bp_rule(r: &BreakpointRule) -> Result<()> {
+    if r.id.trim().is_empty() {
+        return Err(anyhow!("breakpoint rule id must not be empty"));
+    }
+    if r.stage != "request" && r.stage != "response" {
+        return Err(anyhow!("stage must be `request` or `response`, got `{}`", r.stage));
+    }
+    if !r.status.trim().is_empty() && r.stage != "response" {
+        return Err(anyhow!("status 只在 stage=response 时有意义"));
+    }
+    Ok(())
+}
+
+/// 整表替换 profile 的断点规则（前端「保存」用的就是这个，一次写入永不半途）。
+pub fn set_breakpoint_rules(profile_id: &str, rules: Vec<BreakpointRule>) -> Result<Value> {
+    for r in &rules {
+        validate_bp_rule(r)?;
+    }
+    {
+        let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if rules.is_empty() {
+            st.breakpoints.remove(profile_id);
+        } else {
+            st.breakpoints.insert(profile_id.to_string(), rules.clone());
+        }
+        // 规则删了就把它的命中数一起丢掉，免得 id 复用后继承旧计数。
+        let live: std::collections::HashSet<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        if let Some(h) = st.bp_hits.get_mut(profile_id) {
+            h.retain(|k, _| live.contains(k.as_str()));
+        }
+    }
+    bump_bp_gen(profile_id);
+    // 停用/删除规则不会动已停住的请求 —— 把它们丢掉等于让页面永挂。
+    Ok(json!({
+        "ok": true,
+        "profile_id": profile_id,
+        "rules": bp_view(profile_id),
+        "holds": list_holds(profile_id)["count"],
+    }))
+}
+
+/// 新增或替换一条规则。
+pub fn upsert_breakpoint_rule(profile_id: &str, rule: BreakpointRule) -> Result<Value> {
+    validate_bp_rule(&rule)?;
+    {
+        let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        let list = st.breakpoints.entry(profile_id.to_string()).or_default();
+        match list.iter_mut().find(|r| r.id == rule.id) {
+            Some(slot) => *slot = rule.clone(),
+            None => list.push(rule.clone()),
+        }
+    }
+    bump_bp_gen(profile_id);
+    Ok(json!({ "ok": true, "profile_id": profile_id, "rules": bp_view(profile_id) }))
+}
+
+/// 删除一条规则（已停住的请求保持停住，需要单独放行）。
+pub fn delete_breakpoint_rule(profile_id: &str, rule_id: &str) -> Result<Value> {
+    if rule_id.trim().is_empty() {
+        return Err(anyhow!("rule id must not be empty"));
+    }
+    {
+        let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(list) = st.breakpoints.get_mut(profile_id) {
+            list.retain(|r| r.id != rule_id);
+            if list.is_empty() {
+                st.breakpoints.remove(profile_id);
+            }
+        }
+        if let Some(h) = st.bp_hits.get_mut(profile_id) {
+            h.remove(rule_id);
+        }
+    }
+    bump_bp_gen(profile_id);
+    Ok(json!({ "ok": true, "profile_id": profile_id, "rules": bp_view(profile_id) }))
+}
+
+/// 清零命中计数（单条或全部）。停用的规则会被重新激活。
+pub fn reset_breakpoint_hits(profile_id: &str, rule_id: Option<String>) -> Result<Value> {
+    {
+        let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        match rule_id.as_deref() {
+            Some(id) if !id.trim().is_empty() => {
+                if let Some(h) = st.bp_hits.get_mut(profile_id) {
+                    h.remove(id);
+                }
+            }
+            _ => {
+                st.bp_hits.remove(profile_id);
+            }
+        }
+    }
+    bump_bp_gen(profile_id);
+    Ok(json!({ "ok": true, "profile_id": profile_id, "rules": bp_view(profile_id) }))
+}
+
+/// 规则表 → CDP `Fetch.enable` patterns。
+///
+/// 请求侧的 `*` 本来就在；响应侧要额外挂 pattern，**且必须按 URL 收窄**：
+/// 挂一个 `*` 的 Response pattern 等于让每个响应都停下来问一句，代价全在
+/// 用户身上（while 一条响应侧规则都没有时，白名单那几条照旧）。
+pub fn bp_fetch_patterns(profile_id: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for r in bp_rules_of(profile_id) {
+        if !r.enabled || r.stage != "response" {
+            continue;
+        }
+        let pattern = match r.url.trim() {
+            "" => "*".to_string(),
+            // CDP 的 `urlPattern` 是不带 `*` 就要求**完全相等**，而我们的规则
+            // 语义是不带 `*` 按子串匹配。两者差得很远，所以这里补成 `*x*`；
+            // 带 `*` 的照原样交给 CDP（它自己的首尾锚定和我们一致）。
+            p if p.contains('*') => p.to_string(),
+            p => format!("*{p}*"),
+        };
+        if seen.insert(pattern.clone()) {
+            out.push(json!({ "urlPattern": pattern, "requestStage": "Response" }));
+        }
+    }
+    out
+}
+
+/// Does this record satisfy the rule's method / resourceType / status / URL
+/// conditions? Kept in one place so 试匹配 and 真实拦截 不会各说各话。
+fn bp_rule_matches(r: &BreakpointRule, url: &str, method: &str, rt: &str, status: Option<u16>) -> bool {
+    if !r.method.trim().is_empty() && !method.eq_ignore_ascii_case(r.method.trim()) {
         return false;
     }
-    match cfg.url.trim() {
+    if !r.resource_types.is_empty() && !r.resource_types.iter().any(|x| x.eq_ignore_ascii_case(rt)) {
+        return false;
+    }
+    let st = r.status.trim();
+    // `failed = false`：响应侧暂停意味着请求**拿到了**响应，CDP 层面的
+    // net::ERR_* 不会出现在这里，所以 `status:error` 在这里等价于 >=400。
+    if !st.is_empty() && !crate::packet_capture::status_matches(status, false, st) {
+        return false;
+    }
+    match r.url.trim() {
         "" | "*" => true,
         pattern => url_match(pattern, url),
     }
+}
+
+/// First rule (insertion order wins) that matches and still has budget left.
+fn match_breakpoint(
+    profile_id: &str,
+    url: &str,
+    method: &str,
+    rt: &str,
+    status: Option<u16>,
+    stage: &str,
+) -> Option<BreakpointRule> {
+    let hits = STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .bp_hits
+        .get(profile_id)
+        .cloned()
+        .unwrap_or_default();
+    bp_rules_of(profile_id).into_iter().find(|r| {
+        r.enabled
+            && r.stage == stage
+            && bp_rule_matches(r, url, method, rt, status)
+            && !(r.hits_limit > 0 && hits.get(&r.id).copied().unwrap_or(0) >= r.hits_limit as u64)
+    })
+}
+
+fn bump_bp_hit(profile_id: &str, rule_id: &str) -> u64 {
+    let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let n = st
+        .bp_hits
+        .entry(profile_id.to_string())
+        .or_default()
+        .entry(rule_id.to_string())
+        .or_insert(0);
+    *n += 1;
+    *n
+}
+
+/// 试匹配：拿一条「假想请求」跑一遍规则表，回答「会不会停、停在哪条」。
+/// 不计数、不改状态 —— 它就是个干跑。
+pub fn bp_test(
+    profile_id: &str,
+    url: &str,
+    method: &str,
+    resource_type: &str,
+    status: Option<u16>,
+) -> Result<Value> {
+    if url.trim().is_empty() {
+        return Err(anyhow!("url must not be empty"));
+    }
+    let stage = if status.is_some() { "response" } else { "request" };
+    let hit = match_breakpoint(profile_id, url, method, resource_type, status, stage);
+    Ok(json!({
+        "profile_id": profile_id,
+        "url": url,
+        "method": method,
+        "resource_type": resource_type,
+        "status": status,
+        "stage": stage,
+        "matched": hit.as_ref().map(|r| json!({
+            "rule_id": r.id,
+            "rule_name": r.name,
+            "stage": r.stage,
+        })),
+    }))
 }
 
 /// Requests currently parked for a verdict, oldest first.
@@ -619,15 +924,18 @@ pub fn list_holds(profile_id: &str) -> Value {
     json!({ "profile_id": profile_id, "count": holds.len(), "holds": holds })
 }
 
-fn park_hold(
-    profile_id: &str,
+/// 造一条待决记录。请求侧 / 响应侧只差几个字段，共用一份去重 + 上限逻辑。
+#[allow(clippy::too_many_arguments)]
+fn make_hold(
     key: &str,
     request_id: &str,
     session: &str,
+    rule: &BreakpointRule,
+    stage: &str,
     req: &Value,
     params: &Value,
-) {
-    let hold = BreakpointHold {
+) -> BreakpointHold {
+    BreakpointHold {
         key: key.to_string(),
         request_id: request_id.to_string(),
         session: session.to_string(),
@@ -635,18 +943,34 @@ fn park_hold(
         method: req.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_string(),
         resource_type: params.get("resourceType").and_then(|v| v.as_str()).map(str::to_string),
         headers: req.get("headers").cloned().unwrap_or(json!({})),
+        status: params
+            .get("responseStatusCode")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u16),
+        response_headers: params.get("responseHeaders").cloned().unwrap_or(Value::Null),
         post_data: req
             .pointer("/postData/text")
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        rule_id: rule.id.clone(),
+        rule_name: if rule.name.trim().is_empty() {
+            rule.id.chars().take(8).collect()
+        } else {
+            rule.name.clone()
+        },
+        stage: stage.to_string(),
         held_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    };
+    }
+}
+
+fn park_hold(profile_id: &str, hold: BreakpointHold) {
+    let key = hold.key.clone();
     // Duplicate pause events for the same request are ignored, and the queue
     // is bounded: a runaway page must not pin unbounded memory while parked.
     let evicted: Option<String> = {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         let list = st.holds.entry(profile_id.to_string()).or_default();
-        if list.iter().any(|h| h.key == hold.key) {
+        if list.iter().any(|h| h.key == key) {
             return;
         }
         let mut evicted = None;
@@ -671,6 +995,54 @@ fn park_hold(
     }
 }
 
+/// 请求侧命中检查。命中则记一次 hit 并把记录塞进待决队列，返回 true
+/// （调用方必须**不**再对这次暂停发任何 CDP 命令 —— 暂停就这样挂着）。
+pub fn park_request_breakpoint(
+    profile_id: &str,
+    key: &str,
+    request_id: &str,
+    session: &str,
+    url: &str,
+    method: &str,
+    resource_type: &str,
+    req: &Value,
+    params: &Value,
+) -> bool {
+    let Some(rule) = match_breakpoint(profile_id, url, method, resource_type, None, "request") else {
+        return false;
+    };
+    bump_bp_hit(profile_id, &rule.id);
+    park_hold(
+        profile_id,
+        make_hold(key, request_id, session, &rule, "request", req, params),
+    );
+    true
+}
+
+/// 响应侧命中检查。语义同上，但条件是响应状态码。
+pub fn park_response_breakpoint(
+    profile_id: &str,
+    key: &str,
+    request_id: &str,
+    session: &str,
+    url: &str,
+    method: &str,
+    resource_type: &str,
+    status: Option<u16>,
+    req: &Value,
+    params: &Value,
+) -> bool {
+    let Some(rule) = match_breakpoint(profile_id, url, method, resource_type, status, "response") else {
+        return false;
+    };
+    bump_bp_hit(profile_id, &rule.id);
+    park_hold(
+        profile_id,
+        make_hold(key, request_id, session, &rule, "response", req, params),
+    );
+    true
+}
+
 fn remove_hold(profile_id: &str, key: &str) {
     let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(list) = st.holds.get_mut(profile_id) {
@@ -679,6 +1051,17 @@ fn remove_hold(profile_id: &str, key: &str) {
             st.holds.remove(profile_id);
         }
     }
+}
+
+fn hold_stage(profile_id: &str, key: &str) -> Option<String> {
+    STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .holds
+        .get(profile_id)?
+        .iter()
+        .find(|h| h.key == key)
+        .map(|h| h.stage.clone())
 }
 
 fn queue_bp_command(profile_id: &str, cmd: BpCommand) -> usize {
@@ -693,7 +1076,9 @@ fn drain_bp_commands(profile_id: &str) -> Vec<BpCommand> {
     st.bp_commands.remove(profile_id).unwrap_or_default()
 }
 
-/// Release a parked request, optionally with edits applied on the way out.
+/// Release a parked **请求侧** hold, optionally with edits applied on the way
+/// out. 响应侧的记录请走 `bp_continue_response` / `bp_fulfill` —— 它只能改
+/// 状态码和响应头，改 URL / 请求体对它没有意义。
 pub fn bp_continue(
     profile_id: &str,
     key: &str,
@@ -705,7 +1090,57 @@ pub fn bp_continue(
     if key.trim().is_empty() {
         return Err(anyhow!("hold key must not be empty"));
     }
+    if hold_stage(profile_id, key).as_deref() == Some("response") {
+        return bp_continue_response(profile_id, key, None, headers);
+    }
     let n = queue_bp_command(profile_id, BpCommand::Continue { key: key.to_string(), url, method, headers, post_data });
+    Ok(json!({ "ok": true, "queued": n }))
+}
+
+/// 响应侧放行：只能改状态码 + 响应头（Chromium 152 起 continueResponse 不收 body）。
+pub fn bp_continue_response(
+    profile_id: &str,
+    key: &str,
+    status: Option<u16>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+) -> Result<Value> {
+    if key.trim().is_empty() {
+        return Err(anyhow!("hold key must not be empty"));
+    }
+    let n = queue_bp_command(
+        profile_id,
+        BpCommand::ContinueResponse {
+            key: key.to_string(),
+            status,
+            headers,
+        },
+    );
+    Ok(json!({ "ok": true, "queued": n }))
+}
+
+/// 响应侧整体伪造：不发真实请求，直接编一个响应（状态码 / 头 / body）。
+/// 这是响应侧唯一能改 body 的路子 —— 改不动就换掉整个响应。
+pub fn bp_fulfill(
+    profile_id: &str,
+    key: &str,
+    status: Option<u16>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+    body: String,
+    mime: Option<String>,
+) -> Result<Value> {
+    if key.trim().is_empty() {
+        return Err(anyhow!("hold key must not be empty"));
+    }
+    let n = queue_bp_command(
+        profile_id,
+        BpCommand::Fulfill {
+            key: key.to_string(),
+            status: status.unwrap_or(200),
+            headers: headers.unwrap_or_default(),
+            body,
+            mime,
+        },
+    );
     Ok(json!({ "ok": true, "queued": n }))
 }
 
@@ -724,22 +1159,39 @@ pub fn bp_fail(profile_id: &str, key: &str, reason: Option<String>) -> Result<Va
     Ok(json!({ "ok": true, "queued": n }))
 }
 
-/// Release every parked request of the profile unchanged.
+/// Release every parked request of the profile unchanged（按各自的方向选命令）。
 pub fn bp_continue_all(profile_id: &str) -> Result<Value> {
-    let keys: Vec<String> = STATE
+    let holds: Vec<BreakpointHold> = STATE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .holds
         .get(profile_id)
         .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|h| h.key)
-        .collect();
-    for key in &keys {
-        queue_bp_command(profile_id, BpCommand::Continue { key: key.clone(), url: None, method: None, headers: None, post_data: None });
+        .unwrap_or_default();
+    for h in &holds {
+        if h.stage == "response" {
+            queue_bp_command(
+                profile_id,
+                BpCommand::ContinueResponse {
+                    key: h.key.clone(),
+                    status: None,
+                    headers: None,
+                },
+            );
+        } else {
+            queue_bp_command(
+                profile_id,
+                BpCommand::Continue {
+                    key: h.key.clone(),
+                    url: None,
+                    method: None,
+                    headers: None,
+                    post_data: None,
+                },
+            );
+        }
     }
-    Ok(json!({ "ok": true, "released": keys.len() }))
+    Ok(json!({ "ok": true, "released": holds.len() }))
 }
 
 // ======================= rule sets (可复用规则组) =======================
@@ -1068,6 +1520,10 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
     let mut delay_seq: u64 = 0;
     // Poll cadence for interactive-breakpoint verdicts queued by the UI.
     let mut bp_tick = tokio::time::interval(Duration::from_millis(250));
+    // 上次生效的断点规则表版本号。对不上就重发 `Fetch.enable` —— 响应侧断点
+    // 需要 Response-stage pattern，而 pattern 只能在 enable 时给。
+    // 初值取当前版本：worker 起来时 attach 那一刻已经按当前规则表 enable 过了。
+    let mut applied_bp_gen: u64 = bp_gen_of(profile_id);
 
     loop {
         let next_due = delayed.keys().next().map(|(t, _)| *t);
@@ -1104,15 +1560,45 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
             // 句柄，理论上可以不经过这里；但本批只换实现、不改机制，判决仍然
             // 走队列 + tick 串行执行 —— 改动那部分单独一批做，免得风险叠加。
             _ = bp_tick.tick() => {
+                // 断点规则表变了 → 重发 Fetch.enable。**不重启 worker**：重启会
+                // 掐掉 CDP 连接，正停在断点上的请求会被一起带走。
+                let gen = bp_gen_of(profile_id);
+                if gen != applied_bp_gen {
+                    applied_bp_gen = gen;
+                    let mut patterns = vec![json!({ "urlPattern": "*", "requestStage": "Request" })];
+                    for prefix in crate::public_cache::WHITELIST_PREFIXES {
+                        patterns.push(json!({ "urlPattern": format!("{prefix}*"), "requestStage": "Response" }));
+                    }
+                    patterns.extend(bp_fetch_patterns(profile_id));
+                    for s in sessions.iter() {
+                        if let Err(e) = worker
+                            .call_on(Some(s), "Fetch.enable", json!({ "patterns": patterns }))
+                            .await
+                        {
+                            eprintln!("[net-intercept] worker {profile_id}: re-Fetch.enable {s}: {e}");
+                        }
+                    }
+                }
                 for cmd in drain_bp_commands(profile_id) {
                     let (key, session, request_id) = match &cmd {
-                        BpCommand::Continue { key, .. } | BpCommand::Fail { key, .. } => {
+                        BpCommand::Continue { key, .. }
+                        | BpCommand::ContinueResponse { key, .. }
+                        | BpCommand::Fulfill { key, .. }
+                        | BpCommand::Fail { key, .. } => {
                             let mut it = key.splitn(2, "::");
                             let s = it.next().unwrap_or("").to_string();
                             let r = it.next().unwrap_or("").to_string();
                             (key.clone(), s, r)
                         }
                     };
+                    // 响应侧的原始状态码/响应头在 park 时抄进了 hold，tick 手上
+                    // 已经没有那份 requestPaused 事件了，所以先取出来再用。
+                    let hold = STATE
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .holds
+                        .get(profile_id)
+                        .and_then(|l| l.iter().find(|h| h.key == key).cloned());
                     remove_hold(profile_id, &key);
                     worker.session = session;
                     match cmd {
@@ -1131,6 +1617,22 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                                 params_cont["postData"] = json!(pd);
                             }
                             let _ = worker.call("Fetch.continueRequest", params_cont).await;
+                        }
+                        BpCommand::ContinueResponse { status, headers, .. } => {
+                            bp_continue_response_call(&mut worker, &request_id, hold.as_ref(), status, headers.as_ref())
+                                .await;
+                        }
+                        BpCommand::Fulfill { status, headers, body, mime, .. } => {
+                            bp_fulfill_call(
+                                &mut worker,
+                                &request_id,
+                                hold.as_ref(),
+                                status,
+                                &headers,
+                                &body,
+                                mime.as_deref(),
+                            )
+                            .await;
                         }
                         BpCommand::Fail { reason, .. } => {
                             let _ = worker
@@ -1170,6 +1672,8 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                                 "requestStage": "Response",
                             }));
                         }
+                        // 响应侧断点也要 Response-stage pattern，且按规则 URL 收窄。
+                        patterns.extend(bp_fetch_patterns(profile_id));
                         if let Err(e) = worker
                             .call_on(Some(session), "Fetch.enable", json!({ "patterns": patterns }))
                             .await
@@ -1372,6 +1876,24 @@ async fn handle_paused(
 
     // ---- Response stage: rewrite a real response that we queued upstream ----
     if is_response_stage {
+        // 0.4) 响应侧断点优先于一切响应改写：人要看，规则让路。命中就停在这儿，
+        // 不碰 pending_resp / pending_cache —— 等判决（放行 / 改状态码与响应头 /
+        // 伪造 / 失败）到了再走对应的 CDP 调用。
+        let r_url = params.pointer("/request/url").and_then(|v| v.as_str()).unwrap_or("");
+        let r_method = params.pointer("/request/method").and_then(|v| v.as_str()).unwrap_or("GET");
+        let r_rt = params.get("resourceType").and_then(|v| v.as_str()).unwrap_or("");
+        let r_status = params
+            .get("responseStatusCode")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u16);
+        let req_obj = params.get("request").cloned().unwrap_or(json!({}));
+        if !r_url.is_empty()
+            && park_response_breakpoint(
+                &w.profile_id, &key, &request_id, &session, r_url, r_method, r_rt, r_status, &req_obj, params,
+            )
+        {
+            return;
+        }
         if let Some(plan) = pending_resp.remove(&key) {
             apply_response_plan(w, &request_id, &plan, &params).await;
         } else if pending_cache.remove(&key) {
@@ -1450,11 +1972,21 @@ async fn handle_paused(
         }
     }
 
-    // 0.6) Interactive breakpoint: park for the UI. A breakpoint is a human
-    // decision, so it outranks rules; the pause stays open (the page waits)
-    // until the verdict arrives via the worker's command tick.
-    if breakpoint_hits(&w.profile_id, url, method) {
-        park_hold(&w.profile_id, &key, &request_id, &session, req, params);
+    // 0.6) Interactive breakpoint (请求侧): park for the UI. A breakpoint is a
+    // human decision, so it outranks rules; the pause stays open (the page
+    // waits) until the verdict arrives via the worker's command tick.
+    let rt = params.get("resourceType").and_then(|v| v.as_str()).unwrap_or("");
+    if park_request_breakpoint(
+        &w.profile_id,
+        &key,
+        &request_id,
+        &session,
+        url,
+        method,
+        rt,
+        req,
+        params,
+    ) {
         return;
     }
 
@@ -1928,8 +2460,88 @@ async fn apply_response_plan(
         .await;
 }
 
-fn replace_header(headers: &mut Vec<Value>, name: &str, value: &str) {
-    headers.retain(|h| {
+/// 响应侧放行。Chromium 只接受「状态码 + 响应头」成对覆盖，而且**没有 body
+/// 覆盖**（152 起），所以「只改状态码」也得把原始响应头一起带上。
+/// `hold` 为 None 说明记录已经被清掉了 —— 那就原样放行，别把页面挂死。
+async fn bp_continue_response_call(
+    w: &mut Ctx,
+    request_id: &str,
+    hold: Option<&BreakpointHold>,
+    status: Option<u16>,
+    edits: Option<&std::collections::BTreeMap<String, String>>,
+) {
+    if status.is_none() && edits.is_none() {
+        let _ = w
+            .call("Fetch.continueResponse", json!({ "requestId": request_id }))
+            .await;
+        return;
+    }
+    let mut headers: Vec<Value> = hold
+        .map(|h| h.response_headers.clone())
+        .filter(|v| v.is_array())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    if let Some(edits) = edits {
+        for (k, v) in edits {
+            replace_header(&mut headers, k, v);
+        }
+    }
+    let code = status.or_else(|| hold.and_then(|h| h.status)).unwrap_or(200);
+    let _ = w
+        .call(
+            "Fetch.continueResponse",
+            json!({
+                "requestId": request_id,
+                "responseCode": code,
+                "responseHeaders": headers,
+            }),
+        )
+        .await;
+}
+
+/// 响应侧伪造：一个字节都不去真实服务端要，直接给 Chromium 一份完整响应。
+/// 这是**响应侧唯一能改 body 的路子** —— 改不动就整个换掉。
+async fn bp_fulfill_call(
+    w: &mut Ctx,
+    request_id: &str,
+    hold: Option<&BreakpointHold>,
+    status: u16,
+    headers: &std::collections::BTreeMap<String, String>,
+    body: &str,
+    mime: Option<&str>,
+) {
+    let mut hs: Vec<Value> = hold
+        .map(|h| h.response_headers.clone())
+        .filter(|v| v.is_array())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    for (k, v) in headers {
+        replace_header(&mut hs, k, v);
+    }
+    let ct = mime.map(str::to_string).unwrap_or_else(|| {
+        let s = body.trim_start();
+        if s.starts_with('{') || s.starts_with('[') {
+            "application/json; charset=utf-8".to_string()
+        } else {
+            "text/plain; charset=utf-8".to_string()
+        }
+    });
+    replace_header(&mut hs, "Content-Type", &ct);
+    let body_b64 = base64::engine::general_purpose::STANDARD.encode(body.as_bytes());
+    let _ = w
+        .call(
+            "Fetch.fulfillRequest",
+            json!({
+                "requestId": request_id,
+                "responseCode": status,
+                "responseHeaders": hs,
+                "body": body_b64,
+            }),
+        )
+        .await;
+}
+
+fn replace_header(headers: &mut Vec<Value>, name: &str, value: &str) {    headers.retain(|h| {
         !h.get("name")
             .and_then(|n| n.as_str())
             .map(|n| n.eq_ignore_ascii_case(name))
