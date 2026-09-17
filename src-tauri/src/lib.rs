@@ -2809,25 +2809,64 @@ fn test_case_report(case_id: String, matrix: Option<Value>) -> Result<Value, Str
 
 // ---- interactive breakpoints ----
 
-/// Current breakpoint config + parked requests (REST GET /profiles/:id/breakpoint).
+/// 断点规则（带命中数）+ 待决请求（REST GET /profiles/:id/breakpoint）。
 #[tauri::command]
 fn breakpoint_get(profile_id: String) -> Result<Value, String> {
-    let cfg = crate::fetch_intercept::breakpoint_of(&profile_id);
+    let rules = crate::fetch_intercept::list_breakpoint_rules(&profile_id);
     let holds = crate::fetch_intercept::list_holds(&profile_id);
     Ok(json!({
         "profile_id": profile_id,
-        "breakpoint": cfg,
+        "rules": rules["rules"],
         "holds": holds["holds"],
         "count": holds["count"],
     }))
 }
 
-/// Enable/disable the interactive breakpoint (REST PUT /profiles/:id/breakpoint).
+/// 整表替换断点规则（REST PUT /profiles/:id/breakpoint）。
 #[tauri::command]
-fn breakpoint_set(profile_id: String, config: Value) -> Result<Value, String> {
-    let cfg: crate::fetch_intercept::BreakpointConfig =
-        serde_json::from_value(config).map_err(|e| format!("invalid breakpoint config: {e}"))?;
-    crate::fetch_intercept::set_breakpoint(&profile_id, cfg).map_err(|e| e.to_string())
+fn breakpoint_set_rules(profile_id: String, rules: Value) -> Result<Value, String> {
+    let rules: Vec<crate::fetch_intercept::BreakpointRule> =
+        serde_json::from_value(rules).map_err(|e| format!("invalid breakpoint rules: {e}"))?;
+    crate::fetch_intercept::set_breakpoint_rules(&profile_id, rules).map_err(|e| e.to_string())
+}
+
+/// 新增 / 替换一条断点规则（REST POST /profiles/:id/breakpoint/rules）。
+#[tauri::command]
+fn breakpoint_upsert_rule(profile_id: String, rule: Value) -> Result<Value, String> {
+    let rule: crate::fetch_intercept::BreakpointRule =
+        serde_json::from_value(rule).map_err(|e| format!("invalid breakpoint rule: {e}"))?;
+    crate::fetch_intercept::upsert_breakpoint_rule(&profile_id, rule).map_err(|e| e.to_string())
+}
+
+/// 删除一条断点规则（REST DELETE /profiles/:id/breakpoint/rules/:rule_id）。
+#[tauri::command]
+fn breakpoint_delete_rule(profile_id: String, rule_id: String) -> Result<Value, String> {
+    crate::fetch_intercept::delete_breakpoint_rule(&profile_id, &rule_id).map_err(|e| e.to_string())
+}
+
+/// 清零命中计数（REST POST /profiles/:id/breakpoint/reset-hits）。
+#[tauri::command]
+fn breakpoint_reset_hits(profile_id: String, rule_id: Option<String>) -> Result<Value, String> {
+    crate::fetch_intercept::reset_breakpoint_hits(&profile_id, rule_id).map_err(|e| e.to_string())
+}
+
+/// 试匹配：干跑一次规则表（REST POST /profiles/:id/breakpoint/test）。
+#[tauri::command]
+fn breakpoint_test(
+    profile_id: String,
+    url: String,
+    method: Option<String>,
+    resource_type: Option<String>,
+    status: Option<u16>,
+) -> Result<Value, String> {
+    crate::fetch_intercept::bp_test(
+        &profile_id,
+        &url,
+        method.as_deref().unwrap_or("GET"),
+        resource_type.as_deref().unwrap_or(""),
+        status,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Release a parked request, optionally with edits (REST POST .../continue).
@@ -2841,6 +2880,32 @@ fn breakpoint_continue(
     post_data: Option<String>,
 ) -> Result<Value, String> {
     crate::fetch_intercept::bp_continue(&profile_id, &key, url, method, headers, post_data)
+        .map_err(|e| e.to_string())
+}
+
+/// 响应侧放行（只能改状态码 + 响应头）(REST POST .../continue-response)。
+#[tauri::command]
+fn breakpoint_continue_response(
+    profile_id: String,
+    key: String,
+    status: Option<u16>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+) -> Result<Value, String> {
+    crate::fetch_intercept::bp_continue_response(&profile_id, &key, status, headers)
+        .map_err(|e| e.to_string())
+}
+
+/// 响应侧整体伪造 (REST POST .../fulfill)。
+#[tauri::command]
+fn breakpoint_fulfill(
+    profile_id: String,
+    key: String,
+    status: Option<u16>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+    body: String,
+    mime: Option<String>,
+) -> Result<Value, String> {
+    crate::fetch_intercept::bp_fulfill(&profile_id, &key, status, headers, body, mime)
         .map_err(|e| e.to_string())
 }
 
@@ -3041,6 +3106,47 @@ fn packet_export_har_to_file(profile_id: String, path: String) -> Result<usize, 
     }
     std::fs::write(p, text.as_bytes()).map_err(|e| format!("write {path}: {e}"))?;
     Ok(text.len())
+}
+
+/// 多格式导出（har / jsonl / csv / urls），按口径（全部 / 当前筛选 / 仅选中）
+/// 流式写到用户选定的路径。REST 走 `POST /profiles/:id/packets/export`。
+///
+/// 为什么不是「每格式一个命令」：真正会出错的是口径、脱敏、体量这三件事，
+/// 所以它们是参数；格式只是最后那个 `match`。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn packet_export(
+    profile_id: String,
+    path: String,
+    format: String,
+    scope: String,
+    query: Option<Value>,
+    ids: Option<Vec<String>>,
+    bodies: Option<bool>,
+    redact: Option<bool>,
+    dedupe: Option<bool>,
+) -> Result<Value, String> {
+    let q: Option<crate::packet_capture::PacketQuery> = match query {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v).map_err(|e| format!("invalid query: {e}"))?)
+        }
+        _ => None,
+    };
+    let opts = crate::packet_capture::ExportOptions {
+        bodies: bodies.unwrap_or(true),
+        redact: redact.unwrap_or(true),
+        dedupe: dedupe.unwrap_or(false),
+    };
+    crate::packet_capture::export_to_file(
+        &profile_id,
+        &path,
+        &format,
+        &scope,
+        q.as_ref(),
+        ids.as_deref(),
+        &opts,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Generic UTF-8 text file write for frontend exports (accounts CSV/JSON,
@@ -4029,8 +4135,14 @@ pub fn run() {
             test_case_run_matrix,
             test_case_report,
             breakpoint_get,
-            breakpoint_set,
+            breakpoint_set_rules,
+            breakpoint_upsert_rule,
+            breakpoint_delete_rule,
+            breakpoint_reset_hits,
+            breakpoint_test,
             breakpoint_continue,
+            breakpoint_continue_response,
+            breakpoint_fulfill,
             breakpoint_fail,
             breakpoint_continue_all,
             packet_import_har,
@@ -4055,6 +4167,7 @@ pub fn run() {
             packet_analyze,
             packet_export_har,
             packet_export_har_to_file,
+            packet_export,
             write_text_file,
             replay_list,
             replay_get,

@@ -2271,24 +2271,115 @@ async fn clear_frames_ep(Path(id): Path<String>) -> ApiResult {
 
 // ---- interactive breakpoints (断点) ----
 
-/// GET /profiles/:id/breakpoint — config + parked requests, oldest first.
+/// GET /profiles/:id/breakpoint — rules（带命中数）+ parked requests, oldest first.
 async fn get_breakpoint_ep(Path(id): Path<String>) -> ApiResult {
     let holds = crate::fetch_intercept::list_holds(&id);
     Ok(Json(json!({
         "profile_id": id,
-        "breakpoint": crate::fetch_intercept::breakpoint_of(&id),
+        "rules": crate::fetch_intercept::list_breakpoint_rules(&id)["rules"],
         "count": holds["count"],
         "holds": holds["holds"],
     })))
 }
 
-/// PUT /profiles/:id/breakpoint — enable/disable. Disabling never strands
-/// parked requests: they stay listed until released.
+/// PUT /profiles/:id/breakpoint — 整表替换规则。停用/删除规则不会动已停住的
+/// 请求：把它们丢掉等于让页面永挂。
 async fn set_breakpoint_ep(
     Path(id): Path<String>,
-    Json(cfg): Json<crate::fetch_intercept::BreakpointConfig>,
+    Json(rules): Json<Vec<crate::fetch_intercept::BreakpointRule>>,
 ) -> ApiResult {
-    let out = crate::fetch_intercept::set_breakpoint(&id, cfg)
+    let out = crate::fetch_intercept::set_breakpoint_rules(&id, rules)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct BpRuleBody {
+    rule: crate::fetch_intercept::BreakpointRule,
+}
+
+/// POST /profiles/:id/breakpoint/rules — 新增或替换一条规则。
+async fn upsert_bp_rule_ep(
+    Path(id): Path<String>,
+    Json(body): Json<BpRuleBody>,
+) -> ApiResult {
+    let out = crate::fetch_intercept::upsert_breakpoint_rule(&id, body.rule)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// DELETE /profiles/:id/breakpoint/rules/:rule_id
+async fn delete_bp_rule_ep(Path((id, rule_id)): Path<(String, String)>) -> ApiResult {
+    let out = crate::fetch_intercept::delete_breakpoint_rule(&id, &rule_id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct BpResetBody {
+    rule_id: Option<String>,
+}
+
+/// POST /profiles/:id/breakpoint/reset-hits — 清零命中计数（单条或全部）。
+async fn bp_reset_hits_ep(Path(id): Path<String>, body: Option<Json<BpResetBody>>) -> ApiResult {
+    let rule_id = body.and_then(|b| b.0.rule_id);
+    let out = crate::fetch_intercept::reset_breakpoint_hits(&id, rule_id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct BpTestBody {
+    url: String,
+    method: Option<String>,
+    resource_type: Option<String>,
+    status: Option<u16>,
+}
+
+/// POST /profiles/:id/breakpoint/test — 干跑一次匹配，回答「会不会停、停在哪条」。
+async fn bp_test_ep(Path(id): Path<String>, Json(body): Json<BpTestBody>) -> ApiResult {
+    let out = crate::fetch_intercept::bp_test(
+        &id,
+        &body.url,
+        body.method.as_deref().unwrap_or("GET"),
+        body.resource_type.as_deref().unwrap_or(""),
+        body.status,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct BpContinueResponseBody {
+    status: Option<u16>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// POST /profiles/:id/breakpoint/holds/:key/continue-response — 响应侧放行
+/// （只能改状态码 + 响应头）。
+async fn bp_continue_response_ep(
+    Path((id, key)): Path<(String, String)>,
+    Json(body): Json<BpContinueResponseBody>,
+) -> ApiResult {
+    let out = crate::fetch_intercept::bp_continue_response(&id, &key, body.status, body.headers)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct BpFulfillBody {
+    status: Option<u16>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+    body: String,
+    mime: Option<String>,
+}
+
+/// POST /profiles/:id/breakpoint/holds/:key/fulfill — 响应侧伪造整体响应。
+async fn bp_fulfill_ep(
+    Path((id, key)): Path<(String, String)>,
+    Json(body): Json<BpFulfillBody>,
+) -> ApiResult {
+    let out = crate::fetch_intercept::bp_fulfill(&id, &key, body.status, body.headers, body.body, body.mime)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(out))
 }
@@ -2741,6 +2832,46 @@ async fn export_packets_har_ep(Path(id): Path<String>) -> ApiResult {
     let har = crate::packet_capture::export_har(&id)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(har))
+}
+
+#[derive(Deserialize)]
+struct PacketExportBody {
+    path: String,
+    format: String,
+    #[serde(default = "default_scope_all")]
+    scope: String,
+    query: Option<crate::packet_capture::PacketQuery>,
+    ids: Option<Vec<String>>,
+    #[serde(default)]
+    bodies: Option<bool>,
+    #[serde(default)]
+    redact: Option<bool>,
+    #[serde(default)]
+    dedupe: Option<bool>,
+}
+
+fn default_scope_all() -> String {
+    "all".to_string()
+}
+
+/// POST /profiles/:id/packets/export — 多格式导出到文件（har / jsonl / csv / urls）。
+async fn export_packets_ep(Path(id): Path<String>, Json(body): Json<PacketExportBody>) -> ApiResult {
+    let opts = crate::packet_capture::ExportOptions {
+        bodies: body.bodies.unwrap_or(true),
+        redact: body.redact.unwrap_or(true),
+        dedupe: body.dedupe.unwrap_or(false),
+    };
+    let out = crate::packet_capture::export_to_file(
+        &id,
+        &body.path,
+        &body.format,
+        &body.scope,
+        body.query.as_ref(),
+        body.ids.as_deref(),
+        &opts,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
 }
 
 // ---- live packet stream (websocket) ----
@@ -3972,6 +4103,7 @@ fn api_router() -> Router {
         .route("/profiles/:id/packets/capture", post(set_packet_capture_ep))
         .route("/profiles/:id/packets/analyze", post(packet_analyze_ep))
         .route("/profiles/:id/packets/export.har", get(export_packets_har_ep))
+        .route("/profiles/:id/packets/export", post(export_packets_ep))
         .route("/profiles/:id/packets/:pid", get(get_packet_ep))
         .route("/profiles/:id/packets/:pid/decoded", get(decode_packet_ep))
         .route("/profiles/:id/ws-frames", get(list_frames_ep).delete(clear_frames_ep))
@@ -3979,6 +4111,13 @@ fn api_router() -> Router {
             "/profiles/:id/breakpoint",
             get(get_breakpoint_ep).put(set_breakpoint_ep),
         )
+        .route("/profiles/:id/breakpoint/rules", post(upsert_bp_rule_ep))
+        .route(
+            "/profiles/:id/breakpoint/rules/:rule_id",
+            delete(delete_bp_rule_ep),
+        )
+        .route("/profiles/:id/breakpoint/reset-hits", post(bp_reset_hits_ep))
+        .route("/profiles/:id/breakpoint/test", post(bp_test_ep))
         .route("/profiles/:id/breakpoint/holds", get(list_holds_ep))
         .route(
             "/profiles/:id/breakpoint/holds/continue-all",
@@ -3987,6 +4126,14 @@ fn api_router() -> Router {
         .route(
             "/profiles/:id/breakpoint/holds/:key/continue",
             post(bp_continue_ep),
+        )
+        .route(
+            "/profiles/:id/breakpoint/holds/:key/continue-response",
+            post(bp_continue_response_ep),
+        )
+        .route(
+            "/profiles/:id/breakpoint/holds/:key/fulfill",
+            post(bp_fulfill_ep),
         )
         .route("/profiles/:id/breakpoint/holds/:key/fail", post(bp_fail_ep))
         .route("/profiles/:id/packets/import-har", post(import_har_ep))

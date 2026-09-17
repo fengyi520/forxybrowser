@@ -632,6 +632,32 @@ server.tool(
 );
 
 server.tool(
+  "export_packets",
+  "Write captured packets to a file on the machine, in one of four formats: har (universal exchange), jsonl (one full record per line — reloadable via load_persisted_packets), csv (method/status/host/URL/size/duration rows), or urls (plain URL list). scope selects what goes in: \"all\" (whole buffer), \"filtered\" (only rows matching the PacketQuery you pass — evaluated over the full buffer, not just the loaded page), or \"selected\" (the explicit ids you list). Written streaming on the Rust side, so a huge buffer will not blow up memory. Redaction and body inclusion are per-call; HAR is always redacted because it is a sharing format. Returns the path, row count and byte size. Use export_packets_har instead when you just want the HAR back inline.",
+  {
+    profile_id: z.string(),
+    path: z.string().describe("absolute destination file path, e.g. E:\\\\forxybrowser\\\\temp\\\\run.jsonl"),
+    format: z.enum(["har", "jsonl", "csv", "urls"]),
+    scope: z.enum(["all", "filtered", "selected"]).default("all"),
+    query: z
+      .record(z.string(), z.any())
+      .optional()
+      .describe('PacketQuery for scope="filtered" (same fields the list endpoint takes, e.g. {text, method, status, domain, min_size})'),
+    ids: z.array(z.string()).optional().describe('packet ids for scope="selected"'),
+    bodies: z.boolean().optional().describe("include request/response bodies (default true)"),
+    redact: z.boolean().optional().describe("mask credentials (default true; HAR ignores this and always redacts)"),
+    dedupe: z.boolean().optional().describe("urls format only: collapse repeated URLs (default false)"),
+  },
+  async ({ profile_id, path, format, scope, query, ids, bodies, redact, dedupe }) =>
+    text(
+      await api(`/profiles/${profile_id}/packets/export`, {
+        method: "POST",
+        body: { path, format, scope, query, ids, bodies, redact, dedupe },
+      }),
+    ),
+);
+
+server.tool(
   "set_packet_capture",
   "Configure the profile's read-only packet capture. Accepts a partial object: { enabled, body_capture, max_body_bytes, persist, filter_urls, capture_types, skip_data, redact_sensitive, buffer_size }. enabled=false stops the worker; body_capture=false skips response-body fetching; persist=true appends each finished request to <data_root>/packets/<profile_id>.jsonl; filter_urls are globs (empty = capture all); redact_sensitive=true (default) masks Cookie/Authorization/Set-Cookie/token header values to first4****last4. Returns the fresh capture status.",
   { profile_id: z.string(), config: z.record(z.string(), z.any()) },
@@ -706,44 +732,150 @@ server.tool(
 // A breakpoint parks matching requests at the Fetch pause until a verdict is
 // issued — the human-in-the-loop counterpart to rules. The browser waits, so
 // resolve holds promptly.
+//
+// Each profile owns an ORDERED LIST of rules (first match wins). A rule is:
+//   { id, name, enabled, url, method, resource_types, status, stage, hits_limit }
+// `url` is a glob where empty / "*" = everything; `resource_types` is a CDP
+// resourceType allow-list ("XHR" / "Fetch" / "Document"…); `status` only means
+// something for stage="response"; `hits_limit` auto-disables the rule once it
+// has parked that many requests (0 = unlimited).
+//
+// `stage` decides what you may edit on release:
+//   "request"  — before it goes out: url / method / headers / post_data
+//   "response" — after it comes back: status code + response headers ONLY.
+// Chromium 152 dropped the body override from Fetch.continueResponse, so a body
+// rewrite is impossible here — that is what fulfill_breakpoint is for, and it
+// skips the real server entirely.
+
+const BREAKPOINT_RULE_SCHEMA = z.object({
+  id: z.string().describe("stable id; the upsert key"),
+  name: z.string().optional(),
+  enabled: z.boolean().optional().describe("default true"),
+  url: z.string().optional().describe('URL glob; empty or "*" = every request'),
+  method: z.string().optional().describe("single verb, case-insensitive; empty = any"),
+  resource_types: z.array(z.string()).optional().describe("CDP resourceType allow-list; empty = any"),
+  status: z.string().optional().describe('response-stage status condition: ">=400" / "4xx" / "404" / "error"'),
+  stage: z.enum(["request", "response"]).optional().describe("default request"),
+  hits_limit: z.number().int().nonnegative().optional().describe("auto-disable after N hits; 0 = unlimited"),
+});
 
 server.tool(
-  "set_breakpoint",
-  "Enable or disable a profile's interactive breakpoint. Enabled requests whose URL matches the glob (empty = all) are PARKED until released: use list_breakpoint_holds to see them, then resolve_breakpoint to continue (optionally with edits) or fail each one. Always release holds when done — parked requests hang their page.",
-  { profile_id: z.string(), enabled: z.boolean(), url: z.string().optional(), method: z.string().optional() },
-  async ({ profile_id, enabled, url, method }) =>
-    text(await api(`/profiles/${profile_id}/breakpoint`, { method: "PUT", body: { enabled, url: url ?? "", method: method ?? "" } })),
+  "get_breakpoints",
+  "Read a profile's breakpoint state: the ordered rule table (each with its id, glob, stage and hit count) plus the requests currently parked. Rules are evaluated in list order and the first match wins. Pair with list_breakpoint_holds when you only care about what is hanging right now.",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await api(`/profiles/${profile_id}/breakpoint`)),
+);
+
+server.tool(
+  "set_breakpoint_rules",
+  "Replace a profile's WHOLE breakpoint rule table (pass [] to clear every rule). Rules are matched in array order — first match wins — so put narrow rules before broad ones. Disabling or deleting a rule never releases requests it already parked: those stay held until you resolve them (dropping them would hang the page forever). Use upsert_breakpoint_rule to touch a single rule instead.",
+  { profile_id: z.string(), rules: z.array(BREAKPOINT_RULE_SCHEMA).describe("full replacement list, in priority order") },
+  async ({ profile_id, rules }) =>
+    text(await api(`/profiles/${profile_id}/breakpoint`, { method: "PUT", body: rules })),
+);
+
+server.tool(
+  "upsert_breakpoint_rule",
+  "Add or replace ONE breakpoint rule by its id, leaving the other rules untouched. Use this for incremental edits; use set_breakpoint_rules when you want to redefine the whole table. Appended at the end of the priority list when the id is new.",
+  { profile_id: z.string(), rule: BREAKPOINT_RULE_SCHEMA },
+  async ({ profile_id, rule }) =>
+    text(await api(`/profiles/${profile_id}/breakpoint/rules`, { method: "POST", body: { rule } })),
+);
+
+server.tool(
+  "delete_breakpoint_rule",
+  "Delete one breakpoint rule by id. Requests it already parked stay parked — resolve them separately, otherwise their pages keep waiting.",
+  { profile_id: z.string(), rule_id: z.string() },
+  async ({ profile_id, rule_id }) =>
+    text(await api(`/profiles/${profile_id}/breakpoint/rules/${encodeURIComponent(rule_id)}`, { method: "DELETE" })),
+);
+
+server.tool(
+  "reset_breakpoint_hits",
+  "Zero the hit counter of one breakpoint rule (or of every rule when rule_id is omitted). A rule that had auto-disabled itself by reaching hits_limit becomes active again.",
+  { profile_id: z.string(), rule_id: z.string().optional().describe("omit to reset every rule") },
+  async ({ profile_id, rule_id }) =>
+    text(await api(`/profiles/${profile_id}/breakpoint/reset-hits`, { method: "POST", body: { rule_id } })),
+);
+
+server.tool(
+  "test_breakpoint",
+  "Dry-run the breakpoint match for a URL without touching any live traffic: answers whether a request with this URL / method / resource type would be parked, and which rule id + stage would catch it. Use it to sanity-check a glob before enabling a rule that could hang a page.",
+  {
+    profile_id: z.string(),
+    url: z.string(),
+    method: z.string().optional(),
+    resource_type: z.string().optional().describe('CDP resourceType, e.g. "XHR"'),
+    status: z.number().int().optional().describe("status to test response-stage rules against"),
+  },
+  async ({ profile_id, url, method, resource_type, status }) =>
+    text(
+      await api(`/profiles/${profile_id}/breakpoint/test`, {
+        method: "POST",
+        body: { url, method, resource_type, status },
+      }),
+    ),
 );
 
 server.tool(
   "list_breakpoint_holds",
-  "List requests currently parked by the breakpoint: key, method, URL, headers, body, when they were held.",
+  "List the requests currently parked by breakpoints, oldest first: hold key, method, URL, request headers, body, when it was held, and which rule (rule_id / rule_name) plus stage caught it — so you know whether to release it on the request or the response side. Keys feed resolve_breakpoint and fulfill_breakpoint.",
   { profile_id: z.string() },
   async ({ profile_id }) => text(await api(`/profiles/${profile_id}/breakpoint/holds`)),
 );
 
 server.tool(
   "resolve_breakpoint",
-  "Resolve one parked request: action \"continue\" releases it (optionally with edited url / method / headers / post_data), \"fail\" kills it with a CDP error reason. Or action \"continue-all\" releases everything unchanged. Hold keys come from list_breakpoint_holds.",
+  "Release or kill one parked request. action \"continue\" lets it proceed, optionally with edited url / method / headers / post_data — use it for REQUEST-stage holds. action \"continue-response\" releases a RESPONSE-stage hold, optionally rewriting the status code and/or response headers (the body cannot be changed on this path; see fulfill_breakpoint). action \"fail\" kills it with a CDP error reason. action \"continue-all\" releases everything unchanged. Hold keys come from list_breakpoint_holds. Always resolve holds — a parked request hangs its page until you do.",
   {
     profile_id: z.string(),
     key: z.string().optional(),
-    action: z.enum(["continue", "fail", "continue-all"]),
+    action: z.enum(["continue", "continue-response", "fail", "continue-all"]),
     url: z.string().optional(),
     method: z.string().optional(),
     headers: z.record(z.string(), z.string()).optional(),
     post_data: z.string().optional(),
+    status: z.number().int().optional().describe("continue-response: replacement status code"),
     reason: z.string().optional(),
   },
-  async ({ profile_id, key, action, url, method, headers, post_data, reason }) => {
+  async ({ profile_id, key, action, url, method, headers, post_data, status, reason }) => {
     if (action === "continue-all") {
       return text(await api(`/profiles/${profile_id}/breakpoint/holds/continue-all`, { method: "POST" }));
     }
     if (!key) throw new Error("resolve_breakpoint needs the hold `key` (unless action is continue-all)");
-    const path = action === "continue" ? "continue" : "fail";
-    const body = action === "continue" ? { url, method, headers, post_data } : { reason };
-    return text(await api(`/profiles/${profile_id}/breakpoint/holds/${encodeURIComponent(key)}/${path}`, { method: "POST", body }));
+    const body =
+      action === "continue"
+        ? { url, method, headers, post_data }
+        : action === "continue-response"
+          ? { status, headers }
+          : { reason };
+    return text(
+      await api(`/profiles/${profile_id}/breakpoint/holds/${encodeURIComponent(key)}/${action}`, {
+        method: "POST",
+        body,
+      }),
+    );
   },
+);
+
+server.tool(
+  "fulfill_breakpoint",
+  "Answer a RESPONSE-stage hold with a fully fabricated response instead of the real one — the status, headers, body and MIME type you pass are what the page receives. The request was already sent, but the real response is thrown away, so the page sees your body rather than the server's. This is the ONLY way to change a response body on a hold (Chromium 152 removed body overrides from Fetch.continueResponse). Hold keys come from list_breakpoint_holds.",
+  {
+    profile_id: z.string(),
+    key: z.string(),
+    body: z.string().describe("full response body to hand the page"),
+    status: z.number().int().optional().describe("default 200"),
+    headers: z.record(z.string(), z.string()).optional(),
+    mime: z.string().optional().describe('e.g. "application/json"'),
+  },
+  async ({ profile_id, key, body, status, headers, mime }) =>
+    text(
+      await api(`/profiles/${profile_id}/breakpoint/holds/${encodeURIComponent(key)}/fulfill`, {
+        method: "POST",
+        body: { status: status ?? 200, headers, body, mime },
+      }),
+    ),
 );
 
 // ---------- HAR import & session archives ----------

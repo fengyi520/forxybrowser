@@ -1802,6 +1802,22 @@ fn aggregate_buckets_categorize_by_host_method_type_status() {
     // 非法 by：报错
     assert!(pc::aggregate(pid, "url").is_err());
 
+    // totals：全量合计，与分桶同源但不受 by 影响 —— 会话条用它，列表页的
+    // stats 只算当前已加载一页，两者必须能分辨。
+    //   4 条：a1(200,100ms) a2(500,300ms) c1(200,50ms) e1(error,无 duration)
+    //   problems = e1 + a2 = 2；avg 分母只算有 duration 的 3 条 → 450/3 = 150
+    let t = &pc::aggregate(pid, "host").unwrap()["totals"];
+    assert_eq!(t["count"], 4);
+    assert_eq!(t["errors"], 1, "只有 e1 是 CDP 层面失败");
+    assert_eq!(t["problems"], 2, "错误口径 = error 非空 或 status >= 400");
+    assert_eq!(t["bytes"], 4000);
+    assert_eq!(t["total_ms"], 450);
+    assert_eq!(t["timed"], 3);
+    assert_eq!(t["avg_ms"], 150, "分母是 timed 而不是 count");
+    assert_eq!(t["max_ms"], 300);
+    // 换维度 totals 不变（它不分桶）
+    assert_eq!(pc::aggregate(pid, "status").unwrap()["totals"]["count"], 4);
+
     set_data_root(None);
     let _ = fs::remove_dir_all(&root);
 }
@@ -2541,4 +2557,292 @@ async fn cdp_pool_reuses_one_connection_and_follows_switch_tab() {
 
     cdp_min::forget_profile(pid);
     cdp_min::clear_cdp_endpoint_for_test(pid);
+}
+
+// ======================= C1：多断点 + 响应侧暂停点 =======================
+
+/// 断点从「每个 profile 一条规则」变成「多条规则各自开火」，这条测试盯三件事：
+/// 规则表能整表写入、匹配条件（URL/方法/资源类型/状态）各自生效、
+/// 命中上限到顶后规则自动停用（而不是被删掉 —— 计数得留着给人看）。
+#[test]
+fn breakpoint_rules_support_multiple_targets_and_hit_budgets() {
+    use forxybrowser_lib::fetch_intercept as fi;
+
+    let pid = format!("prof-bp-{}", uuid::Uuid::new_v4().simple());
+    let mk = |id: &str, url: &str, method: &str, rt: &[&str], stage: &str, status: &str, limit: u32| {
+        let v = json!({
+            "id": id,
+            "name": format!("规则 {id}"),
+            "enabled": true,
+            "url": url,
+            "method": method,
+            "resource_types": rt,
+            "stage": stage,
+            "status": status,
+            "hits_limit": limit,
+        });
+        serde_json::from_value::<fi::BreakpointRule>(v).expect("breakpoint rule")
+    };
+
+    let rules = vec![
+        mk("r-api", "api.example.com", "POST", &["XHR"], "request", "", 0),
+        mk("r-any", "", "", &[], "request", "", 1),
+        mk("r-5xx", "api.example.com", "", &[], "response", ">=400", 0),
+    ];
+    let out = fi::set_breakpoint_rules(&pid, rules).expect("set rules");
+    assert_eq!(out["rules"].as_array().unwrap().len(), 3);
+
+    // 请求侧：三条规则里只有 r-api 同时满足 URL + 方法 + 资源类型。
+    let t = fi::bp_test(&pid, "https://api.example.com/v1/login", "POST", "XHR", None).unwrap();
+    assert_eq!(t["matched"]["rule_id"], "r-api");
+    assert_eq!(t["stage"], "request");
+
+    // 方法不符 → 落到万能规则 r-any 上（规则按插入顺序取第一条命中的）。
+    let t = fi::bp_test(&pid, "https://api.example.com/v1/login", "GET", "Document", None).unwrap();
+    assert_eq!(t["matched"]["rule_id"], "r-any");
+
+    // 资源类型不符且方法不符 → r-api 不匹配；r-any 不挑条件，仍然命中。
+    let t = fi::bp_test(&pid, "https://zzz.test/x", "PUT", "Image", None).unwrap();
+    assert_eq!(t["matched"]["rule_id"], "r-any");
+
+    // 响应侧：带 status 才算响应侧，200 不该命中 >=400 的那条。
+    let t = fi::bp_test(&pid, "https://api.example.com/v1/login", "GET", "Document", Some(503)).unwrap();
+    assert_eq!(t["matched"]["rule_id"], "r-5xx");
+    assert_eq!(t["stage"], "response");
+    let t = fi::bp_test(&pid, "https://api.example.com/v1/login", "GET", "Document", Some(200)).unwrap();
+    assert!(t["matched"].is_null(), "200 不该被 >=400 的响应侧规则拦下：{t}");
+
+    // 命中上限：r-any 只允许 1 次。
+    let req = json!({ "url": "https://zzz.test/x", "method": "PUT", "headers": {} });
+    let params = json!({ "resourceType": "Image" });
+    assert!(
+        fi::park_request_breakpoint(&pid, "s::1", "1", "s", "https://zzz.test/x", "PUT", "Image", &req, &params),
+        "第一次命中"
+    );
+    assert!(
+        !fi::park_request_breakpoint(&pid, "s::2", "2", "s", "https://zzz.test/x", "PUT", "Image", &req, &params),
+        "预算用完之后同一条规则不该再拦"
+    );
+    let view = fi::list_breakpoint_rules(&pid);
+    let any = view["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "r-any")
+        .cloned()
+        .unwrap();
+    assert_eq!(any["hits"], 1);
+    assert_eq!(any["exhausted"], true);
+    assert_eq!(any["active"], false, "到顶的规则仍然在表里，只是不生效");
+
+    // 清零后重新生效。
+    fi::reset_breakpoint_hits(&pid, None).expect("reset hits");
+    let t = fi::bp_test(&pid, "https://zzz.test/x", "PUT", "Image", None).unwrap();
+    assert_eq!(t["matched"]["rule_id"], "r-any", "清零后规则重新生效");
+
+    // 响应侧命中：状态码抄进 hold，stage 用来告诉前端「这条只能改状态码和响应头」。
+    // 真实路径上 params 就是完整的 requestPaused 事件，这里照它的形状造一份。
+    let rparams = json!({
+        "resourceType": "Document",
+        "responseStatusCode": 503,
+        "responseHeaders": [{ "name": "Content-Type", "value": "application/json" }],
+    });
+    assert!(fi::park_response_breakpoint(
+        &pid,
+        "s::9",
+        "9",
+        "s",
+        "https://api.example.com/v1/login",
+        "GET",
+        "Document",
+        Some(503),
+        &req,
+        &rparams
+    ));
+    let holds = fi::list_holds(&pid);
+    assert_eq!(holds["count"], 2);
+    let rh = holds["holds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["rule_id"] == "r-5xx")
+        .cloned()
+        .expect("响应侧 hold 在队列里");
+    assert_eq!(rh["stage"], "response");
+    assert_eq!(rh["status"], 503);
+
+    // 响应侧规则要落到 Fetch.enable 的 Response-stage pattern 上；不带 `*` 的
+    // URL 必须补成 `*x*`，否则 CDP 会当成「完全相等」而永远匹配不上。
+    let pats = fi::bp_fetch_patterns(&pid);
+    assert!(
+        pats.iter().any(|p| p["urlPattern"] == "*api.example.com*"
+            && p["requestStage"] == "Response"),
+        "{pats:?}"
+    );
+    // 请求侧规则不该出现在 Response pattern 里。
+    assert_eq!(pats.len(), 1, "{pats:?}");
+
+    // 停用 r-5xx 后 pattern 消失；已停住的 hold 不受影响。
+    let mut off = mk("r-5xx", "api.example.com", "", &[], "response", ">=400", 0);
+    off.enabled = false;
+    fi::upsert_breakpoint_rule(&pid, off).expect("upsert");
+    assert!(fi::bp_fetch_patterns(&pid).is_empty());
+    assert_eq!(fi::list_holds(&pid)["count"], 2, "停用规则不该把已停住的请求丢掉");
+
+    // 删除 + 校验。
+    fi::delete_breakpoint_rule(&pid, "r-api").expect("delete");
+    let view = fi::list_breakpoint_rules(&pid);
+    assert_eq!(view["rules"].as_array().unwrap().len(), 2);
+
+    let bad_stage = serde_json::from_value::<fi::BreakpointRule>(json!({
+        "id": "bad", "url": "", "method": "", "stage": "sometime"
+    }))
+    .unwrap();
+    assert!(
+        fi::upsert_breakpoint_rule(&pid, bad_stage).is_err(),
+        "stage 只认 request / response"
+    );
+
+    let req_stage_with_status = serde_json::from_value::<fi::BreakpointRule>(json!({
+        "id": "bad2", "url": "", "method": "", "stage": "request", "status": ">=400"
+    }))
+    .unwrap();
+    assert!(
+        fi::upsert_breakpoint_rule(&pid, req_stage_with_status).is_err(),
+        "status 只在响应侧有意义，写错就该报错而不是静默忽略"
+    );
+
+    let rel = fi::bp_continue_all(&pid).expect("continue all");
+    assert_eq!(rel["released"], 2);
+
+    fi::set_breakpoint_rules(&pid, Vec::new()).expect("clear");
+    assert_eq!(fi::list_breakpoint_rules(&pid)["rules"].as_array().unwrap().len(), 0);
+}
+
+// ======================= C2：多格式导出 =======================
+
+/// 四种格式 + 三种口径 + 两处脱敏。重点不是「文件写出来了」，而是：
+/// - 口径（全部 / 筛选 / 选中）真的走的是同一套 `record_matches`；
+/// - 关掉脱敏才是明文，默认一定脱敏（HAR 更是恒脱敏）；
+/// - 失败不落地（不放 `.part` 之外的东西）。
+#[test]
+fn packet_export_formats_scopes_and_redaction() {
+    use forxybrowser_lib::packet_capture as pc;
+
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("packet-export");
+    set_data_root(Some(root.clone()));
+
+    let pid = format!("prof-export-{}", uuid::Uuid::new_v4().simple());
+    let entry = |m: &str, url: &str, status: u16, body: &str| {
+        json!({
+            "startedDateTime": "2026-09-17T01:00:00.000Z",
+            "time": 120,
+            "request": { "url": url, "method": m, "headers": [] },
+            "response": {
+                "status": status,
+                "headers": [],
+                "content": { "mimeType": "application/json", "text": body },
+            },
+        })
+    };
+    let secret_url = "https://api.example.com/v1/login?token=secret123&a=1";
+    let entries = vec![
+        entry("GET", secret_url, 200, r#"{"access_token":"secret123","ok":true}"#),
+        entry("POST", secret_url, 200, r#"{"access_token":"secret123","ok":true}"#),
+        entry("GET", "https://other.example.org/ping", 500, r#"{"e":"boom"}"#),
+        entry("GET", "https://other.example.org/ping", 500, r#"{"e":"boom"}"#),
+    ];
+    pc::import_har(&pid, &json!({ "log": { "entries": entries } })).expect("import har");
+
+    let out_dir = root.join("exports");
+    let p = |n: &str| out_dir.join(n).to_string_lossy().to_string();
+    let opts = |bodies: bool, redact: bool, dedupe: bool| pc::ExportOptions {
+        bodies,
+        redact,
+        dedupe,
+    };
+    let keep = opts(true, true, false);
+
+    // --- urls：去重开关 ---
+    let r = pc::export_to_file(&pid, &p("all.txt"), "urls", "all", None, None, &keep).expect("urls");
+    assert_eq!(r["exported"], 4);
+    assert_eq!(r["in_store"], 4);
+    let text = std::fs::read_to_string(out_dir.join("all.txt")).unwrap();
+    assert_eq!(text.lines().count(), 4);
+    assert!(!text.contains("secret123"), "默认必须脱敏：{text}");
+    assert!(text.contains("********"), "{text}");
+
+    let dd = opts(true, true, true);
+    let r = pc::export_to_file(&pid, &p("uniq.txt"), "urls", "all", None, None, &dd).expect("urls dedupe");
+    assert_eq!(r["exported"], 2, "两条 URL 各去重成一条");
+
+    let plain = opts(true, false, false);
+    pc::export_to_file(&pid, &p("plain.txt"), "urls", "all", None, None, &plain).expect("urls plain");
+    let text = std::fs::read_to_string(out_dir.join("plain.txt")).unwrap();
+    assert!(text.contains("secret123"), "显式关掉脱敏就该是明文：{text}");
+
+    // --- csv：表头 + 固定列 ---
+    let r = pc::export_to_file(&pid, &p("all.csv"), "csv", "all", None, None, &keep).expect("csv");
+    assert_eq!(r["exported"], 4);
+    let text = std::fs::read_to_string(out_dir.join("all.csv")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "1 行表头 + 4 行数据");
+    assert!(lines[0].starts_with("ts,method,status,type,host,url,mime,"), "{}", lines[0]);
+    assert!(lines[1].contains("api.example.com"), "{}", lines[1]);
+    assert!(!text.contains("secret123"), "CSV 默认也要脱敏");
+
+    // --- jsonl：带不带正文 ---
+    let r = pc::export_to_file(&pid, &p("all.jsonl"), "jsonl", "all", None, None, &keep).expect("jsonl");
+    assert_eq!(r["exported"], 4);
+    let text = std::fs::read_to_string(out_dir.join("all.jsonl")).unwrap();
+    assert_eq!(text.lines().count(), 4);
+    assert!(!text.contains("secret123"));
+    assert!(text.contains("\"body_text\""), "默认带正文：{}", &text[..text.len().min(200)]);
+    let no_body = opts(false, true, false);
+    pc::export_to_file(&pid, &p("meta.jsonl"), "jsonl", "all", None, None, &no_body).expect("jsonl meta");
+    let text = std::fs::read_to_string(out_dir.join("meta.jsonl")).unwrap();
+    assert!(!text.contains("\"body_text\""), "关了正文就不该再写进去");
+
+    // --- har：恒脱敏，关掉正文只摘 content.text ---
+    let r = pc::export_to_file(&pid, &p("all.har"), "har", "all", None, None, &keep).expect("har");
+    assert_eq!(r["exported"], 4);
+    let text = std::fs::read_to_string(out_dir.join("all.har")).unwrap();
+    assert!(!text.contains("secret123"), "HAR 是分享格式，恒脱敏");
+    let har: Value = serde_json::from_str(&text).expect("har 是合法 JSON");
+    assert_eq!(har["log"]["entries"].as_array().unwrap().len(), 4);
+
+    // --- scope=filtered：与列表页同一套 record_matches ---
+    let q = pc::PacketQuery {
+        status: Some(">=500".to_string()),
+        ..Default::default()
+    };
+    let r = pc::export_to_file(&pid, &p("err.csv"), "csv", "filtered", Some(&q), None, &keep)
+        .expect("csv filtered");
+    assert_eq!(r["exported"], 2, "两条 500");
+    let text = std::fs::read_to_string(out_dir.join("err.csv")).unwrap();
+    assert!(!text.contains("api.example.com"), "筛选后不该混进 200 的那两条");
+
+    // --- scope=selected ---
+    let listed = pc::list(&pid, None, None, None, None, None);
+    let ids: Vec<String> = listed["packets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(2)
+        .map(|x| x["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let r = pc::export_to_file(&pid, &p("sel.txt"), "urls", "selected", None, Some(&ids), &keep)
+        .expect("urls selected");
+    assert_eq!(r["exported"], 2);
+
+    // --- 参数校验：错就报错，别写出个空文件蒙混 ---
+    assert!(pc::export_to_file(&pid, &p("x.txt"), "xml", "all", None, None, &keep).is_err());
+    assert!(pc::export_to_file(&pid, &p("x.txt"), "csv", "filtered", None, None, &keep).is_err());
+    assert!(pc::export_to_file(&pid, &p("x.txt"), "csv", "selected", None, None, &keep).is_err());
+    assert!(pc::export_to_file(&pid, "   ", "csv", "all", None, None, &keep).is_err());
+
+    // 成功路径不该留下 .part 中间文件。
+    assert!(!out_dir.join("all.csv.part").exists(), "临时文件必须被改名掉");
 }
