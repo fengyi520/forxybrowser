@@ -1239,6 +1239,112 @@ pub fn decode(profile_id: &str, id: &str) -> Result<Value> {
     })
 }
 
+/// P4 状态类目：2xx/3xx/4xx/5xx/其他具体码；无状态码时按 error 区分。
+fn status_class(status: Option<u16>, errored: bool) -> String {
+    match status {
+        Some(s) if (200..300).contains(&s) => "2xx".into(),
+        Some(s) if (300..400).contains(&s) => "3xx".into(),
+        Some(s) if (400..500).contains(&s) => "4xx".into(),
+        Some(s) if (500..600).contains(&s) => "5xx".into(),
+        Some(s) => format!("{s}"),
+        None if errored => "error".into(),
+        _ => "other".into(),
+    }
+}
+
+/// 没有编码长度时的字节估算：text 按字节数；b64 按 3/4 还原。
+fn body_size(rec: &PacketRecord) -> u64 {
+    rec.body_text
+        .as_deref()
+        .map(|t| t.len() as u64)
+        .or_else(|| rec.response_body_b64.as_deref().map(|b| b.len() as u64 * 3 / 4))
+        .unwrap_or(0)
+}
+
+/// P4：全量口径的流量聚合（锁内一次遍历）。服务 CLI / MCP / 自动化 ——
+/// **前端分组树刻意不吃这个接口**：它需要组内明细联动，且只统计"已加载的页"；
+/// 本函数是全量口径，两份数据的口径差异是设计决定。
+///
+/// `by` ∈ {host, method, type, status}（status 按类目 2xx/3xx/4xx/5xx/error）。
+/// 每桶 `{key, count, errors, bytes, total_ms, avg_ms, max_ms}`，按 count 降序
+/// （平局按 key 字典序，输出稳定）。`bytes = encoded_data_length ?? 响应体估算`。
+pub fn aggregate(profile_id: &str, by: &str) -> Result<Value> {
+    if !matches!(by, "host" | "method" | "type" | "status") {
+        return Err(anyhow!("by must be one of host|method|type|status, got `{by}`"));
+    }
+    let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let cap = st
+        .captures
+        .get(profile_id)
+        .ok_or_else(|| anyhow!("no capture state for profile {profile_id}"))?;
+    #[derive(Default)]
+    struct Bucket {
+        count: u64,
+        errors: u64,
+        bytes: u64,
+        total_ms: i64,
+        max_ms: i64,
+        /// 有 duration 的记录数 —— avg 的分母（error/未完成的记录没有 duration，
+        /// 不能稀释平均值）。
+        timed: u64,
+    }
+    let mut buckets: HashMap<String, Bucket> = HashMap::new();
+    for rec in cap.store.iter() {
+        let key = match by {
+            "host" => url::Url::parse(&rec.url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "(invalid url)".into()),
+            "method" => rec.method.clone(),
+            "type" => rec.r#type.clone(),
+            _ => status_class(rec.status, rec.error.is_some()),
+        };
+        let b = buckets.entry(key).or_default();
+        b.count += 1;
+        if rec.error.is_some() {
+            b.errors += 1;
+        }
+        b.bytes += rec.encoded_data_length.map(|n| n as u64).unwrap_or_else(|| body_size(rec));
+        if let Some(ms) = rec.duration_ms {
+            b.total_ms += ms;
+            b.timed += 1;
+            if ms > b.max_ms {
+                b.max_ms = ms;
+            }
+        }
+    }
+    let total: u64 = buckets.values().map(|b| b.count).sum();
+    let mut rows: Vec<Value> = buckets
+        .into_iter()
+        .map(|(key, b)| {
+            let avg_ms = if b.timed > 0 { b.total_ms / b.timed as i64 } else { 0 };
+            json!({
+                "key": key,
+                "count": b.count,
+                "errors": b.errors,
+                "bytes": b.bytes,
+                "total_ms": b.total_ms,
+                "avg_ms": avg_ms,
+                "max_ms": b.max_ms,
+            })
+        })
+        .collect();
+    rows.sort_by(|x, y| {
+        y["count"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&x["count"].as_u64().unwrap_or(0))
+            .then_with(|| x["key"].as_str().cmp(&y["key"].as_str()))
+    });
+    Ok(json!({
+        "profile_id": profile_id,
+        "by": by,
+        "total": total,
+        "bucket_count": rows.len(),
+        "buckets": rows,
+    }))
+}
+
 /// Empty the in-memory buffer and delete the JSONL file when present.
 pub fn clear(profile_id: &str) -> Value {
     let removed = with_capture(profile_id, |c| {

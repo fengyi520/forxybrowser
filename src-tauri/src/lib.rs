@@ -2961,6 +2961,12 @@ fn packet_decode(profile_id: String, id: String) -> Result<Value, String> {
     crate::packet_capture::decode(&profile_id, &id).map_err(|e| e.to_string())
 }
 
+/// P4：全量口径的流量聚合（REST GET /profiles/:id/packets/aggregate?by=host）。
+#[tauri::command]
+fn packet_aggregate(profile_id: String, by: String) -> Result<Value, String> {
+    crate::packet_capture::aggregate(&profile_id, &by).map_err(|e| e.to_string())
+}
+
 /// AI protocol analysis of one or more captured packets (REST
 /// POST /profiles/:id/packets/analyze). Requires the opt-in setting.
 #[tauri::command]
@@ -4041,6 +4047,7 @@ pub fn run() {
             packet_list,
             packet_get,
             packet_decode,
+            packet_aggregate,
             packet_clear,
             packet_load_persisted,
             packet_frames,

@@ -647,6 +647,17 @@ server.tool(
 );
 
 server.tool(
+  "aggregate_packets",
+  "Aggregate ALL captured packets of a profile into buckets, computed on the backend over the full buffer (unlike the UI group tree which only covers loaded pages). by=host groups by hostname, by=method by HTTP verb, by=type by CDP resource type, by=status by status class (2xx/3xx/4xx/5xx/error). Each bucket carries count, errors, bytes, total/avg/max duration. Use it for quick 'where does the traffic go / what is slow' answers.",
+  {
+    profile_id: z.string(),
+    by: z.enum(["host", "method", "type", "status"]).default("host"),
+  },
+  async ({ profile_id, by }) =>
+    text(await api(`/profiles/${profile_id}/packets/aggregate?by=${encodeURIComponent(by)}`)),
+);
+
+server.tool(
   "analyze_packets",
   "Ask the AI gateway to reverse-engineer one or more captured requests: what the endpoint does, the role of every parameter (constant / environment / timing / server-issued / computed), how the signature is derived, and where each dynamic value comes from upstream. Data is masked before it leaves the machine (Cookie and token values keep 4 leading + 4 trailing chars, bodies capped at 2 KB). Requires the 'allow packet data to leave the machine' opt-in in the launcher settings, plus a configured AI gateway.",
   {

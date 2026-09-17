@@ -2706,6 +2706,20 @@ async fn packet_status_ep(Path(id): Path<String>) -> ApiResult {
     Ok(Json(crate::packet_capture::status(&id)))
 }
 
+/// GET /profiles/:id/packets/aggregate?by=host — full-buffer aggregation for
+/// CLI / MCP / automation consumers (the UI group tree intentionally keeps its
+/// own loaded-page semantics).
+async fn aggregate_packets_ep(
+    Path(id): Path<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> ApiResult {
+    let by = q.get("by").map(String::as_str).unwrap_or("host");
+    match crate::packet_capture::aggregate(&id, by) {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(err(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
 /// GET /profiles/:id/packets/export.har — all captured packets as an
 /// HTTP Archive (HAR 1.2) document. Sensitive headers are already masked
 /// when the profile's redact_sensitive config is on.
@@ -3949,6 +3963,7 @@ fn api_router() -> Router {
         .route("/profiles/:id/init-scripts/:index", delete(delete_init_script_ep))
         .route("/profiles/:id/packets", get(list_packets_ep).delete(clear_packets_ep))
         .route("/profiles/:id/packets/status", get(packet_status_ep))
+        .route("/profiles/:id/packets/aggregate", get(aggregate_packets_ep))
         .route("/profiles/:id/packets/capture", post(set_packet_capture_ep))
         .route("/profiles/:id/packets/analyze", post(packet_analyze_ep))
         .route("/profiles/:id/packets/export.har", get(export_packets_har_ep))

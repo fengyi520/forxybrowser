@@ -1736,6 +1736,76 @@ fn ws_continuation_reassembles_text_fragments_into_host() {
     assert!(!st.append_continuation("ws-other", "recv", "x"));
 }
 
+/// P4：聚合下沉 —— 全量口径（锁内一次遍历），host/method/type/status 四个
+/// 维度；每桶 count/errors/bytes/avg/max；非法 `by` 报错而不是静默回退。
+#[test]
+fn aggregate_buckets_categorize_by_host_method_type_status() {
+    use forxybrowser_lib::packet_capture as pc;
+
+    // 重指全局 data_root：必须与其他同类测试串行（见 ROOT_LOCK）。
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("aggregate");
+    set_data_root(Some(root.clone()));
+    fs::create_dir_all(root.join("packets")).unwrap();
+
+    let pid = "prof-agg";
+    let mk = |id: &str, url: &str, status: Option<u16>, err: Option<&str>, ms: Option<i64>| {
+        let mut v = pkt_value(id, url, "GET", status, err, None);
+        v["duration_ms"] = json!(ms);
+        v["encoded_data_length"] = json!(1000);
+        v
+    };
+    let mut body = String::new();
+    for rec in [
+        mk("a1", "https://api.example.com/v1/a", Some(200), None, Some(100)),
+        mk("a2", "https://api.example.com/v1/b", Some(500), None, Some(300)),
+        mk("c1", "https://cdn.example.com/x.js", Some(200), None, Some(50)),
+        mk("e1", "https://api.example.com/v1/c", None, Some("net::ERR_ABORTED"), None),
+    ] {
+        body.push_str(&serde_json::to_string(&rec).unwrap());
+        body.push('\n');
+    }
+    fs::write(root.join("packets").join(format!("{pid}.jsonl")), body).unwrap();
+    let r = pc::load_persisted(pid, Some(10)).expect("tail load");
+    assert_eq!(r["loaded"], 4);
+
+    // by=host：api.example.com 3 条（含 1 error + 1 个 5xx），cdn 1 条
+    let out = pc::aggregate(pid, "host").unwrap();
+    assert_eq!(out["by"], "host");
+    assert_eq!(out["total"], 4);
+    let buckets = out["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 2);
+    assert_eq!(buckets[0]["key"], "api.example.com", "count 降序");
+    assert_eq!(buckets[0]["count"], 3);
+    assert_eq!(buckets[0]["errors"], 1);
+    assert_eq!(buckets[0]["bytes"], 3000);
+    // duration: (100+300)/2 = 200；error 记录无 duration 不计入
+    assert_eq!(buckets[0]["avg_ms"], 200);
+    assert_eq!(buckets[0]["max_ms"], 300);
+    assert_eq!(buckets[1]["key"], "cdn.example.com");
+    assert_eq!(buckets[1]["count"], 1);
+
+    // by=status：2xx 两桶合一…… 实际 = 2xx(2) / 5xx(1) / error(1)
+    let out = pc::aggregate(pid, "status").unwrap();
+    let keys: Vec<&str> = out["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, vec!["2xx", "5xx", "error"], "count 降序 + key 字典序平局");
+
+    // by=method / by=type：全部落同一桶
+    assert_eq!(pc::aggregate(pid, "method").unwrap()["bucket_count"], 1);
+    assert_eq!(pc::aggregate(pid, "type").unwrap()["bucket_count"], 1);
+
+    // 非法 by：报错
+    assert!(pc::aggregate(pid, "url").is_err());
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// 历史装载：只从 JSONL **尾部**读 N 条（不整文件读入），读回来与实时抓包共用
 /// 同一份索引，因此搜索 / get / status 一视同仁。
 #[test]

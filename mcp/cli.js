@@ -103,6 +103,18 @@ async function main() {
       process.exit(out.all_passed ? 0 : 1);
       break;
     }
+    case "aggregate": {
+      const profile = flag("profile");
+      const by = flag("by", "host");
+      if (!profile) die("usage: aggregate --profile <id> [--by host|method|type|status]");
+      const d = await api(`/profiles/${encodeURIComponent(profile)}/packets/aggregate?by=${encodeURIComponent(by)}`);
+      const fmtB = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
+      console.log(`${d.total} packets · ${d.bucket_count} buckets (by ${d.by})`);
+      for (const b of d.buckets) {
+        console.log(`  ${String(b.key).padEnd(30)} ${String(b.count).padStart(6)}  errs ${b.errors}  ${fmtB(b.bytes).padStart(10)}  avg ${Math.round(b.avg_ms)} ms  max ${Math.round(b.max_ms)} ms`);
+      }
+      break;
+    }
     case "diff-baseline": {
       const profile = flag("profile");
       const name = flag("name");
@@ -116,7 +128,7 @@ async function main() {
       break;
     }
     default:
-      die(`usage: cli.js <list-cases | run-case | run-matrix | diff-baseline> [options]`);
+      die(`usage: cli.js <list-cases | run-case | run-matrix | aggregate | diff-baseline> [options]`);
   }
 }
 
