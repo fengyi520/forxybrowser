@@ -292,7 +292,7 @@ pub fn start(profile_id: &str, replay_id: &str, headless: bool) -> Result<bool> 
             return Ok(false);
         }
         let pid = profile_id.to_string();
-        let handle = tokio::spawn(run_replay(pid.clone(), replay, headless));
+        let handle = crate::spawn::detach(run_replay(pid.clone(), replay, headless));
         g.insert(pid, handle.abort_handle());
     }
     Ok(true)

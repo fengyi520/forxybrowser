@@ -412,7 +412,7 @@ pub fn start(profile_id: &str, script_id: &str, headless: bool) -> Result<bool> 
             return Ok(false);
         }
         let pid = profile_id.to_string();
-        let handle = tokio::spawn(run_script(pid, script, headless));
+        let handle = crate::spawn::detach(run_script(pid, script, headless));
         g.insert(profile_id.to_string(), handle.abort_handle());
     }
     Ok(true)

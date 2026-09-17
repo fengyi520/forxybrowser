@@ -119,7 +119,7 @@ pub fn start(profile_id: &str) -> Result<bool> {
         if g.contains_key(profile_id) {
             return Ok(false);
         }
-        let handle = tokio::spawn(run(profile_id.to_string(), cfg));
+        let handle = crate::spawn::detach(run(profile_id.to_string(), cfg));
         g.insert(profile_id.to_string(), handle.abort_handle());
     }
     Ok(true)

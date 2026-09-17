@@ -64,7 +64,7 @@ pub fn attach(group: &str, members: Vec<TabMember>) {
     for member in members {
         let group = group.to_string();
         let mut haltrx = haltrx.clone();
-        tokio::spawn(async move {
+        crate::spawn::detach(async move {
             tokio::select! {
                 _ = watch_member(&group, &member) => {}
                 _ = haltrx.changed() => {}

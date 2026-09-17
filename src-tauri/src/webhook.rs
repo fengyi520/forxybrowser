@@ -239,7 +239,7 @@ pub fn fire(event: &str, details: Value) {
     // `https://sctapi.ftqq.com/<key>.send`) — log the host only.
     let logged_dest = redact_url(&url);
 
-    tokio::spawn(async move {
+    crate::spawn::detach(async move {
         let client = match reqwest::Client::builder()
             .timeout(std::time::Duration::from_millis(timeout_ms))
             .build()

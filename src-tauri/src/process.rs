@@ -66,7 +66,7 @@ impl Tracker {
         // Graceful shutdown (SIGTERM / taskkill WM_CLOSE) → 5s → hard kill.
         // Graceful path flushes session state so next launch skips the restore prompt.
         let started_at = Instant::now();
-        tokio::spawn(async move {
+        crate::spawn::detach(async move {
             // Engine lifecycle telemetry (C4): capture why/how the child exited.
             let mut exit_status: Option<std::process::ExitStatus> = None;
             let mut reason: &'static str = "normal";

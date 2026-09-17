@@ -1380,7 +1380,9 @@ pub fn maybe_spawn_worker(profile_id: &str) {
     let (tx, rx) = watch::channel(false);
     let pid = profile_id.to_string();
     let task_pid = pid.clone();
-    let task = tokio::spawn(async move {
+    // 断点规则的增删改都从同步 Tauri 命令进来，会落到主线程 —— 用 detach
+    // 而不是裸 `tokio::spawn`，否则一保存规则就 abort 整个进程。
+    let task = crate::spawn::detach(async move {
         run_worker(task_pid, rx).await;
     });
     st.workers.insert(pid, WorkerHandle { cancel: tx, task });

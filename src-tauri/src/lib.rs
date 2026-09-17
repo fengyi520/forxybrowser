@@ -51,6 +51,7 @@ mod runtime;
 mod scheduler;
 mod sessions;
 mod settings;
+mod spawn;
 mod accounts;
 mod sms;
 mod agent_script;

@@ -1516,7 +1516,10 @@ pub fn maybe_spawn_worker(profile_id: &str) {
     let task_pid = pid.clone();
     let cdp_stats: Arc<Mutex<Option<Arc<ConnStats>>>> = Arc::new(Mutex::new(None));
     let task_cdp_stats = Arc::clone(&cdp_stats);
-    let task = tokio::spawn(async move {
+    // 同步命令（如 Tauri 的 `packet_configure`）会在主线程上走到这里 ——
+    // 那里没有 Tokio 上下文，裸 `tokio::spawn` 会 panic 并 abort 进程
+    // （实测 2026-09-17，见 spawn.rs 的模块注释）。
+    let task = crate::spawn::detach(async move {
         run_worker(task_pid, rx, task_cdp_stats).await;
     });
     cap.worker = Some(WorkerHandle { cancel: tx, task, cdp_stats });

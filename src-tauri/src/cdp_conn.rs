@@ -373,7 +373,7 @@ fn spawn_reader(
 }
 
 fn spawn_writer(mut sink: WsSink, mut rx: mpsc::UnboundedReceiver<Value>, shared: Arc<Shared>) {
-    tokio::spawn(async move {
+    crate::spawn::detach(async move {
         while let Some(v) = rx.recv().await {
             if sink.send(Message::Text(v.to_string())).await.is_err() {
                 // 写不出去 = socket 已经坏了。立刻收尾，不等 reader 从下一帧才发现。
