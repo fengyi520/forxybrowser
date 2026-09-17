@@ -1,0 +1,1364 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>抓包控制台 v2 · 重构稿（仅设计，不改代码）</title>
+<style>
+  :root{
+    /* ===== 与 ui-kit/src/styles/tokens.css 一致的浅色主题真实色值 ===== */
+    --primary:#535efd; --primary-a10:rgba(83,94,253,.10); --primary-a24:rgba(83,94,253,.24);
+    --success:#1fc16b; --success-a10:rgba(31,193,107,.10); --success-a24:rgba(31,193,107,.24);
+    --warning:#fa7319; --warning-a10:rgba(250,115,25,.10); --warning-a24:rgba(250,115,25,.24);
+    --error:#fb3748;   --error-a10:rgba(251,55,72,.10);   --error-a24:rgba(251,55,72,.24);
+    --bg-white-0:#ffffff; --bg-weak-50:#f7f7f7;
+    --t-strong:#171717; --t-sub:#5c5c5c; --t-soft:#a3a3a3; --t-soft300:#d4d4d4;
+    --stroke:#ebebeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:#eef0f4;color:var(--t-strong);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+
+  /* ===== 页面外壳（非产品的一部分，只是设计稿的画板） ===== */
+  .board{max-width:1440px;margin:0 auto;padding:22px 24px 80px}
+  .board-head{display:flex;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:16px}
+  .board-head h1{margin:0;font-size:19px;font-weight:600;letter-spacing:-.01em}
+  .board-head p{margin:4px 0 0;font-size:12px;color:#6b7280;max-width:760px;line-height:1.65}
+  .badge-warn{display:inline-flex;align-items:center;gap:6px;border-radius:999px;background:#fff7ed;color:#c2410c;
+    box-shadow:inset 0 0 0 1px #fed7aa;font-size:11px;font-weight:500;padding:3px 10px}
+  nav.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 18px}
+  nav.tabs button{cursor:pointer;border:0;border-radius:8px;padding:7px 13px;font-size:12.5px;font-family:inherit;
+    background:var(--bg-white-0);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  nav.tabs button.on{background:var(--primary);color:#fff;font-weight:500;box-shadow:none}
+  .screen{display:none}
+  .screen.on{display:block}
+
+  /* ===== 桌面窗口 ===== */
+  .win{background:var(--bg-white-0);border-radius:12px;box-shadow:0 1px 2px rgba(16,24,40,.05),0 12px 32px -12px rgba(16,24,40,.18);
+    overflow:hidden;box-shadow:0 0 0 1px rgba(16,24,40,.06),0 12px 32px -14px rgba(16,24,40,.2)}
+  .win-bar{height:34px;display:flex;align-items:center;gap:8px;padding:0 12px;background:var(--bg-weak-50);border-bottom:1px solid var(--stroke)}
+  .win-bar i{width:10px;height:10px;border-radius:50%;background:#e0e0e0;display:block}
+  .win-bar .t{margin-left:6px;font-size:11.5px;color:var(--t-soft)}
+  .win-bar .spacer{flex:1}
+  .win-body{background:var(--bg-white-0);display:flex;flex-direction:column}
+  .win.floating{max-width:1180px}
+
+  /* ===== ① 会话条 ===== */
+  .bar-session{display:flex;align-items:center;gap:12px;padding:9px 14px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)}
+  .rec{display:inline-flex;align-items:center;gap:7px;cursor:pointer;border:0;border-radius:999px;padding:6px 13px 6px 11px;
+    font-family:inherit;font-size:12px;font-weight:600;background:var(--error-a10);color:var(--error);
+    box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .rec .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
+  .rec.on{background:var(--error);color:#fff;box-shadow:none}
+  .rec.on .dot{background:#fff;animation:blink 1.4s infinite}
+  @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
+  .env{display:inline-flex;align-items:center;gap:7px;border:0;border-radius:8px;padding:6px 10px;font-family:inherit;font-size:12px;
+    color:var(--t-strong);background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);cursor:pointer;max-width:260px}
+  .env .k{font-size:10.5px;color:var(--t-soft);font-weight:400}
+  .env .v{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .env .cv{color:var(--t-soft);font-size:9px}
+  .live{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--t-sub)}
+  .live .d{width:6px;height:6px;border-radius:50%;background:var(--primary)}
+  .live.warn .d{background:var(--warning);animation:blink 1.4s infinite}
+  .live.off .d{background:var(--t-soft300)}
+  .sep{width:1px;height:18px;background:var(--stroke)}
+  .tally{display:flex;align-items:center;gap:10px;font-size:11.5px;color:var(--t-sub)}
+  .tally b{color:var(--t-strong);font-weight:600;font-variant-numeric:tabular-nums}
+  .tally .e{color:var(--error);font-weight:600}
+  .grow{flex:1}
+  .health{display:inline-flex;align-items:center;gap:6px;border:0;border-radius:999px;padding:4px 10px;font-family:inherit;font-size:11px;
+    cursor:pointer;background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .health .d{width:6px;height:6px;border-radius:50%;background:currentColor}
+  .health.bad{background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .iconbtn{display:inline-grid;place-items:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;
+    color:var(--t-sub);cursor:pointer;font-size:13px}
+  .iconbtn:hover{background:var(--bg-weak-50)}
+
+  /* ===== ② 检索条 ===== */
+  .bar-filter{display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)}
+  .search{flex:1;min-width:220px;display:flex;align-items:center;gap:8px;border-radius:8px;background:var(--bg-weak-50);
+    box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;height:30px}
+  .search .m{color:var(--t-soft);font-size:12px}
+  .search input{border:0;background:transparent;outline:none;font-family:inherit;font-size:12px;width:100%;color:var(--t-strong)}
+  .search input::placeholder{color:var(--t-soft)}
+  .sel{display:inline-flex;align-items:center;gap:6px;border-radius:8px;padding:5px 9px;font-size:11.5px;color:var(--t-sub);
+    background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);cursor:pointer;font-family:inherit}
+  .sel .cv{font-size:9px;color:var(--t-soft)}
+  .sel.set{color:var(--primary);background:var(--primary-a10);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .seg{display:inline-flex;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .seg button{cursor:pointer;border:0;background:var(--bg-white-0);color:var(--t-sub);font-family:inherit;font-size:11px;
+    padding:5px 10px;transition:background .12s,color .12s}
+  .seg button.on{background:var(--primary-a10);color:var(--primary);font-weight:600}
+  .seg.mini button{padding:3px 8px;font-size:10.5px}
+  .bar-chips{display:flex;align-items:center;gap:8px;padding:6px 14px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);flex-wrap:wrap}
+  .fchip{display:inline-flex;align-items:center;gap:5px;border-radius:6px;background:var(--primary-a10);color:var(--primary);
+    font-size:10.5px;padding:2px 6px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .fchip .x{opacity:.6;cursor:pointer}
+  .paused{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--warning);background:var(--warning-a10);
+    box-shadow:inset 0 0 0 1px var(--warning-a24);border-radius:6px;padding:2px 8px}
+  .linkbtn{border:0;background:transparent;color:var(--primary);font-family:inherit;font-size:11px;cursor:pointer;text-decoration:underline;padding:0}
+
+  /* ===== ③ 列表 ===== */
+  .split{display:flex;min-height:520px;align-items:stretch}
+  .pane-list{flex:1;min-width:0;display:flex;flex-direction:column}
+  .pane-detail{width:var(--dw,420px);flex:none;border-left:1px solid var(--stroke);display:flex;flex-direction:column;position:relative}
+  .gripper{position:absolute;left:-3px;top:0;bottom:0;width:6px;cursor:col-resize;z-index:3}
+  .gripper::after{content:"";position:absolute;left:2px;top:0;bottom:0;width:1px;background:transparent}
+  .gripper:hover::after{background:var(--primary)}
+
+  .thead,.trow{display:grid;grid-template-columns:40px 38px 40px minmax(220px,2fr) minmax(110px,1fr) 76px 54px 58px;
+    align-items:center;gap:10px;padding:0 14px}
+  .thead{height:30px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);
+    font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--t-soft);position:sticky;top:0;z-index:2}
+  .tbody{overflow:auto;max-height:520px}
+  .trow{height:32px;border-bottom:1px solid var(--stroke);cursor:pointer}
+  .trow:last-child{border-bottom:0}
+  .trow:hover{background:var(--bg-weak-50)}
+  .trow.sel{background:var(--primary-a10)}
+  .trow.sel .u{color:var(--t-strong)}
+  .tag{display:inline-block;border-radius:4px;padding:1px 4px;font-family:var(--mono);font-size:10.5px;font-weight:500;
+    text-align:center;white-space:nowrap}
+  .tag.plain{font-family:var(--sans);font-weight:500}
+  .u{font-family:var(--mono);font-size:11px;color:var(--t-strong);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .host{font-family:var(--mono);font-size:10.5px;color:var(--t-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .num{text-align:right;font-size:11px;font-variant-numeric:tabular-nums;color:var(--t-sub);white-space:nowrap}
+  .wf{height:6px;border-radius:999px;background:var(--bg-weak-50);position:relative;overflow:hidden}
+  .wf i{position:absolute;top:0;bottom:0;border-radius:999px;display:block}
+  .seq{font-family:var(--mono);font-size:10px;color:var(--t-soft300);text-align:right}
+
+  .loadmore{display:flex;align-items:center;justify-content:center;gap:10px;border-top:1px solid var(--stroke);padding:8px 14px;
+    background:var(--bg-white-0)}
+  .loadmore .hint{font-size:10.5px;color:var(--t-soft)}
+  .btn{border:0;border-radius:8px;padding:5px 11px;font-family:inherit;font-size:11.5px;cursor:pointer;
+    background:var(--bg-white-0);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .btn.pri{background:var(--primary);color:#fff;box-shadow:none;font-weight:500}
+  .btn.ghost{background:transparent;box-shadow:none;color:var(--t-sub)}
+  .btn.sm{padding:3px 8px;font-size:11px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+
+  /* ===== ④ 详情 ===== */
+  .dhead{padding:10px 14px;border-bottom:1px solid var(--stroke);display:flex;flex-direction:column;gap:7px;background:var(--bg-white-0)}
+  .dhead .r1{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .dhead .url{font-family:var(--mono);font-size:11px;color:var(--t-sub);word-break:break-all;line-height:1.5}
+  .dhead .nav{margin-left:auto;display:flex;gap:2px;align-items:center}
+  .kb{display:inline-grid;place-items:center;min-width:18px;height:18px;border-radius:4px;background:var(--bg-weak-50);
+    box-shadow:inset 0 0 0 1px var(--stroke);font-size:10px;color:var(--t-soft);font-family:var(--mono)}
+  .dtabs{display:flex;gap:2px;padding:0 10px;border-bottom:1px solid var(--stroke);overflow-x:auto}
+  .dtabs button{border:0;background:transparent;font-family:inherit;font-size:11.5px;color:var(--t-soft);cursor:pointer;
+    padding:9px 7px 8px;border-bottom:2px solid transparent;white-space:nowrap}
+  .dtabs button.on{color:var(--t-strong);border-bottom-color:var(--primary);font-weight:500}
+  .dbody{padding:12px 14px;overflow:auto;max-height:436px;display:flex;flex-direction:column;gap:12px}
+  .fld .k{font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--t-soft)}
+  .fld .v{margin-top:2px;font-size:11.5px;color:var(--t-strong)}
+  .fld .v code{font-family:var(--mono);font-size:11px;word-break:break-all}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px 12px}
+  .sect-h{display:flex;align-items:center;gap:8px;font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--t-soft)}
+  .sect-h .grow{flex:1}
+  pre{margin:6px 0 0;background:var(--bg-weak-50);border-radius:8px;padding:9px 10px;font-family:var(--mono);font-size:10.5px;
+    line-height:1.65;color:var(--t-sub);white-space:pre-wrap;word-break:break-all;max-height:200px;overflow:auto}
+  .empty{border-radius:8px;background:var(--bg-weak-50);padding:9px 10px;font-size:11.5px;color:var(--t-soft)}
+  .jtree{background:var(--bg-weak-50);border-radius:8px;padding:9px 10px;font-family:var(--mono);font-size:10.5px;line-height:1.75;
+    max-height:230px;overflow:auto}
+  .jtree .k{color:#7c3aed}
+  .jtree .s{color:#1fc16b}
+  .jtree .n{color:#378add}
+  .jtree .b{color:#fa7319}
+  .jtree .cm{color:var(--t-soft300)}
+  .jtree .ln{display:block;white-space:pre}
+  .notebar{display:flex;align-items:center;gap:7px;font-size:10.5px;color:var(--t-soft);background:var(--bg-weak-50);
+    border-radius:6px;padding:5px 9px}
+  .dec{display:inline-flex;align-items:center;gap:5px;border-radius:4px;background:var(--primary-a10);color:var(--primary);
+    font-size:10.5px;font-weight:500;padding:1px 6px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+
+  /* 帧 */
+  .frow{display:flex;align-items:center;gap:8px;padding:6px 2px;border-bottom:1px solid var(--stroke);cursor:pointer;font-size:11px}
+  .frow:last-child{border-bottom:0}
+  .frow:hover{background:var(--bg-weak-50)}
+  .frow .ts{font-family:var(--mono);font-size:10px;color:var(--t-soft);flex:none}
+  .frow .kind{font-size:10.5px;font-weight:500;flex:none}
+  .frow .len{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--t-soft);flex:none}
+  .frow .pv{flex:1;min-width:0;font-family:var(--mono);font-size:10.5px;color:var(--t-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+  /* 时序 */
+  .tbar{display:flex;height:8px;border-radius:999px;overflow:hidden;background:var(--bg-weak-50)}
+  .trow2{display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--stroke);font-size:11.5px}
+  .trow2:last-child{border-bottom:0}
+  .trow2 .sw{width:8px;height:8px;border-radius:50%;flex:none}
+  .trow2 .nm{color:var(--t-sub)}
+  .trow2 .vl{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--t-strong);font-family:var(--mono);font-size:11px}
+
+  /* ===== ⑤ 状态条 ===== */
+  .bar-status{display:flex;align-items:center;gap:16px;padding:5px 14px;border-top:1px solid var(--stroke);background:var(--bg-weak-50);
+    font-size:10.5px;color:var(--t-sub);flex-wrap:wrap}
+  .bar-status .mut{color:var(--t-soft)}
+  .bar-status .warn{color:var(--warning)}
+  .bar-status .err{color:var(--error)}
+  .bar-status .keys{margin-left:auto;display:flex;gap:10px;color:var(--t-soft)}
+  .bar-status .keys span{display:inline-flex;align-items:center;gap:4px}
+
+  /* ===== 统计抽屉 ===== */
+  .drawer-wrap{position:relative;min-height:560px}
+  .drawer{position:absolute;inset:0 0 0 auto;width:min(560px,100%);background:var(--bg-white-0);border-left:1px solid var(--stroke);
+    display:flex;flex-direction:column;box-shadow:-16px 0 40px -24px rgba(16,24,40,.28)}
+  .drawer .dh{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--stroke)}
+  .drawer .dh h3{margin:0;font-size:13px;font-weight:600}
+  .drawer .dh .sub{font-size:10.5px;color:var(--t-soft)}
+  .drawer .dtabs{display:flex;gap:4px;padding:8px 14px;border-bottom:1px solid var(--stroke)}
+  .drawer .dtabs button{border:0;border-radius:6px;background:var(--bg-weak-50);color:var(--t-sub);font-family:inherit;
+    font-size:11px;padding:4px 10px;cursor:pointer}
+  .drawer .dtabs button.on{background:var(--primary-a10);color:var(--primary);font-weight:600;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .drawer .dbody{padding:12px 14px;overflow:auto;gap:0;flex:1;max-height:none;display:block}
+  .stat{display:grid;grid-template-columns:minmax(0,1.4fr) 56px minmax(80px,1fr) 66px 62px;align-items:center;gap:10px;
+    padding:7px 0;border-bottom:1px solid var(--stroke);font-size:11.5px}
+  .stat:last-child{border-bottom:0}
+  .stat .nm{font-family:var(--mono);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .stat .ct{text-align:right;font-variant-numeric:tabular-nums;color:var(--t-strong);font-weight:600}
+  .stat .bar{height:6px;border-radius:999px;background:var(--bg-weak-50);overflow:hidden}
+  .stat .bar i{display:block;height:100%;border-radius:999px;background:var(--primary)}
+  .stat .bys,.stat .avg{text-align:right;font-family:var(--mono);font-size:10.5px;color:var(--t-soft);font-variant-numeric:tabular-nums}
+  .drawer .dfoot{padding:9px 14px;border-top:1px solid var(--stroke);font-size:10.5px;color:var(--t-soft);display:flex;gap:8px;align-items:center}
+  .scrim{position:absolute;inset:0;background:rgba(23,23,23,.18)}
+
+  /* ===== 分组 / 时间轴 ===== */
+  .grow-row{display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid var(--stroke);cursor:pointer}
+  .grow-row:hover{background:var(--bg-weak-50)}
+  .grow-row .cv{color:var(--t-soft);font-size:9px}
+  .grow-row .h{flex:1;min-width:0;font-size:11.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sub-row{display:flex;align-items:center;gap:10px;padding:5px 14px 5px 30px;border-bottom:1px solid var(--stroke);cursor:pointer;font-size:11px}
+  .sub-row:hover{background:var(--bg-weak-50)}
+  .sub-row .u2{flex:1;min-width:0;font-family:var(--mono);font-size:10.5px;color:var(--t-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .lane{display:flex;align-items:center;gap:10px;height:26px;padding:0 14px;border-bottom:1px solid var(--stroke);cursor:pointer}
+  .lane:hover{background:var(--bg-weak-50)}
+  .lane .u3{width:230px;flex:none;font-family:var(--mono);font-size:10.5px;color:var(--t-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .lane .track{position:relative;flex:1;min-width:0;height:100%}
+  .lane .track::before{content:"";position:absolute;left:0;right:0;top:50%;height:1px;background:var(--stroke)}
+  .lane .track i{position:absolute;top:50%;height:8px;transform:translateY(-50%);border-radius:2px;display:block}
+  .axis{display:flex;gap:10px;padding:4px 14px;font-size:10px;color:var(--t-soft);border-bottom:1px solid var(--stroke);background:var(--bg-weak-50)}
+
+  /* ===== 边界状态矩阵 ===== */
+  .matrix{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  .cell{background:var(--bg-white-0);border-radius:12px;box-shadow:inset 0 0 0 1px var(--stroke);overflow:hidden}
+  .cell .cap{padding:9px 13px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);font-size:11.5px;font-weight:600}
+  .cell .body{padding:14px;min-height:180px;display:flex;flex-direction:column;justify-content:center;gap:10px}
+  .bigempty{display:grid;place-items:center;gap:10px;text-align:center;padding:22px 16px;border-radius:10px;background:var(--bg-white-0);
+    box-shadow:inset 0 0 0 1px var(--stroke);color:var(--t-soft);font-size:11.5px}
+
+  /* ===== 规格表 ===== */
+  table.spec{width:100%;border-collapse:collapse;background:var(--bg-white-0);border-radius:12px;overflow:hidden;
+    box-shadow:inset 0 0 0 1px var(--stroke);font-size:12px}
+  table.spec th{text-align:left;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--t-soft);font-weight:500;
+    background:var(--bg-weak-50);padding:9px 13px;border-bottom:1px solid var(--stroke)}
+  table.spec td{padding:10px 13px;border-bottom:1px solid var(--stroke);vertical-align:top;line-height:1.6}
+  table.spec tr:last-child td{border-bottom:0}
+  table.spec td:first-child{font-weight:600;width:150px}
+  table.spec .why{color:var(--t-sub)}
+  table.spec code{font-family:var(--mono);font-size:10.5px;background:var(--bg-weak-50);border-radius:4px;padding:1px 4px}
+
+  .legend{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:12px;font-size:11px;color:var(--t-sub)}
+  .legend div{display:flex;gap:7px;align-items:flex-start;max-width:340px;line-height:1.55}
+  .n{display:inline-grid;place-items:center;width:15px;height:15px;border-radius:50%;background:var(--primary);color:#fff;
+    font-size:9.5px;font-weight:700;flex:none;font-style:normal;margin-top:1px}
+  .n.w{background:var(--warning)}
+  .n.e{background:var(--error)}
+  .n.g{background:var(--success)}
+  .cap-t{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--t-soft);margin:14px 0 7px;font-weight:500;letter-spacing:.02em}
+  .cap-t .bar{flex:1;height:1px;background:var(--stroke)}
+  .note{background:#fffdf5;box-shadow:inset 0 0 0 1px #fde68a;border-radius:10px;padding:11px 13px;font-size:11.5px;color:#78350f;
+    line-height:1.7;margin-top:14px}
+  .note b{color:#7c2d12}
+
+  /* ===== 断点 ===== */
+  .bp-banner{display:flex;align-items:center;gap:10px;padding:7px 14px;background:var(--error-a10);
+    border-bottom:1px solid var(--error-a24);font-size:11.5px;color:var(--error)}
+  .rule{display:flex;align-items:flex-start;gap:10px;padding:11px 14px;border-bottom:1px solid var(--stroke)}
+  .rule:last-child{border-bottom:0}
+  .rule:hover{background:var(--bg-weak-50)}
+  .rule.off{opacity:.5}
+  .sw{position:relative;width:30px;height:17px;border-radius:999px;background:var(--success);flex:none;cursor:pointer;border:0;padding:0}
+  .sw::after{content:"";position:absolute;top:2px;left:15px;width:13px;height:13px;border-radius:50%;background:#fff}
+  .sw.off{background:var(--t-soft300)}
+  .sw.off::after{left:2px}
+  .rule .bd{flex:1;min-width:0}
+  .rule .nm{font-size:11.5px;font-weight:600}
+  .rule .pat{font-family:var(--mono);font-size:10.5px;color:var(--t-sub);margin-top:2px;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap}
+  .rule .meta{display:flex;gap:6px;align-items:center;margin-top:5px;flex-wrap:wrap;font-size:10.5px;color:var(--t-soft)}
+  .rule .acts{display:flex;gap:3px;flex:none}
+  .field{display:flex;flex-direction:column;gap:4px}
+  .field .lb{font-size:10.5px;color:var(--t-soft)}
+  .inp{height:28px;border-radius:8px;background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);
+    display:flex;align-items:center;padding:0 9px;font-size:11.5px;color:var(--t-strong)}
+  .inp.mono{font-family:var(--mono);font-size:11px}
+  .radios{display:flex;flex-direction:column;gap:8px}
+  .radio{display:flex;align-items:flex-start;gap:8px;font-size:11.5px;cursor:pointer;color:var(--t-strong)}
+  .radio .rk{width:13px;height:13px;border-radius:50%;box-shadow:inset 0 0 0 1px var(--t-soft300);flex:none;margin-top:1px}
+  .radio.on .rk{box-shadow:inset 0 0 0 4px var(--primary)}
+  .radio .rd{font-size:10.5px;color:var(--t-soft);margin-top:1px}
+  .chk{width:13px;height:13px;border-radius:3px;box-shadow:inset 0 0 0 1px var(--t-soft300);flex:none;margin-top:1px;position:relative}
+  .chk.on{background:var(--primary);box-shadow:none}
+  .chk.on::after{content:"";position:absolute;left:4px;top:1px;width:3px;height:7px;border-right:1.5px solid #fff;
+    border-bottom:1.5px solid #fff;transform:rotate(40deg)}
+  .hold{border-radius:10px;box-shadow:inset 0 0 0 1px var(--error-a24);background:var(--error-a10);
+    padding:10px 12px;display:flex;flex-direction:column;gap:7px}
+  .hold .h1{display:flex;align-items:center;gap:7px;min-width:0}
+  .hold .wait{margin-left:auto;font-family:var(--mono);font-size:10.5px;color:var(--error);font-weight:600;flex:none}
+  .hold .pv{font-family:var(--mono);font-size:10.5px;color:var(--t-sub);background:var(--bg-white-0);
+    border-radius:6px;padding:5px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .badge-n{display:inline-grid;place-items:center;min-width:15px;height:15px;border-radius:999px;background:var(--error);
+    color:#fff;font-size:9.5px;font-weight:700;padding:0 4px;line-height:1}
+  .dangerbtn{display:inline-flex;align-items:center;gap:6px;border:0;border-radius:8px;padding:5px 11px;
+    font-family:inherit;font-size:11.5px;cursor:pointer;background:var(--error-a10);color:var(--error);
+    box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .radio .tag,.radio .chk{align-self:flex-start}
+</style>
+</head>
+<body>
+<div class="board">
+
+  <div class="board-head">
+    <div>
+      <h1>抓包控制台 v2 · 布局重构稿</h1>
+      <p>按现有实现（P0–P5）的能力重新组织信息架构：把 12 个平铺控件拆成「会话条 / 检索条」两层，把
+         <b>录制开关</b>提升为一级动作，把 <b>统计口径</b>讲清楚，并把已经实现但前端没接的
+         <code>aggregate</code> 全量统计挂上界面。以下全部为静态设计稿，未改动任何工程代码。</p>
+    </div>
+    <span class="badge-warn">仅设计稿 · 代码零改动</span>
+  </div>
+
+  <nav class="tabs">
+    <button class="on" data-go="s1">① 列表总览</button>
+    <button data-go="s2">② 详情 · 响应与帧</button>
+    <button data-go="s3">③ 统计抽屉</button>
+    <button data-go="s4">④ 域名 / 时间轴</button>
+    <button data-go="s5">⑤ 边界状态</button>
+    <button data-go="s-bp">⑥ 断点（多规则）</button>
+    <button data-go="s-export">⑦ 导出</button>
+    <button data-go="s6">⑧ 改动清单</button>
+  </nav>
+
+  <!-- ================================================================ -->
+  <!-- ① 列表总览                                                        -->
+  <!-- ================================================================ -->
+  <section class="screen on" id="s1">
+    <div class="win">
+      <div class="win-bar"><i></i><i></i><i></i><span class="t">抓包控制台 — 商户A-01</span></div>
+      <div class="win-body">
+
+        <!-- ① 会话条 -->
+        <div class="bar-session">
+          <button class="rec on"><span class="dot"></span>录制中</button>
+          <button class="env"><span class="k">环境</span><span class="v">商户A-01</span><span class="cv">▾</span></button>
+          <span class="live"><span class="d"></span>实时流</span>
+          <span class="sep"></span>
+          <div class="tally">
+            <span><b>1,203</b> 条</span>
+            <span><b class="e">3</b> 错误</span>
+            <span><b>2.14 MB</b></span>
+            <span class="mut">平均 <b>186 ms</b></span>
+            <span class="mut">最慢 <b>1.9 s</b></span>
+          </div>
+          <button class="btn sm">统计</button>
+          <span class="grow"></span>
+          <button class="health"><span class="d"></span>健康</button>
+          <button class="iconbtn" title="采集设置">⚙</button>
+        </div>
+
+        <!-- ② 检索条 -->
+        <div class="bar-filter">
+          <div class="search">
+            <span class="m">⌕</span>
+            <input value="" placeholder="搜索：status:&gt;=400 domain:x body:签名　或直接输入关键字" />
+          </div>
+          <button class="sel">全部方法 <span class="cv">▾</span></button>
+          <button class="sel">全部类型 <span class="cv">▾</span></button>
+          <span class="sep"></span>
+          <div class="seg"><button class="on">列表</button><button>域名</button><button>时间轴</button></div>
+          <button class="sel">列 <span class="cv">▾</span></button>
+          <button class="dangerbtn">断点 <span class="badge-n">3</span></button>
+          <button class="sel">导出 <span class="cv">▾</span></button>
+          <button class="sel">⋯ <span class="cv">▾</span></button>
+        </div>
+
+        <div class="bp-banner">
+          <span>⏸</span>
+          <b>3 个请求被断点拦下</b>
+          <span style="color:var(--t-sub)">页面正在等待放行</span>
+          <span style="flex:1"></span>
+          <button class="btn sm" style="color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)">全部放行</button>
+          <button class="btn pri sm">去处理</button>
+        </div>
+
+        <div class="split">
+          <!-- 列表 -->
+          <div class="pane-list">
+            <div class="thead">
+              <span>方法</span><span>状态</span><span>类型</span><span>URL</span><span>域</span>
+              <span style="text-align:right">瀑布</span><span style="text-align:right">大小</span><span style="text-align:right">耗时</span>
+            </div>
+            <div class="tbody" id="rows"></div>
+            <div class="loadmore">
+              <span class="hint">滚到底自动加载 · 已加载 300 / 1,203 条</span>
+              <button class="btn sm">加载更早的 300 条</button>
+            </div>
+          </div>
+
+          <!-- 详情 -->
+          <div class="pane-detail">
+            <div class="gripper" title="拖动调宽"></div>
+            <div class="dhead">
+              <div class="r1">
+                <span class="tag" style="background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)">POST</span>
+                <span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">200</span>
+                <span class="tag plain" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">XHR</span>
+                <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)">HTTP/2</span>
+                <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub);font-family:var(--mono)">340 ms · 1.2 KB</span>
+                <span class="nav">
+                  <span class="kb">↑</span><span class="kb">↓</span>
+                  <button class="btn ghost sm">收起</button>
+                </span>
+              </div>
+              <div class="url">https://api.example.com/api/v1/order/create?ts=1789638021&amp;sign=8f2a…</div>
+            </div>
+            <div class="dtabs">
+              <button class="on">概览</button><button>请求</button><button>响应</button>
+              <button>时序</button><button>帧</button><button>AI</button>
+            </div>
+            <div class="dbody">
+              <div class="grid2">
+                <div class="fld"><div class="k">耗时</div><div class="v">340 ms</div></div>
+                <div class="fld"><div class="k">首字节</div><div class="v">212 ms</div></div>
+                <div class="fld"><div class="k">大小</div><div class="v">1.2 KB</div></div>
+                <div class="fld"><div class="k">时间</div><div class="v">09-17 07:04:12</div></div>
+                <div class="fld"><div class="k">远端</div><div class="v">104.18.32.7:443</div></div>
+                <div class="fld"><div class="k">来源</div><div class="v">商户后台 · 订单页</div></div>
+              </div>
+              <div>
+                <div class="sect-h">请求头 <span class="grow"></span><button class="btn ghost sm">复制</button></div>
+                <pre>{
+  "accept": "application/json, text/plain, */*",
+  "content-type": "application/json;charset=UTF-8",
+  "authorization": "Bear…•••-4f2a",
+  "x-sign": "8f2a1c9d…"
+}</pre>
+              </div>
+              <div style="display:flex;gap:8px">
+                <button class="btn pri sm">存为协议模板</button>
+                <button class="btn sm">重发 / 改写</button>
+                <button class="btn sm">对比</button>
+              </div>
+              <div class="notebar">ⓘ 存模板会自动剥离 Cookie 头；重放时带该环境登录态。</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ⑤ 状态条 -->
+        <div class="bar-status">
+          <span>已加载 <b>300 / 1,203</b> 条 · 还有 3 页</span>
+          <span class="mut">内存 1,203 条 / 上限 2000</span>
+          <span class="mut">观测 逐出 0 · 丢弃 0 · 落盘失败 0</span>
+          <span class="keys">
+            <span><span class="kb">↑</span><span class="kb">↓</span> 切记录</span>
+            <span><span class="kb">/</span> 搜索</span>
+            <span><span class="kb">R</span> 录制</span>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend">
+      <div><i class="n">1</i><span><b>录制开关升到一级</b>：现在要去「设置」弹窗里开关抓包，而它是最常按的按钮。新设计放在最左，红色实心=正在录，灰描边=已停。状态栏不再重复「采集中」。</span></div>
+      <div><i class="n">2</i><span><b>两层工具条</b>：会话条（环境 / 连接 / 总量 / 健康）与检索条（搜索 / 筛选 / 排布）职责分离。原来 12 个控件挤一行 <code>flex-wrap</code>，1366px 必折行。</span></div>
+      <div><i class="n">3</i><span><b>统计口径写清楚</b>：会话条的 1,203 条是全量，列表底部写明「已加载 300 / 1,203」。现在状态栏的 total/errors/avg 其实只算当前页，读起来像全量。</span></div>
+      <div><i class="n g">4</i><span><b>健康胶囊</b>：把 <code>已逐出 / 事件丢弃 / 落盘失败</code> 三个计数器收进一个胶囊。正常时只占一个绿点，异常才变红并展开。</span></div>
+      <div><i class="n">5</i><span><b>统计按钮</b>：接已经实现、但前端完全没用的 <code>packet_aggregate</code>（REST / Tauri / MCP 三处都有）。</span></div>
+      <div><i class="n">6</i><span><b>新增「域」列</b>：列表里就能看域名，不必切到分组视图（1366px 以下自动隐藏）。</span></div>
+      <div><i class="n">7</i><span><b>视图不再互斥</b>：列表恒为底座，「域名 / 时间轴」是排布方式，选中态跨视图保持。</span></div>
+      <div><i class="n">8</i><span><b>详情加记录间导航</b>：<code>↑ / ↓</code> 直接上一条下一条，不用回列表点。宽度可拖（320–720）。</span></div>
+      <div><i class="n e">9</i><span><b>断点常驻 + 命中横幅</b>：检索条固定一个带待决计数的「断点」按钮；一旦有请求被拦下，列表上方出现红色横幅——页面正在转圈，不能指望用户自己去翻菜单。详见 ⑥。</span></div>
+      <div><i class="n">10</i><span><b>导出常驻</b>：不藏在 <code>⋯</code> 菜单、也不在设置弹窗底部，直接放检索条，点开是带范围 / 格式 / 脱敏的导出面板。详见 ⑦。</span></div>
+    </div>
+
+    <div class="note">
+      <b>关于状态栏统计的一个存量问题：</b>现在 <code>stats</code> 是对 <code>filtered = packets</code>（即当前这一页 300 条）求和，
+      但展示成「1,203 条 / 平均 186 ms」这种全量口吻。重构稿把它拆成两处：会话条给<b>全量</b>（来自新接的 aggregate），
+      状态条给<b>窗口</b>（本页）。两者永远不同源，避免混淆。
+    </div>
+  </section>
+
+  <!-- ================================================================ -->
+  <!-- ② 详情 · 响应与帧                                                 -->
+  <!-- ================================================================ -->
+  <section class="screen" id="s2">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start">
+
+      <!-- 响应：结构化解析 -->
+      <div class="win">
+        <div class="win-bar"><i></i><i></i><i></i><span class="t">详情 · 响应</span></div>
+        <div class="win-body">
+          <div class="dhead">
+            <div class="r1">
+              <span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">GET</span>
+              <span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">200</span>
+              <span class="tag plain" style="background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)">EventSource</span>
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub);font-family:var(--mono)">已建立 12.4 s · 36.2 KB</span>
+              <span class="nav"><span class="kb">↑</span><span class="kb">↓</span><button class="btn ghost sm">收起</button></span>
+            </div>
+            <div class="url">https://gw.example.com/sse/order/stream?orderId=2026091700412</div>
+          </div>
+          <div class="dtabs">
+            <button>概览</button><button>请求</button><button class="on">响应</button><button>时序</button><button>帧</button><button>AI</button>
+          </div>
+          <div class="dbody">
+            <div>
+              <div class="sect-h">响应头 <span class="grow"></span><button class="btn ghost sm">复制</button></div>
+              <pre>{
+  "content-type": "text/event-stream; charset=utf-8",
+  "cache-control": "no-cache",
+  "x-request-id": "b71f…"
+}</pre>
+            </div>
+
+            <div>
+              <div class="sect-h">
+                响应体
+                <span class="grow"></span>
+                <span class="seg mini"><button>原始</button><button>美化</button><button class="on">结构化</button></span>
+                <button class="btn ghost sm">复制</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:7px;margin-top:6px">
+                <span class="dec">SSE 事件流</span>
+                <span style="font-size:10.5px;color:var(--t-soft)">本地解析 · 数据不出机器 · 12 个事件</span>
+              </div>
+              <pre style="max-height:230px">event: progress
+data: {"stage":"create","percent":12,"msg":"已受理"}
+
+event: progress
+data: {"stage":"risk","percent":46,"msg":"风控通过"}
+
+event: done
+data: {"orderId":"2026091700412","status":"ok"}</pre>
+            </div>
+
+            <div class="notebar">
+              ⓘ 解码器链按顺序尝试 <b>sse → json → msgpack → grpc → base64-text</b>，第一个成功者胜出；
+              这里命中 <b>SSE</b>。失败时自动回落「美化」，不弹错误。
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 帧 -->
+      <div class="win">
+        <div class="win-bar"><i></i><i></i><i></i><span class="t">详情 · 帧（WS 分片已合并）</span></div>
+        <div class="win-body">
+          <div class="dhead">
+            <div class="r1">
+              <span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">GET</span>
+              <span class="tag" style="background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)">101</span>
+              <span class="tag plain" style="background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)">WebSocket</span>
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub);font-family:var(--mono)">已加载 200 帧 · 更早 1,431</span>
+              <span class="nav"><span class="kb">↑</span><span class="kb">↓</span><button class="btn ghost sm">收起</button></span>
+            </div>
+            <div class="url">wss://gw.example.com/ws?token=eyJ…</div>
+          </div>
+          <div class="dtabs">
+            <button>概览</button><button>请求</button><button>响应</button><button>时序</button><button class="on">帧</button><button>AI</button>
+          </div>
+          <div class="dbody" style="padding-top:10px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <button class="btn sm">↑ 加载更早的 200 帧</button>
+              <span class="seg mini"><button class="on">全部</button><button>↑ 发</button><button>↓ 收</button><button>仅文本</button></span>
+              <span class="grow"></span>
+              <span style="font-size:10.5px;color:var(--t-soft)">⏱ 自动跟随最新</span>
+            </div>
+            <div class="notebar">
+              ⓘ 帧按<b>时间正序</b>（旧 → 新）排，和左边抓包列表方向相反 —— 这里标出来，免得用户以为列表反了。
+              分片（opcode 0）已在采集侧合并进上一条同方向文本帧。
+            </div>
+            <div class="frow">
+              <span class="tag" style="background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)">↑ 发</span>
+              <span class="ts">07:04:12.114</span><span class="kind" style="color:var(--t-strong)">text</span>
+              <span class="pv">{"type":"sub","ch":"order.2026091700412"}</span><span class="len">142 B</span>
+            </div>
+            <div class="frow">
+              <span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">↓ 收</span>
+              <span class="ts">07:04:12.220</span><span class="kind" style="color:var(--t-strong)">text</span>
+              <span class="pv">{"type":"ack","ch":"order.2026091700412","seq":1}</span><span class="len">186 B</span>
+            </div>
+            <div class="frow" style="background:var(--bg-weak-50)">
+              <span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">↓ 收</span>
+              <span class="ts">07:04:12.884</span><span class="kind" style="color:var(--t-strong)">text</span>
+              <span class="pv">{"type":"progress","percent":46,"msg":"风控通过"}</span><span class="len">204 B</span>
+            </div>
+            <pre style="max-height:96px">{"type":"progress","percent":46,"msg":"风控通过"}</pre>
+            <div class="frow">
+              <span class="tag" style="background:var(--bg-weak-50);color:var(--t-soft);box-shadow:inset 0 0 0 1px var(--stroke)">·</span>
+              <span class="ts">07:04:15.001</span><span class="kind" style="color:var(--t-soft)">ping</span>
+              <span class="pv" style="color:var(--t-soft300)">（心跳）</span><span class="len">2 B</span>
+            </div>
+            <div class="frow">
+              <span class="tag" style="background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)">↓ 收</span>
+              <span class="ts">07:04:16.330</span><span class="kind" style="color:var(--warning)">binary</span>
+              <span class="pv">0x1f8b08…（gzip，base64 保存）</span><span class="len">1.4 KB</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend">
+      <div><i class="n">1</i><span><b>响应体加「渲染模式」三段</b>：原始 / 美化 / 结构化。结构化即 P3 的解码器链，现在要点一下「解码」按钮才跑，重构后跟着 tab 自动跑一次，失败静默回落。</span></div>
+      <div><i class="n">2</i><span><b>解码器徽章外显</b>：直接写清命中的是哪一个（SSE / JSON / MessagePack / gRPC / 文本），这是排障时最关键的一个信息。</span></div>
+      <div><i class="n">3</i><span><b>帧面板标出方向语义</b>：加一行说明「旧→新，与列表相反」，并给「加载更早」按钮加 <code>↑</code> 箭头，方向就不靠猜了。</span></div>
+      <div><i class="n">4</i><span><b>帧筛选</b>：全部 / 发 / 收 / 仅文本 —— 长连接里 ping-pong 会淹没业务帧。</span></div>
+      <div><i class="n w">5</i><span><b>二进制帧</b>用 warning 色标出「base64 保存」，避免被误读成乱码。</span></div>
+    </div>
+  </section>
+
+  <!-- ================================================================ -->
+  <!-- ③ 统计抽屉                                                        -->
+  <!-- ================================================================ -->
+  <section class="screen" id="s3">
+    <div class="win">
+      <div class="win-bar"><i></i><i></i><i></i><span class="t">抓包控制台 — 统计抽屉</span></div>
+      <div class="win-body drawer-wrap">
+        <div class="bar-session">
+          <button class="rec on"><span class="dot"></span>录制中</button>
+          <button class="env"><span class="k">环境</span><span class="v">商户A-01</span><span class="cv">▾</span></button>
+          <span class="live"><span class="d"></span>实时流</span>
+          <span class="grow"></span>
+          <button class="btn sm">统计</button>
+          <button class="health"><span class="d"></span>健康</button>
+          <button class="iconbtn">⚙</button>
+        </div>
+        <div class="bar-filter">
+          <div class="search"><span class="m">⌕</span><input placeholder="搜索：status:&gt;=400 domain:x body:签名　或直接输入关键字" /></div>
+          <button class="sel">全部方法 <span class="cv">▾</span></button>
+          <button class="sel">全部类型 <span class="cv">▾</span></button>
+        </div>
+
+        <div style="display:flex;height:560px">
+          <div style="flex:1;min-width:0;padding:20px;color:var(--t-soft);font-size:11.5px">
+            <div class="thead" style="position:static;border-radius:8px 8px 0 0"><span>方法</span><span>状态</span><span>类型</span><span>URL</span><span>域</span><span style="text-align:right">瀑布</span><span style="text-align:right">大小</span><span style="text-align:right">耗时</span></div>
+            <div id="rows-dim" style="opacity:.35;pointer-events:none;max-height:440px;overflow:hidden"></div>
+          </div>
+
+          <div class="drawer">
+            <div class="dh">
+              <div>
+                <h3>抓包统计</h3>
+                <div class="sub">全量 1,203 条 · 不受列表分页影响 · 本地计算</div>
+              </div>
+              <span class="grow" style="flex:1"></span>
+              <button class="iconbtn">✕</button>
+            </div>
+            <div class="dtabs">
+              <button class="on">域名</button><button>方法</button><button>类型</button><button>状态</button>
+            </div>
+            <div class="dbody">
+              <div class="stat"><span class="nm">api.example.com</span><span class="ct">742</span><span class="bar"><i style="width:100%"></i></span><span class="bys">1.61 MB</span><span class="avg">214 ms</span></div>
+              <div class="stat"><span class="nm">gw.example.com</span><span class="ct">186</span><span class="bar"><i style="width:25%"></i></span><span class="bys">312 KB</span><span class="avg">1.1 s</span></div>
+              <div class="stat"><span class="nm">cdn.example.com</span><span class="ct">121</span><span class="bar"><i style="width:16%"></i></span><span class="bys">168 KB</span><span class="avg">38 ms</span></div>
+              <div class="stat"><span class="nm">static.example.com</span><span class="ct">88</span><span class="bar"><i style="width:12%"></i></span><span class="bys">42 KB</span><span class="avg">21 ms</span></div>
+              <div class="stat"><span class="nm">img.example.com</span><span class="ct">54</span><span class="bar"><i style="width:7%"></i></span><span class="bys">18 KB</span><span class="avg">96 ms</span></div>
+              <div class="stat"><span class="nm">(其他 3 个域)</span><span class="ct">12</span><span class="bar"><i style="width:2%"></i></span><span class="bys">4 KB</span><span class="avg">12 ms</span></div>
+            </div>
+            <div class="dfoot">
+              ⓘ 同源 <code>packet_aggregate(by=host|method|type|status)</code>，REST / Tauri / MCP 三处已实现。
+              <span class="grow" style="flex:1"></span><button class="btn ghost sm">导出 CSV</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend">
+      <div><i class="n g">1</i><span><b>这是本次重构最实的一块</b>：<code>aggregate</code> 后端、HTTP、MCP 都做完了，前端一次都没调过。抽屉接上就等于把 P4 的成果变现。</span></div>
+      <div><i class="n">2</i><span><b>口径写在标题里</b>：「全量 1,203 条 · 不受列表分页影响」，一眼区分于列表底部的「已加载 300 / 1,203」。</span></div>
+      <div><i class="n">3</i><span>四个维度直接对应后端的 <code>by</code> 参数，前端不需要自己算。</span></div>
+      <div><i class="n">4</i><span><b>avg 的分母是有耗时的记录数</b>（不是全部记录），这一点在抽屉底部注明，避免数字对不上。</span></div>
+    </div>
+  </section>
+
+  <!-- ================================================================ -->
+  <!-- ④ 域名 / 时间轴                                                   -->
+  <!-- ================================================================ -->
+  <section class="screen" id="s4">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start">
+
+      <div class="win">
+        <div class="win-bar"><i></i><i></i><i></i><span class="t">域名分组</span></div>
+        <div class="win-body">
+          <div class="bar-filter">
+            <div class="search"><span class="m">⌕</span><input placeholder="搜索：domain:api.example.com" /></div>
+            <div class="seg"><button>列表</button><button class="on">域名</button><button>时间轴</button></div>
+          </div>
+          <div style="max-height:560px;overflow:auto">
+            <div class="grow-row">
+              <span class="cv">▼</span><span class="h">api.example.com</span>
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub)">742 条</span>
+              <span class="tag plain" style="background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)">3 错</span>
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub);font-family:var(--mono)">158.9 s</span>
+              <span style="width:60px;text-align:right;font-size:10.5px;color:var(--t-soft);font-family:var(--mono)">1.61 MB</span>
+            </div>
+            <div class="sub-row"><span class="tag" style="background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)">POST</span><span class="u2">/api/v1/order/create?ts=178…</span><span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">200</span><span style="width:56px;text-align:right;font-family:var(--mono);font-size:10px;color:var(--t-soft)">340 ms</span></div>
+            <div class="sub-row"><span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">GET</span><span class="u2">/api/v1/sign/key</span><span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">200</span><span style="width:56px;text-align:right;font-family:var(--mono);font-size:10px;color:var(--t-soft)">88 ms</span></div>
+            <div class="sub-row"><span class="tag" style="background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)">POST</span><span class="u2">/api/v1/pay/submit</span><span class="tag" style="background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)">502</span><span style="width:56px;text-align:right;font-family:var(--mono);font-size:10px;color:var(--t-soft)">1.9 s</span></div>
+            <div class="sub-row"><span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">GET</span><span class="u2">/api/v1/order/2026091700412</span><span class="tag" style="background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)">302</span><span style="width:56px;text-align:right;font-family:var(--mono);font-size:10px;color:var(--t-soft)">112 ms</span></div>
+            <div class="grow-row"><span class="cv">▶</span><span class="h">gw.example.com</span>
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub)">186 条</span>
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub);font-family:var(--mono)">204.6 s</span>
+              <span style="width:60px;text-align:right;font-size:10.5px;color:var(--t-soft);font-family:var(--mono)">312 KB</span></div>
+            <div class="grow-row"><span class="cv">▶</span><span class="h">cdn.example.com</span>
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub)">121 条</span>
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub);font-family:var(--mono)">4.6 s</span>
+              <span style="width:60px;text-align:right;font-size:10.5px;color:var(--t-soft);font-family:var(--mono)">168 KB</span></div>
+            <div class="grow-row"><span class="cv">▶</span><span class="h">static.example.com</span>
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub)">88 条</span>
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub);font-family:var(--mono)">1.8 s</span>
+              <span style="width:60px;text-align:right;font-size:10.5px;color:var(--t-soft);font-family:var(--mono)">42 KB</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="win">
+        <div class="win-bar"><i></i><i></i><i></i><span class="t">时间轴</span></div>
+        <div class="win-body">
+          <div class="bar-filter">
+            <div class="search"><span class="m">⌕</span><input placeholder="只看 XHR" /></div>
+            <div class="seg"><button>列表</button><button>域名</button><button class="on">时间轴</button></div>
+          </div>
+          <div class="axis"><span>07:04:11.8</span><span style="margin-left:auto">07:04:16.4 · 跨度 4.6 s · 26 条</span></div>
+          <div id="lanes"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend">
+      <div><i class="n">1</i><span><b>域名组头补齐了「总量 + 错误 + 总耗时 + 传输量」</b>四个数。现在只有条数 / 错误 / 耗时，没有体积。</span></div>
+      <div><i class="n">2</i><span><b>时间轴去掉 400 条硬顶的口径含糊</b>：明确写「跨度 4.6 s · 26 条」，并加「只看 XHR」这类快捷过滤，别让静态资源把业务请求挤下去。</span></div>
+      <div><i class="n">3</i><span><b>两个视图共用选中态</b>：在时间轴点一条，切回列表仍在同一条上，详情面板不重建。</span></div>
+    </div>
+  </section>
+
+  <!-- ================================================================ -->
+  <!-- ⑤ 边界状态                                                        -->
+  <!-- ================================================================ -->
+  <section class="screen" id="s5">
+    <div class="matrix">
+
+      <div class="cell">
+        <div class="cap">① 未选环境</div>
+        <div class="body">
+          <button class="env" style="align-self:flex-start"><span class="k">环境</span><span class="v">选择一个环境…</span><span class="cv">▾</span></button>
+          <div class="bigempty">
+            <div style="font-size:22px;color:var(--t-soft300)">⌕</div>
+            <div>先选一个环境，再开始抓包</div>
+            <div style="font-size:10.5px;color:var(--t-soft300)">列表里也会出现 API 创建、已关闭但抓包记录仍在的临时环境</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="cell">
+        <div class="cap">② 环境已选、尚未开始采集</div>
+        <div class="body">
+          <button class="rec" style="align-self:flex-start"><span class="dot"></span>开始抓包</button>
+          <div class="bigempty">
+            <div style="font-size:11.5px;color:var(--t-sub);line-height:1.7">
+              抓包在环境启动（CDP 已连接）后生效，<br/>会自动覆盖该环境所有窗口与后续新开的 Tab
+            </div>
+            <div style="font-size:10.5px;color:var(--t-soft300)">抓包只读 Network 域，不暂停、不改写流量</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="cell">
+        <div class="cap">③ 筛选生效 · 实时追加暂停</div>
+        <div class="body" style="justify-content:flex-start">
+          <div class="bar-chips" style="border:0;background:transparent;padding:0">
+            <span class="fchip">#status&gt;=400 <span class="x">✕</span></span>
+            <span class="fchip">#domain:api.example.com <span class="x">✕</span></span>
+            <span class="paused">⏸ 实时追加已暂停</span>
+            <button class="linkbtn">恢复实时</button>
+          </div>
+          <div class="notebar" style="align-items:flex-start">
+            ⓘ 有筛选条件时，新到达的包无法在服务端复查全文，直接追加会让列表变得不准确，所以暂停。
+            点「恢复实时」会清空筛选并回到最新一页。
+          </div>
+          <div style="font-size:11px;color:var(--t-sub);padding-top:4px">已过滤 <b>903</b> 条 · 命中 <b>300</b> 条（还有 0 页）</div>
+        </div>
+      </div>
+
+      <div class="cell">
+        <div class="cap">④ 观测异常 · 健康胶囊展开</div>
+        <div class="body" style="justify-content:flex-start">
+          <button class="health bad" style="align-self:flex-start"><span class="d"></span>3 项告警</button>
+          <div style="border-radius:10px;box-shadow:inset 0 0 0 1px var(--stroke);overflow:hidden">
+            <div style="display:flex;gap:8px;padding:9px 11px;border-bottom:1px solid var(--stroke);font-size:11.5px">
+              <span style="color:var(--error);font-weight:600">已逐出 248 条</span>
+              <span style="margin-left:auto;color:var(--t-soft);font-size:10.5px">超出内存预算 · 调大「缓冲上限」可保留更多</span>
+            </div>
+            <div style="display:flex;gap:8px;padding:9px 11px;border-bottom:1px solid var(--stroke);font-size:11.5px">
+              <span style="color:var(--error);font-weight:600">事件丢弃 17 条</span>
+              <span style="margin-left:auto;color:var(--t-soft);font-size:10.5px">WebSocket 推送端跟不上，接收端 Lagged</span>
+            </div>
+            <div style="display:flex;gap:8px;padding:9px 11px;font-size:11.5px">
+              <span style="color:var(--error);font-weight:600">落盘失败 2 次</span>
+              <span style="margin-left:auto;color:var(--t-soft);font-size:10.5px">JSONL 写入失败 · 磁盘或权限</span>
+            </div>
+          </div>
+          <div class="notebar" style="align-items:flex-start">
+            ⓘ 这三个数是采集侧的观测计数器，不是业务数据。正常时折叠成一个绿点「健康」，不跟业务统计抢注意力。
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <div class="legend">
+      <div><i class="n">1</i><span><b>空态给动作</b>：未开始采集时的空态里直接放「开始抓包」，而不是让用户去设置里翻。</span></div>
+      <div><i class="n">2</i><span><b>筛选暂停变成可见的徽章 + 一键恢复</b>。现在是 chips 行末尾一句灰色小字，很容易被当成「界面卡住了」。</span></div>
+      <div><i class="n">3</i><span><b>观测计数器带解释</b>：每个计数器一句话说清是什么、怎么办，而不是丢一个红字数字。</span></div>
+    </div>
+  </section>
+
+  <!-- ================================================================ -->
+  <!-- ⑥ 改动清单                                                        -->
+  <!-- ================================================================ -->
+  <!-- ================================================================ -->
+  <!-- ⑥ 断点（多规则）                                                  -->
+  <!-- ================================================================ -->
+  <section class="screen" id="s-bp">
+    <div class="win">
+      <div class="win-bar"><i></i><i></i><i></i><span class="t">断点 · 拦停改包</span></div>
+      <div class="win-body">
+        <div class="bar-session">
+          <span style="font-size:12.5px;font-weight:600">断点</span>
+          <span class="live"><span class="d"></span>总开关生效中</span>
+          <span class="sep"></span>
+          <div class="tally">
+            <span><b>4</b> 条规则</span>
+            <span><b class="e">3</b> 个待决</span>
+            <span class="mut">命中 <b>27</b> 次</span>
+          </div>
+          <span class="grow"></span>
+          <button class="btn sm">导入规则集</button>
+          <button class="btn sm">全部停用</button>
+          <button class="btn pri sm">＋ 新建断点</button>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:10px;height:30px;padding:0 14px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--t-soft)">
+          <span style="width:30px;flex:none"></span>
+          <span style="width:112px;flex:none">规则</span>
+          <span style="width:46px;flex:none">方法</span>
+          <span style="flex:1">匹配 URL</span>
+          <span style="width:74px;flex:none">暂停点</span>
+          <span style="width:78px;flex:none;text-align:right">命中</span>
+          <span style="width:80px;flex:none;text-align:right">操作</span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--stroke);background:var(--primary-a10)">
+          <button class="sw" title="停用"></button>
+          <span style="width:112px;flex:none;font-size:11.5px;font-weight:600">支付回调（编辑中）</span>
+          <span class="tag" style="width:46px;flex:none;background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)">POST</span>
+          <span style="flex:1;min-width:0;font-family:var(--mono);font-size:10.5px;color:var(--t-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">*://api.example.com/api/v1/pay/*</span>
+          <span class="tag plain" style="width:74px;flex:none;background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)">响应后</span>
+          <span style="width:78px;flex:none;text-align:right;font-family:var(--mono);font-size:10.5px;color:var(--t-sub)">3 次</span>
+          <span style="width:80px;flex:none;display:flex;gap:3px;justify-content:flex-end">
+            <button class="btn ghost sm">改</button><button class="btn ghost sm">复制</button>
+          </span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--stroke)">
+          <button class="sw"></button>
+          <span style="width:112px;flex:none;font-size:11.5px;font-weight:600">订单创建</span>
+          <span class="tag" style="width:46px;flex:none;background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)">POST</span>
+          <span style="flex:1;min-width:0;font-family:var(--mono);font-size:10.5px;color:var(--t-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">*://api.example.com/api/v1/order/*</span>
+          <span class="tag plain" style="width:74px;flex:none;background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)">请求前</span>
+          <span style="width:78px;flex:none;text-align:right;font-family:var(--mono);font-size:10.5px;color:var(--t-sub)">12 次</span>
+          <span style="width:80px;flex:none;display:flex;gap:3px;justify-content:flex-end">
+            <button class="btn ghost sm">改</button><button class="btn ghost sm">复制</button>
+          </span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--stroke)">
+          <button class="sw"></button>
+          <span style="width:112px;flex:none;font-size:11.5px;font-weight:600">SSE 事件流</span>
+          <span class="tag" style="width:46px;flex:none;background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)">GET</span>
+          <span style="flex:1;min-width:0;font-family:var(--mono);font-size:10.5px;color:var(--t-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">*://gw.example.com/sse/*</span>
+          <span class="tag plain" style="width:74px;flex:none;background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)">请求前</span>
+          <span style="width:78px;flex:none;text-align:right;font-family:var(--mono);font-size:10.5px;color:var(--t-soft)">0 次</span>
+          <span style="width:80px;flex:none;display:flex;gap:3px;justify-content:flex-end">
+            <button class="btn ghost sm">改</button><button class="btn ghost sm">复制</button>
+          </span>
+        </div>
+
+        <div class="rule off" style="display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--stroke)">
+          <button class="sw off" title="启用"></button>
+          <span style="width:112px;flex:none;font-size:11.5px;font-weight:600">全量调试</span>
+          <span class="tag plain" style="width:46px;flex:none;background:var(--bg-weak-50);color:var(--t-soft);box-shadow:inset 0 0 0 1px var(--stroke)">全部</span>
+          <span style="flex:1;min-width:0;font-family:var(--mono);font-size:10.5px;color:var(--t-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">（空 = 拦全部请求）</span>
+          <span class="tag plain" style="width:74px;flex:none;background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)">请求前</span>
+          <span style="width:78px;flex:none;text-align:right;font-family:var(--mono);font-size:10.5px;color:var(--t-soft)">12 次</span>
+          <span style="width:80px;flex:none;display:flex;gap:3px;justify-content:flex-end">
+            <button class="btn ghost sm">改</button><button class="btn ghost sm">复制</button>
+          </span>
+        </div>
+
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) 430px;border-top:1px solid var(--stroke)">
+          <div style="min-width:0;padding:14px;display:flex;flex-direction:column;gap:11px">
+            <div class="sect-h">编辑规则 · 支付回调</div>
+            <div style="display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:10px">
+              <div class="field"><div class="lb">名称</div><div class="inp">支付回调</div></div>
+              <div class="field"><div class="lb">方法</div><div class="inp">POST <span style="margin-left:auto;color:var(--t-soft);font-size:9px">▾</span></div></div>
+            </div>
+            <div class="field">
+              <div class="lb">匹配 URL（<code style="font-family:var(--mono)">*</code> 通配；留空 = 拦全部）</div>
+              <div class="inp mono">*://api.example.com/api/v1/pay/*</div>
+            </div>
+            <div style="display:grid;grid-template-columns:minmax(0,1fr) 120px 120px;gap:10px">
+              <div class="field"><div class="lb">资源类型</div><div class="inp">XHR / Fetch <span style="margin-left:auto;color:var(--t-soft);font-size:9px">▾</span></div></div>
+              <div class="field"><div class="lb">状态码</div><div class="inp">全部 <span style="margin-left:auto;color:var(--t-soft);font-size:9px">▾</span></div></div>
+              <div class="field"><div class="lb">命中上限</div><div class="inp">不限 <span style="margin-left:auto;color:var(--t-soft);font-size:9px">▾</span></div></div>
+            </div>
+            <div class="field">
+              <div class="lb">暂停点</div>
+              <div class="radios" style="flex-direction:row;gap:22px">
+                <label class="radio"><span class="rk"></span><span>请求发出前<div class="rd">可改 URL / 方法 / 请求头 / body</div></span></label>
+                <label class="radio on"><span class="rk"></span><span>响应返回后<div class="rd">可改状态码 / 响应头<br/>响应体改不了 → 只能整体伪造</div></span></label>
+              </div>
+            </div>
+            <div style="display:flex;gap:20px;flex-wrap:wrap">
+              <label class="radio"><span class="chk on"></span><span>仅当前环境的标签页</span></label>
+              <label class="radio"><span class="chk"></span><span>包含子框架（iframe）</span></label>
+              <label class="radio"><span class="chk"></span><span>命中一次后自动停用</span></label>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;margin-top:2px">
+              <button class="btn pri sm">保存</button>
+              <button class="btn sm">取消</button>
+              <span style="flex:1"></span>
+              <button class="btn ghost sm">试匹配…</button>
+              <button class="btn ghost sm" style="color:var(--error)">删除规则</button>
+            </div>
+          </div>
+
+          <div style="border-left:1px solid var(--stroke);min-width:0;display:flex;flex-direction:column;background:var(--bg-weak-50)">
+            <div style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)">
+              <span style="font-size:12px;font-weight:600">待决请求</span>
+              <span class="badge-n">3</span>
+              <span style="flex:1"></span>
+              <button class="btn sm">全部放行</button>
+            </div>
+            <div style="padding:12px 14px;display:flex;flex-direction:column;gap:9px">
+              <div class="notebar" style="align-items:flex-start">ⓘ 被拦下的请求会让发起它的页面一直转圈。看完请尽快放行或失败。</div>
+
+              <div class="hold">
+                <div class="h1">
+                  <span class="tag" style="background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24);flex:none">POST</span>
+                  <span style="font-family:var(--mono);font-size:11px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">/api/v1/order/create</span>
+                  <span class="wait">已等 12.4 s</span>
+                </div>
+                <div style="font-size:10.5px;color:var(--t-sub)">命中规则 <b>订单创建</b> · 暂停请求 · 商户后台 · 订单页</div>
+                <div class="pv">{"sku":"A1","qty":2,"sign":"8f2a…"}</div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button class="btn pri sm">放行</button>
+                  <button class="btn sm">改参放行</button>
+                  <button class="btn sm" style="color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)">令其失败</button>
+                  <span style="flex:1"></span>
+                  <button class="btn ghost sm">存为模板</button>
+                </div>
+              </div>
+
+              <div class="hold">
+                <div class="h1">
+                  <span class="tag" style="background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24);flex:none">POST</span>
+                  <span style="font-family:var(--mono);font-size:11px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">/api/v1/pay/submit</span>
+                  <span class="wait">已等 3.1 s</span>
+                </div>
+                <div style="font-size:10.5px;color:var(--t-sub)">命中规则 <b>支付回调</b> · 暂停响应（已收到 502）</div>
+                <div class="pv">{"code":5001,"msg":"支付通道超时"}</div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button class="btn pri sm">按原样返回</button>
+                  <button class="btn sm">改状态 / 响应头</button>
+                  <button class="btn sm" style="box-shadow:inset 0 0 0 1px var(--warning-a24);color:var(--warning)">伪造响应（不发请求）</button>
+                  <span style="flex:1"></span>
+                  <button class="btn ghost sm">存为 Mock 规则</button>
+                </div>
+              </div>
+
+              <div class="hold" style="box-shadow:inset 0 0 0 1px var(--warning-a24);background:var(--warning-a10)">
+                <div class="h1">
+                  <span class="tag" style="background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24);flex:none">GET</span>
+                  <span style="font-family:var(--mono);font-size:11px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">/sse/order/stream</span>
+                  <span class="wait" style="color:var(--warning)">已等 0.4 s</span>
+                </div>
+                <div style="font-size:10.5px;color:var(--t-sub)">命中规则 <b>SSE 事件流</b> · 长连接，放行后不会再次命中</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bar-status">
+          <span>4 条规则启用中 · 1 条已停用</span>
+          <span class="mut">多条规则同时命中时，按列表顺序取第一条</span>
+          <span class="keys"><span>规则随环境保存，重启后仍在</span></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend">
+      <div><i class="n e">1</i><span><b>多条规则，逐条独立开关</b>。现在只能配<b>一条</b>（后端 <code>BreakpointConfig{enabled,url,method}</code> 是单条 HashMap），改一次参数就把上一条冲掉。改成 <code>Vec&lt;BreakpointRule&gt;</code>，每条带 <code>id</code> / 名称 / 独立启停。</span></div>
+      <div><i class="n">2</i><span><b>暂停点可选「请求前 / 响应后」</b>。现在固定请求前；响应后暂停才能改<b>状态码与响应头</b>。<b>但响应体改不了</b>——Chromium 152 移除了 <code>continueResponse</code> 的 body override，想换响应体只能整体伪造（见下方黄框）。</span></div>
+      <div><i class="n">3</i><span><b>待决队列常驻并计时</b>。当前是一个弹窗里的列表，关掉弹窗就看不见了；而请求卡住时页面是在转圈的，必须一眼能看到等了多久。</span></div>
+      <div><i class="n g">4</i><span><b>规则带命中计数与最近命中</b>。「全量调试」那条配了空 URL 会拦下所有请求，计数一涨就知道配错了。</span></div>
+      <div><i class="n">5</i><span><b>试匹配</b>：粘一个 URL 进去看在不在某条规则的射程内，不用真发请求试错。</span></div>
+      <div><i class="n w">6</i><span><b>命中上限 / 一次性规则</b>：调试单个请求时希望拦一次就自动停用，否则会一直被拦。</span></div>
+      <div><i class="n w">7</i><span><b>先想清楚它和「网络规则」的分工。</b><code>src/pages/network-hooks</code> 里的网络规则（<code>NetRule</code> + <code>RuleSet</code>）已经能做请求侧全字段改写、响应状态/头改写、mock、延迟与按比例失败，而且是<b>自动、不卡页面</b>。断点的价值只在「人当场看到、当场决定」这一类场景。两者重叠的部分不要各做一套 UI。</span></div>
+    </div>
+
+    <div class="note">
+      <b>这块要动后端，不是纯前端。</b>现状：<code>fetch_intercept.rs</code> 的 <code>State.breakpoints: HashMap&lt;String, BreakpointConfig&gt;</code> 每环境一条，
+      <code>BreakpointHold</code> 里没有「是哪条规则拦下的」字段。<br/>
+      改动量：① <code>breakpoints</code> 改成 <code>HashMap&lt;String, Vec&lt;BreakpointRule&gt;&gt;</code>（<code>BreakpointRule</code> = <code>id + name + enabled + url + method + resource_type + phase + once + hit_count</code>）；
+      ② 命中判定从「单条匹配」改成「遍历取第一条命中」，把 <code>rule_id</code> 写进 <code>BreakpointHold</code>；
+      ③ <code>BpCommand</code> 增加响应侧改写（现在只有 <code>url/method/headers/post_data</code> 四个可改字段，没有 status / response_headers / body）。
+      <b>但这里有个硬约束</b>：<code>Fetch.continueResponse</code> 只能改 <b>status 与响应头</b>，<b>改不了响应体</b> ——
+      <code>fetch_intercept.rs</code> 模块头注释写明「Chromium 152 removed the body override from continueResponse」。
+      要换响应体只能走 <code>Fetch.fulfillRequest</code>，而那等于<b>不真发请求、直接伪造一个响应</b>，语义上和「改真实响应」不是一回事。
+      所以界面上这两个动作必须分开命名：<b>「改状态 / 响应头」</b>与<b>「伪造响应（不发请求）」</b>，不能合成一个「改响应体」；
+      ④ REST / Tauri / MCP 三处入口跟着改签名。<br/>
+      <b>兼容性</b>：老的单条配置可以在读取时自动包成一条名为「默认」的规则，不破坏已有调用方。
+    </div>
+  </section>
+
+  <!-- ================================================================ -->
+  <!-- ⑦ 导出                                                            -->
+  <!-- ================================================================ -->
+  <section class="screen" id="s-export">
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,420px);gap:16px;align-items:start">
+
+      <div class="win">
+        <div class="win-bar"><i></i><i></i><i></i><span class="t">导出抓包</span></div>
+        <div class="win-body">
+          <div class="dh" style="display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--stroke)">
+            <div>
+              <h3 style="margin:0;font-size:13px;font-weight:600">导出抓包</h3>
+              <div class="sub" style="font-size:10.5px;color:var(--t-soft)">写出到本地文件，数据不出机器</div>
+            </div>
+            <span style="flex:1"></span>
+            <button class="iconbtn">✕</button>
+          </div>
+
+          <div style="padding:14px;display:flex;flex-direction:column;gap:15px">
+            <div>
+              <div class="sect-h">范围</div>
+              <div class="radios" style="margin-top:8px">
+                <label class="radio on"><span class="rk"></span><span>当前筛选结果 <b style="font-family:var(--mono)">300</b> 条<div class="rd">含搜索框与状态 / 方法 / 类型筛选，导出结果与屏幕所见一致</div></span></label>
+                <label class="radio"><span class="rk"></span><span>全部已捕获 <b style="font-family:var(--mono)">1,203</b> 条<div class="rd">全量口径，不受列表分页影响</div></span></label>
+                <label class="radio"><span class="rk"></span><span>仅勾选的 <b style="font-family:var(--mono)">0</b> 条<div class="rd">先去列表勾选，支持 Shift 连选</div></span></label>
+              </div>
+            </div>
+
+            <div>
+              <div class="sect-h">格式</div>
+              <div class="radios" style="margin-top:8px">
+                <label class="radio on"><span class="rk"></span><span>HAR 1.2<div class="rd">Chrome DevTools / Charles / Fiddler / Postman 可直接打开</div></span></label>
+                <label class="radio"><span class="rk"></span><span>JSONL<div class="rd">逐行 JSON，与「落盘 JSONL」同格式，脚本友好</div></span></label>
+                <label class="radio"><span class="rk"></span><span>CSV<div class="rd">方法 / 状态 / URL / 域 / 耗时 / 大小，Excel 直接读</div></span></label>
+                <label class="radio"><span class="rk"></span><span>仅 URL 清单<div class="rd">一行一条，便于喂给别的工具</div></span></label>
+              </div>
+            </div>
+
+            <div>
+              <div class="sect-h">内容</div>
+              <div style="display:flex;gap:20px;flex-wrap:wrap;margin-top:8px">
+                <label class="radio"><span class="chk on"></span><span>请求头 / 响应头</span></label>
+                <label class="radio"><span class="chk on"></span><span>请求体</span></label>
+                <label class="radio"><span class="chk on"></span><span>响应体</span></label>
+                <label class="radio"><span class="chk"></span><span>WebSocket 帧</span></label>
+                <label class="radio"><span class="chk on"></span><span>脱敏 Cookie / Authorization / token</span></label>
+              </div>
+            </div>
+
+            <div style="display:flex;align-items:center;gap:10px;border-top:1px solid var(--stroke);padding-top:13px">
+              <span style="font-size:10.5px;color:var(--t-soft)">预估 <b style="color:var(--t-sub)">4.2 MB</b> · 含响应体</span>
+              <span style="flex:1"></span>
+              <button class="btn sm">复制到剪贴板</button>
+              <button class="btn pri sm">选择路径并导出</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <div class="win">
+          <div class="win-bar"><i></i><i></i><i></i><span class="t">导出完成</span></div>
+          <div class="win-body" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span style="display:inline-grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--success);color:#fff;font-size:11px;font-weight:700">✓</span>
+              <span style="font-size:12px;font-weight:600">已导出 300 条请求</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--t-sub)">HAR 1.2 · 4.2 MB · 耗时 0.6 s</div>
+            <div class="inp mono" style="height:auto;padding:7px 9px;word-break:break-all">D:\抓包\packets-商户A-01-20260917T070412.har</div>
+            <div style="display:flex;gap:8px">
+              <button class="btn pri sm">打开所在文件夹</button>
+              <button class="btn sm">复制路径</button>
+            </div>
+            <div class="notebar" style="align-items:flex-start">ⓘ 现在只弹一个 toast，文件落在哪要自己找。</div>
+          </div>
+        </div>
+
+        <div class="win">
+          <div class="win-bar"><i></i><i></i><i></i><span class="t">最近导出</span></div>
+          <div class="win-body" style="padding:6px 14px 10px">
+            <div style="display:flex;align-items:center;gap:9px;padding:8px 0;border-bottom:1px solid var(--stroke);font-size:11px">
+              <span class="tag plain" style="background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)">HAR</span>
+              <span style="flex:1;min-width:0;font-family:var(--mono);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">packets-商户A-01-20260917070412.har</span>
+              <span style="font-family:var(--mono);font-size:10.5px;color:var(--t-soft)">4.2 MB</span>
+              <button class="btn ghost sm">打开</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:9px;padding:8px 0;border-bottom:1px solid var(--stroke);font-size:11px">
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)">CSV</span>
+              <span style="flex:1;min-width:0;font-family:var(--mono);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">packets-商户A-01-20260916T184500.csv</span>
+              <span style="font-family:var(--mono);font-size:10.5px;color:var(--t-soft)">98 KB</span>
+              <button class="btn ghost sm">打开</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:9px;padding:8px 0;font-size:11px">
+              <span class="tag plain" style="background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)">JSONL</span>
+              <span style="flex:1;min-width:0;font-family:var(--mono);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">packets-商户A-01-20260916T112200.jsonl</span>
+              <span style="font-family:var(--mono);font-size:10.5px;color:var(--t-soft)">1.8 MB</span>
+              <button class="btn ghost sm">打开</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend">
+      <div><i class="n">1</i><span><b>从「更多」里拿出来，放检索条常驻</b>。它是高频动作，之前藏在 <code>⋯</code> 菜单 / 设置弹窗底部。</span></div>
+      <div><i class="n">2</i><span><b>范围可选</b>。现在只有「导出全部（实为当前已加载页）」一种口径，且不告诉你导了多少、多大的范围。</span></div>
+      <div><i class="n">3</i><span><b>格式扩到 4 种</b>。HAR 已实现（<code>packetExportHarToFile</code>）；JSONL 与落盘同格式；CSV / URL 清单是新增，一行一条的扁平结构。</span></div>
+      <div><i class="n g">4</i><span><b>脱敏可勾</b>。后端已有 <code>redact_sensitive</code>，导出时复用，避免把 Cookie / token 写进要发给别人的 HAR。</span></div>
+      <div><i class="n">5</i><span><b>导出完成给路径 + 打开文件夹</b>。现在是 toast 一闪，用户自己找文件；<b>最近导出</b>列表让重复导出不用再翻目录。</span></div>
+      <div><i class="n w">6</i><span><b>预估大小前置</b>。勾「响应体」时先告诉用户大概多大（1,203 条带 body 的 HAR 可能几百 MB），别等写完才后悔。</span></div>
+    </div>
+
+    <div class="note">
+      <b>后端改动很小。</b>HAR 导出已有；JSONL 直接把「落盘 JSONL」的产出复制一份即可；CSV / URL 清单建议新增一个
+      <code>packet_export(format, scope, options)</code> 命令由 Rust 侧流式写出，<b>不要在前端拼大字符串</b> —— 1,203 条带 body 的记录拼进 JS 内存里再落盘会直接把 WebView 顶爆。
+      前端只负责选择与展示预估大小。
+    </div>
+  </section>
+
+  <section class="screen" id="s6">
+    <table class="spec">
+      <tr><th style="width:160px">位置</th><th style="width:300px">现状</th><th>重构后</th></tr>
+      <tr>
+        <td>工具条</td>
+        <td>单行 <code>flex-wrap</code> 塞 12+ 控件：环境 / 搜索 / 方法 / 类型 / 状态 chips / 瀑布 / 刷新 / 设置 / 断点 / 导入归档 / 视图切换 / AI</td>
+        <td>拆成 <b>会话条</b>（录制开关 · 环境 · 连接态 · 全量统计 · 健康 · 设置）与 <b>检索条</b>（搜索 · 方法 · 类型 · 视图 · 列 · <b>断点</b> · <b>导出</b> · 更多）。<b>断点与导出必须常驻可见</b>（不藏进 ⋯ 菜单），导入归档等低频动作才收「更多」，AI 移到详情面板。</td>
+      </tr>
+      <tr>
+        <td>录制开关</td>
+        <td>藏在「设置」弹窗的第一项，状态栏只读显示「采集中 / 未运行」</td>
+        <td>会话条最左的一级药丸按钮，红色实心=录制中、描边=已停；状态栏不再重复该信息。</td>
+      </tr>
+      <tr>
+        <td>统计口径</td>
+        <td>状态栏的 <code>total / errors / bytes / avg / slowest</code> 其实只对<b>当前页</b>求和，但读起来像全量</td>
+        <td>拆两处：会话条给<b>全量</b>（新接 <code>packet_aggregate</code>），状态条写明「已加载 300 / 1,203 条 · 还有 3 页」。</td>
+      </tr>
+      <tr>
+        <td>观测计数器</td>
+        <td>状态栏里和业务统计并排，全是红字</td>
+        <td>收进「健康」胶囊；正常只占一个绿点，异常变红并展开，每项带一句解释。</td>
+      </tr>
+      <tr>
+        <td>筛选暂停</td>
+        <td>chips 行末尾一句 <code>text-soft-400</code> 小字：「过滤生效中，实时追加暂停；清空搜索框恢复」</td>
+        <td>warning 色徽章「⏸ 实时追加已暂停」+「恢复实时」按钮（一键清筛选并回最新页），并给出「已过滤 N 条 / 命中 M 条」。</td>
+      </tr>
+      <tr>
+        <td>视图模式</td>
+        <td>列表 / 域名 / 时间轴三选一，切走列表就没有表格；时间轴硬顶 400 条且无筛选</td>
+        <td>列表恒为底座；域名行加「域」列（1366px 以下自动隐藏），时间轴加「只看 XHR」等快捷过滤并显式标注跨度与条数；选中态跨视图保持。</td>
+      </tr>
+      <tr>
+        <td>详情面板</td>
+        <td>宽度写死 <code>w-[340px]</code>；换记录要回列表点</td>
+        <td>可拖宽 320–720（默认 420）；顶部加 <code>↑ / ↓</code> 上一条/下一条；URL 可复制；主操作（存模板 / 重发）保留在概览。</td>
+      </tr>
+      <tr>
+        <td>响应体</td>
+        <td>「结构化解析」要点「解码」按钮才跑一次，结果不跟随记录</td>
+        <td>改成「原始 / 美化 / 结构化」三段渲染模式；结构化即自动跑一次解码器链，命中徽章外显，失败静默回落「美化」。</td>
+      </tr>
+      <tr>
+        <td>帧面板</td>
+        <td>帧按旧→新但没有任何提示（与列表方向相反）；无筛选</td>
+        <td>加方向说明 + <code>↑ 加载更早的 200 帧</code> 箭头；加「全部 / 发 / 收 / 仅文本」筛选；二进制帧标 warning 并注明 base64。</td>
+      </tr>
+      <tr>
+        <td>加载更早</td>
+        <td>列表底部一个按钮，用户得先滚到底才知道有更多</td>
+        <td>滚到底自动加载（哨兵），按钮保留为兜底；底部常显「已加载 300 / 1,203 条」。</td>
+      </tr>
+      <tr>
+        <td>空态</td>
+        <td>未选环境时只有一句「请先在上方选择一个环境」</td>
+        <td>未选环境给环境选择器；已选但未采集时，空态里直接放「开始抓包」并说明生效条件。</td>
+      </tr>
+      <tr>
+        <td>断点</td>
+        <td><b>只能配一条规则</b>（<code>BreakpointConfig{enabled, url, method}</code> 是每环境一条 HashMap）；暂停点固定「请求发出前」；待决队列在弹窗里，关掉就看不见；没有命中计数、没有一次性规则</td>
+        <td>独立一屏：<b>多条规则</b>、逐条命名与独立开关、可设资源类型 / 状态码 / 命中上限；暂停点可选<b>请求前 / 响应后</b>（响应后可改状态码与响应体）；右侧常驻待决队列并给每个请求计时；带命中计数、最近命中与「试匹配」。</td>
+      </tr>
+      <tr>
+        <td>导出</td>
+        <td>只有 HAR 一种格式，入口在「设置」弹窗底部的按钮里；导出范围固定为「当前已加载」；没有脱敏选项；完成后只弹一个 toast，文件落哪要自己找</td>
+        <td>检索条常驻「导出」按钮；范围可选（当前筛选 / 全部已捕获 / 仅勾选）、格式 4 种（HAR / JSONL / CSV / URL 清单）、内容与脱敏可勾；导出前置预估大小，完成后给完整路径 + 「打开所在文件夹」+ 最近导出列表。</td>
+      </tr>
+    </table>
+
+    <div class="note">
+      <b>不需要后端改动。</b>本稿用到的能力全部已经在 P0–P5 里落地：<code>aggregate</code>（P4）、解码器链（P3）、
+      帧分片合并（P2）、seq 游标分页（P1-γ）、观测计数器（P5）。这是一次纯前端的信息架构重构 ——
+      唯一的实现风险在「全量统计要不要轮询」：建议按需拉取（点开抽屉时取一次），不要跟着实时流刷新。
+    </div>
+  </section>
+
+</div>
+
+<script>
+/* ---------- 标签页切换 ---------- */
+document.querySelectorAll('nav.tabs button').forEach(function (b) {
+  b.addEventListener('click', function () {
+    document.querySelectorAll('nav.tabs button').forEach(function (x) { x.classList.remove('on'); });
+    document.querySelectorAll('.screen').forEach(function (x) { x.classList.remove('on'); });
+    b.classList.add('on');
+    document.getElementById(b.dataset.go).classList.add('on');
+  });
+});
+
+/* ---------- 模拟数据 ---------- */
+var METHOD = {
+  GET:  ['var(--success-a10)', 'var(--success)', 'var(--success-a24)'],
+  POST: ['var(--primary-a10)', 'var(--primary)', 'var(--primary-a24)'],
+  PUT:  ['var(--warning-a10)', 'var(--warning)', 'var(--warning-a24)'],
+  DEL:  ['var(--error-a10)',   'var(--error)',   'var(--error-a24)']
+};
+var TYPE = {
+  XHR:    ['var(--success-a10)', 'var(--success)', 'var(--success-a24)'],
+  Fetch:  ['var(--success-a10)', 'var(--success)', 'var(--success-a24)'],
+  Doc:    ['var(--primary-a10)', 'var(--primary)', 'var(--primary-a24)'],
+  Script: ['var(--warning-a10)', 'var(--warning)', 'var(--warning-a24)'],
+  CSS:    ['var(--warning-a10)', 'var(--warning)', 'var(--warning-a24)'],
+  Img:    ['var(--warning-a10)', 'var(--warning)', 'var(--warning-a24)'],
+  WS:     ['var(--error-a10)',   'var(--error)',   'var(--error-a24)']
+};
+var BAR = { Doc:'#535efd', XHR:'#1fc16b', Fetch:'#1fc16b', Script:'#fa7319', CSS:'#fa7319', Img:'#fa7319', WS:'#fb3748' };
+
+function tag(text, c, mono) {
+  return '<span class="tag' + (mono === false ? ' plain' : '') + '" style="background:' + c[0] +
+    ';color:' + c[1] + ';box-shadow:inset 0 0 0 1px ' + c[2] + '">' + text + '</span>';
+}
+function statusTag(s) {
+  var c = s < 300 ? METHOD.GET : (s < 400 ? METHOD.PUT : METHOD.DEL);
+  return tag(s, c);
+}
+
+/* 26 条贴近真实抓包的记录：方法 状态 类型 url 域 瀑布起点% 宽度% 大小 耗时 */
+var DATA = [
+  ['GET',200,'Doc','https://www.example.com/merchant/order','www.example.com',0,3,'12.4 KB',248],
+  ['GET',200,'CSS','https://static.example.com/app.7f2a1c.css','static.example.com',2,2,'18.2 KB',3,4],
+  ['GET',200,'Script','https://static.example.com/vendor.c41b.js','static.example.com',4,4,'142.6 KB',96],
+  ['GET',200,'Script','https://static.example.com/app.9de3.js','static.example.com',8,3,'88.1 KB',71],
+  ['GET',200,'XHR','https://api.example.com/api/v1/session/me','api.example.com',22,2,'1.4 KB',62],
+  ['POST',200,'XHR','https://api.example.com/api/v1/order/create?ts=1789638021','api.example.com',26,7,'1.2 KB',340],
+  ['GET',200,'XHR','https://api.example.com/api/v1/sign/key','api.example.com',33,2,'412 B',88],
+  ['POST',502,'Fetch','https://api.example.com/api/v1/pay/submit','api.example.com',36,41,'604 B',1900],
+  ['GET',302,'XHR','https://api.example.com/api/v1/order/2026091700412','api.example.com',38,3,'0 B',112],
+  ['GET',200,'WS','wss://gw.example.com/ws?token=eyJhbGci','gw.example.com',44,52,'36.2 KB',0],
+  ['GET',200,'XHR','https://api.example.com/api/v1/risk/check','api.example.com',46,9,'2.1 KB',430],
+  ['GET',200,'Img','https://img.example.com/avatar/9f31.png','img.example.com',12,2,'6.8 KB',28],
+  ['GET',200,'Img','https://img.example.com/banner/spring.webp','img.example.com',14,3,'64.2 KB',54],
+  ['GET',404,'XHR','https://api.example.com/api/v1/coupon/apply','api.example.com',58,3,'318 B',140],
+  ['POST',200,'XHR','https://api.example.com/api/v1/order/confirm','api.example.com',62,5,'980 B',260],
+  ['GET',200,'XHR','https://api.example.com/api/v1/user/profile','api.example.com',66,2,'2.6 KB',118],
+  ['GET',200,'Doc','https://www.example.com/merchant/order/detail','www.example.com',70,3,'9.1 KB',210],
+  ['GET',200,'CSS','https://static.example.com/detail.11ab.css','static.example.com',72,2,'7.4 KB',26],
+  ['GET',200,'Script','https://static.example.com/detail.77c0.js','static.example.com',74,4,'54.8 KB',62],
+  ['GET',200,'XHR','https://api.example.com/api/v1/order/2026091700412/logs','api.example.com',80,6,'14.2 KB',512],
+  ['GET',200,'Fetch','https://cdn.example.com/analytics/collect','cdn.example.com',84,2,'218 B',44],
+  ['GET',304,'Img','https://img.example.com/icon/success.svg','img.example.com',86,1,'0 B',12],
+  ['POST',200,'XHR','https://api.example.com/api/v1/order/track','api.example.com',88,3,'142 B',96],
+  ['GET',200,'Doc','https://www.example.com/merchant/home','www.example.com',92,4,'11.8 KB',232],
+  ['GET',200,'Script','https://static.example.com/home.2f91.js','static.example.com',94,3,'61.4 KB',74],
+  ['GET',200,'Fetch','https://cdn.example.com/config/flags.json','cdn.example.com',97,2,'1.1 KB',31]
+];
+
+function rowHtml(d, i, sel) {
+  var m = METHOD[d[0]] || METHOD.GET;
+  var t = TYPE[d[2]] || TYPE.XHR;
+  var color = (d[1] >= 400) ? '#fb3748' : (BAR[d[2]] || '#a3a3a3');
+  var op = (d[8] === 0) ? '.45' : '1';
+  return '<div class="trow' + (sel ? ' sel' : '') + '">' +
+    tag(d[0].slice(0, 4), m) +
+    statusTag(d[1]) +
+    tag(d[2].slice(0, 3), t, false) +
+    '<span class="u" title="' + d[3] + '">' + d[3] + '</span>' +
+    '<span class="host">' + d[4] + '</span>' +
+    '<span class="wf"><i style="left:' + d[5] + '%;width:' + Math.min(d[6], 100 - d[5]) +
+      '%;background:' + color + ';opacity:' + op + '"></i></span>' +
+    '<span class="num">' + d[7] + '</span>' +
+    '<span class="num">' + (d[8] >= 1000 ? (d[8] / 1000).toFixed(1) + ' s' : d[8] + ' ms') + '</span>' +
+    '</div>';
+}
+
+document.getElementById('rows').innerHTML = DATA.map(function (d, i) { return rowHtml(d, i, i === 5); }).join('');
+document.getElementById('rows-dim').innerHTML = DATA.slice(0, 11).map(function (d, i) { return rowHtml(d, i, false); }).join('');
+
+/* 时间轴泳道：只画业务请求，跳过静态资源（模拟"只看 XHR"过滤后） */
+var LANES = DATA.filter(function (d) { return d[2] === 'XHR' || d[2] === 'Fetch' || d[2] === 'WS'; });
+var SPAN = 4600;
+document.getElementById('lanes').innerHTML = LANES.map(function (d) {
+  var left = Math.min((d[8] / SPAN) * 100, 98);
+  var w = Math.max((Math.max(d[8], 40) / SPAN) * 100, 0.6);
+  var color = d[1] >= 400 ? '#fb3748' : (BAR[d[2]] || '#a3a3a3');
+  return '<div class="lane">' +
+    tag(d[0].slice(0, 4), METHOD[d[0]] || METHOD.GET) +
+    '<span class="u3">' + d[3].replace(/^https?:\/\//, '') + '</span>' +
+    '<span class="track"><i style="left:' + left + '%;width:' + w + '%;background:' + color + '"></i></span>' +
+    statusTag(d[1]) +
+    '<span style="width:56px;text-align:right;font-family:var(--mono);font-size:10px;color:var(--t-soft)">' +
+      d[8] + ' ms</span>' +
+    '</div>';
+}).join('');
+
+/* 详情面板拖宽 */
+(function () {
+  var grip = document.querySelector('.gripper');
+  var pane = document.querySelector('.pane-detail');
+  if (!grip || !pane) return;
+  var dragging = false;
+  grip.addEventListener('mousedown', function (e) { dragging = true; e.preventDefault(); });
+  window.addEventListener('mousemove', function (e) {
+    if (!dragging) return;
+    var box = pane.getBoundingClientRect();
+    var w = Math.min(720, Math.max(320, box.right - e.clientX));
+    pane.style.setProperty('--dw', w + 'px');
+  });
+  window.addEventListener('mouseup', function () { dragging = false; });
+})();
+
+/* 列表点击选中 */
+document.querySelectorAll('#rows .trow').forEach(function (r) {
+  r.addEventListener('click', function () {
+    document.querySelectorAll('#rows .trow').forEach(function (x) { x.classList.remove('sel'); });
+    r.classList.add('sel');
+  });
+});
+</script>
+</body>
+</html>
