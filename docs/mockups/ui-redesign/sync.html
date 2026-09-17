@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Forxy · 窗口同步</title>
+<style>
+  /* ============================================================
+     Forxy UI 设计稿共享样式 —— 与 ui-kit/src/styles/tokens.css 浅色主题一致
+     生成各页面设计稿时：整段 <style> 原样复制，只改页面内容和标注。
+     ============================================================ */
+  :root{
+    --primary:#535efd; --primary-a10:rgba(83,94,253,.10); --primary-a24:rgba(83,94,253,.24);
+    --success:#1fc16b; --success-a10:rgba(31,193,107,.10); --success-a24:rgba(31,193,107,.24);
+    --warning:#fa7319; --warning-a10:rgba(250,115,25,.10); --warning-a24:rgba(250,115,25,.24);
+    --error:#fb3748;   --error-a10:rgba(251,55,72,.10);   --error-a24:rgba(251,55,72,.24);
+    --info:#3b82f6;    --info-a10:rgba(59,130,246,.10);   --info-a24:rgba(59,130,246,.24);
+    --bg-white-0:#ffffff; --bg-weak-50:#f7f7f7;
+    --t-strong:#171717; --t-sub:#5c5c5c; --t-soft:#a3a3a3; --t-soft300:#d4d4d4;
+    --stroke:#ebebeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:#eef0f4;color:var(--t-strong);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+
+  /* ===== 画板外壳（设计稿画板，不是产品一部分） ===== */
+  .board{max-width:1500px;margin:0 auto;padding:26px 28px 90px}
+  .board-head h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-.01em}
+  .board-head .sub{margin:6px 0 0;font-size:12.5px;color:#6b7280;max-width:820px;line-height:1.7}
+  .board-head{margin-bottom:18px}
+  .crumb{font-size:11px;color:var(--t-soft);margin-bottom:4px}
+
+  /* ===== 桌面窗口 ===== */
+  .win{background:var(--bg-white-0);border-radius:12px;overflow:hidden;
+    box-shadow:0 0 0 1px rgba(16,24,40,.06),0 14px 36px -14px rgba(16,24,40,.22)}
+  .titlebar{height:34px;display:flex;align-items:center;background:var(--bg-white-0);border-bottom:1px solid var(--stroke);user-select:none}
+  .titlebar .t{flex:1;text-align:center;font-size:11px;color:var(--t-soft)}
+  .wbtn{width:46px;height:34px;display:grid;place-items:center;color:var(--t-sub)}
+  .wbtn.close:hover{background:var(--error);color:#fff}
+  .titlebar .lead{width:92px}
+
+  .win-body{display:grid;grid-template-columns:240px 1fr;background:var(--bg-white-0)}
+  @media(min-width:1700px){.win-body{grid-template-columns:280px 1fr}}
+
+  /* ===== 侧边栏 ===== */
+  .side{border-right:1px solid var(--stroke);padding:10px 10px 12px 20px;display:flex;flex-direction:column;min-height:640px}
+  .side .brand{display:flex;align-items:center;gap:10px;padding:6px 0 14px;font-weight:700;font-size:13px;letter-spacing:-.01em}
+  .side .brand .mark{width:22px;height:22px;border-radius:7px;background:linear-gradient(135deg,#535efd,#8b5cf6);
+    display:grid;place-items:center;color:#fff;font-size:12px;font-weight:800}
+  .side .grp{margin-top:14px;font-size:10px;color:var(--t-soft);padding:0 10px 6px;letter-spacing:.04em}
+  .side .grp:first-of-type{margin-top:2px}
+  .navit{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;font-size:12.5px;color:var(--t-sub);position:relative}
+  .navit .ico{width:18px;display:grid;place-items:center;font-size:13px;color:var(--t-soft)}
+  .navit.on{background:var(--primary-a10);color:var(--primary);font-weight:500}
+  .navit.on .ico{color:var(--primary)}
+  .navit:not(.on):hover{background:var(--bg-weak-50);color:var(--t-strong)}
+  .navit .cnt{margin-left:auto;font-size:10px;color:var(--t-soft);background:var(--bg-weak-50);border-radius:999px;padding:1px 7px}
+  .navit.on .cnt{background:var(--primary-a24);color:var(--primary)}
+  .side .foot{margin-top:auto;border-top:1px solid var(--stroke);padding-top:8px}
+
+  /* ===== 主内容 ===== */
+  .main{min-width:0;background:var(--bg-weak-50);display:flex;flex-direction:column}
+  .topbar{display:flex;align-items:center;gap:12px;padding:12px 28px;background:var(--bg-white-0);border-bottom:1px solid var(--stroke)}
+  .crumbs{font-size:12px;color:var(--t-soft)}
+  .crumbs b{color:var(--t-strong);font-weight:500}
+  .topsearch{margin-left:auto;display:flex;align-items:center;gap:8px;width:240px;height:30px;border-radius:8px;
+    background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;color:var(--t-soft);font-size:12px}
+  .topsearch .kbd{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:var(--t-soft);border:1px solid var(--stroke);
+    border-radius:4px;padding:1px 5px;background:#fff}
+
+  .page{padding:22px 28px 30px;flex:1}
+  .page-head{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+  .page-head h2{margin:0;font-size:19px;font-weight:600;letter-spacing:-.01em}
+  .page-head .desc{margin:5px 0 0;font-size:12px;color:var(--t-sub);max-width:680px;line-height:1.65}
+  .page-head .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .grow{flex:1}
+
+  /* ===== 组件：Metric 卡 ===== */
+  .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+  .metrics.c3{grid-template-columns:repeat(3,1fr)}
+  .metric{background:var(--bg-white-0);border-radius:10px;box-shadow:0 0 0 1px var(--stroke);padding:14px 16px}
+  .metric .lb{font-size:11px;color:var(--t-soft);display:flex;align-items:center;gap:6px}
+  .metric .v{font-size:24px;font-weight:700;margin-top:4px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .metric .v.acc{color:var(--primary)}
+  .metric .v.ok{color:var(--success)}
+  .metric .v.warn{color:var(--warning)}
+  .metric .hint{font-size:10.5px;color:var(--t-soft);margin-top:2px}
+  .pulse{width:8px;height:8px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+  @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
+
+  /* ===== 组件：卡片 ===== */
+  .card{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden}
+  .card + .card{margin-top:14px}
+  .card-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--stroke)}
+  .card-head h3{margin:0;font-size:13.5px;font-weight:600}
+  .card-head .desc{font-size:11.5px;color:var(--t-soft)}
+  .card-head .acts{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .card-body{padding:14px 16px}
+  .card-body.tight{padding:0}
+
+  /* ===== 组件：按钮 ===== */
+  .btn{display:inline-flex;align-items:center;gap:6px;border:0;border-radius:8px;padding:7px 14px;font-family:inherit;
+    font-size:12.5px;font-weight:500;cursor:pointer;background:var(--bg-white-0);color:var(--t-sub);
+    box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .btn:hover{background:var(--bg-weak-50)}
+  .btn.pri{background:var(--primary);color:#fff;box-shadow:none}
+  .btn.pri:hover{opacity:.92;background:var(--primary)}
+  .btn.danger{color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24);background:var(--bg-white-0)}
+  .btn.danger.fill{background:var(--error);color:#fff;box-shadow:none}
+  .btn.ghost{background:transparent;box-shadow:none}
+  .btn.sm{padding:4px 10px;font-size:11.5px;border-radius:7px}
+  .btn.xs{padding:2px 8px;font-size:11px;border-radius:6px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .iconbtn{display:inline-grid;place-items:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;
+    color:var(--t-sub);cursor:pointer;font-size:13px}
+  .iconbtn:hover{background:var(--bg-weak-50)}
+  .iconbtn.danger:hover{background:var(--error-a10);color:var(--error)}
+
+  /* ===== 组件：徽标 / chip ===== */
+  .badge{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2.5px 9px;font-size:11px;font-weight:500;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .badge .d{width:5px;height:5px;border-radius:50%;background:currentColor}
+  .badge.ok{background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .badge.warn{background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)}
+  .badge.err{background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .badge.pri{background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .badge.info{background:var(--info-a10);color:var(--info);box-shadow:inset 0 0 0 1px var(--info-a24)}
+  .badge.plain{background:transparent;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .chip{display:inline-flex;align-items:center;gap:5px;border-radius:6px;font-size:11px;padding:2px 7px;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .code{font-family:var(--mono);font-size:11px;background:var(--bg-weak-50);border-radius:4px;padding:1px 5px;color:var(--t-sub)}
+
+  /* ===== 组件：表格 ===== */
+  .tbl{width:100%}
+  .thead,.trow{display:grid;align-items:center;gap:10px;padding:0 16px}
+  .thead{height:34px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);
+    font-size:10px;letter-spacing:.05em;color:var(--t-soft);font-weight:500}
+  .trow{height:44px;border-bottom:1px solid var(--stroke);font-size:12.5px;background:var(--bg-white-0)}
+  .trow:last-child{border-bottom:0}
+  .trow:hover{background:var(--bg-weak-50)}
+  .trow.sel{background:var(--primary-a10)}
+  .cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cell.mono{font-family:var(--mono);font-size:11.5px}
+  .cell.sub{font-size:11px;color:var(--t-soft)}
+  .cell.strong{font-weight:500;color:var(--t-strong)}
+  .cell.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--t-sub)}
+  .checkbox{width:15px;height:15px;border-radius:4px;box-shadow:inset 0 0 0 1.5px var(--t-soft300);background:#fff;display:inline-block;flex:none}
+  .checkbox.on{background:var(--primary);box-shadow:none;position:relative}
+  .checkbox.on::after{content:"";position:absolute;left:4px;top:1.5px;width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+  .flag{display:inline-block;font-size:13px;line-height:1}
+  .tbl-foot{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--stroke);font-size:11.5px;color:var(--t-soft)}
+  .tbl-foot .acts{margin-left:auto;display:flex;gap:6px}
+
+  /* ===== 组件：工具条 / tabs / 搜索 ===== */
+  .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)}
+  .search{display:flex;align-items:center;gap:8px;border-radius:8px;background:var(--bg-weak-50);
+    box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;height:30px;min-width:200px}
+  .search input{border:0;background:transparent;outline:none;font-family:inherit;font-size:12px;width:100%;color:var(--t-strong)}
+  .search input::placeholder{color:var(--t-soft)}
+  .field{display:flex;align-items:center;gap:7px;border-radius:8px;padding:5px 10px;font-size:12px;color:var(--t-sub);
+    background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);height:30px}
+  .field.set{color:var(--primary);background:var(--primary-a10);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .field .cv{font-size:9px;color:var(--t-soft)}
+  .seg{display:inline-flex;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .seg button{cursor:pointer;border:0;background:var(--bg-white-0);color:var(--t-sub);font-family:inherit;font-size:11.5px;padding:5px 11px}
+  .seg button.on{background:var(--primary-a10);color:var(--primary);font-weight:600}
+  .tabs{display:flex;gap:4px;flex-wrap:wrap}
+  .tabs .tab{border-radius:8px;padding:5px 12px;font-size:12px;color:var(--t-sub);background:transparent;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+  .tabs .tab.on{background:var(--primary);color:#fff;font-weight:500}
+  .tabs .tab:not(.on){box-shadow:inset 0 0 0 1px var(--stroke);background:var(--bg-white-0)}
+  .tabs .tab .n{font-size:10px;border-radius:999px;padding:0 6px;background:rgba(255,255,255,.25)}
+  .tabs .tab:not(.on) .n{background:var(--bg-weak-50);color:var(--t-soft)}
+
+  /* ===== 组件：空状态 ===== */
+  .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:44px 20px;text-align:center}
+  .empty .ico{width:56px;height:56px;border-radius:16px;background:var(--primary-a10);display:grid;place-items:center;font-size:24px;margin-bottom:6px}
+  .empty h4{margin:0;font-size:14px;font-weight:600}
+  .empty p{margin:0;font-size:12px;color:var(--t-sub);max-width:420px;line-height:1.7}
+  .empty .acts{display:flex;gap:8px;margin-top:10px}
+
+  /* ===== 组件：弹窗示意 ===== */
+  .modal-dim{position:absolute;inset:0;background:rgba(23,23,23,.35);border-radius:12px;display:grid;place-items:center;z-index:5}
+  .modal{width:460px;max-width:92%;background:var(--bg-white-0);border-radius:12px;box-shadow:0 24px 60px -12px rgba(16,24,40,.4);overflow:hidden}
+  .modal .mh{padding:14px 18px 0;font-size:14px;font-weight:600}
+  .modal .mb{padding:10px 18px 16px;font-size:12.5px;color:var(--t-sub);line-height:1.7}
+  .modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--stroke);background:var(--bg-weak-50)}
+  .form-row{margin-bottom:10px}
+  .form-row label{display:block;font-size:11.5px;color:var(--t-sub);margin-bottom:4px}
+  .input{width:100%;height:32px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;font-size:12.5px;font-family:inherit;background:var(--bg-white-0);color:var(--t-strong)}
+
+  /* ===== 状态栏（抓包等页面用） ===== */
+  .statusbar{display:flex;align-items:center;gap:12px;padding:7px 16px;border-top:1px solid var(--stroke);
+    background:var(--bg-white-0);font-size:11px;color:var(--t-soft);font-variant-numeric:tabular-nums}
+  .statusbar .dot{width:7px;height:7px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+
+  /* ===== 设计说明标注区 ===== */
+  .notes{margin-top:26px;background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);padding:20px 24px}
+  .notes h3{margin:0 0 4px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .notes h3 .tagx{font-size:10px;font-weight:600;color:var(--primary);background:var(--primary-a10);
+    border-radius:999px;padding:2px 9px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .notes .lead{font-size:12px;color:var(--t-sub);margin:0 0 14px;line-height:1.7}
+  .notes ol{margin:0;padding:0;list-style:none;counter-reset:n;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:900px){.notes ol{grid-template-columns:1fr}}
+  .notes li{counter-increment:n;background:var(--bg-weak-50);border-radius:10px;padding:12px 14px 12px 40px;position:relative;font-size:12px;line-height:1.75;color:var(--t-sub)}
+  .notes li::before{content:counter(n);position:absolute;left:13px;top:12px;width:18px;height:18px;border-radius:6px;
+    background:var(--primary);color:#fff;font-size:10.5px;font-weight:700;display:grid;place-items:center}
+  .notes li b{color:var(--t-strong)}
+  .notes li .code{font-size:10.5px}
+
+  /* page-specific */
+  .syncgrp{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden;margin-bottom:14px}
+  .syncgrp.paused{box-shadow:inset 0 0 0 1px var(--t-soft300);opacity:.92}
+  .syncgrp .gh{display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--stroke)}
+  .syncgrp .gh .ic{width:30px;height:30px;border-radius:9px;background:var(--primary-a10);color:var(--primary);display:grid;place-items:center;font-size:15px}
+  .syncgrp.paused .gh .ic{background:var(--bg-weak-50);color:var(--t-soft)}
+  .syncgrp .gh .nm{font-weight:600;font-size:14px}
+  .syncgrp .gh .acts{margin-left:auto;display:flex;gap:8px}
+  .syncgrp .ctrl{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:11px 16px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50)}
+  .syncgrp .members{display:flex;flex-wrap:wrap;gap:7px;padding:12px 16px}
+  .mchip{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 11px;font-size:11.5px;
+    background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);color:var(--t-sub)}
+  .mchip .dot{width:7px;height:7px;border-radius:50%;background:var(--success)}
+  .mchip.main{background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .mchip.off{color:var(--t-soft300);text-decoration:line-through;background:transparent;box-shadow:inset 0 0 0 1px var(--t-soft300)}
+  .mchip.off .dot{background:var(--t-soft300)}
+  .toggle{display:inline-flex;align-items:center;gap:7px;font-size:11.5px;color:var(--t-sub)}
+  .tg{width:34px;height:19px;border-radius:999px;background:var(--success);position:relative;cursor:pointer;flex:none}
+  .tg::after{content:"";position:absolute;right:2px;top:2px;width:15px;height:15px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+  .tg.off{background:var(--t-soft300)}
+  .tg.off::after{right:auto;left:2px}
+  .tbl.sync .thead,.tbl.sync .trow{grid-template-columns:24px 2.4fr .9fr 1.4fr 1.1fr .9fr}
+  .badge.syncing{background:var(--info-a10);color:var(--info);box-shadow:inset 0 0 0 1px var(--info-a24)}
+  .badge.syncing .d{background:var(--info);animation:blink 1.4s infinite}
+</style>
+</head>
+<body>
+<div class="board">
+  <div class="board-head">
+    <div class="crumb">Forxy UI 重设计 · 设计稿</div>
+    <h1>窗口同步</h1>
+    <p class="sub">把多个浏览器窗口的操作（点击、输入、滚动、打开标签页）实时对齐，常用于矩阵养号与协同演示。本稿重点：把「进行中的同步组」做成可视卡片（布局切换 + 成员主控态 + 剔除态），并用环境选择表承载勾选启动与「同步中」状态。</p>
+  </div>
+
+  <div class="win" style="position:relative">
+    <!-- 标题栏：居中 Forxy，右侧 Windows 窗口按钮 -->
+    <div class="titlebar">
+      <span class="lead"></span>
+      <span class="t">Forxy</span>
+      <span class="lead" style="display:flex">
+        <span class="wbtn">—</span><span class="wbtn">▢</span><span class="wbtn close">✕</span>
+      </span>
+    </div>
+
+    <div class="win-body">
+      <!-- 侧边栏：按当前页面把对应 .navit 加 .on；右上 cnt 徽标可选 -->
+      <aside class="side">
+        <div class="brand"><span class="mark">F</span><span>Forxy</span></div>
+
+        <div class="grp">环境</div>
+        <div class="navit" id="nav-browsers"><span class="ico">▦</span>浏览器环境</div>
+        <div class="navit" id="nav-runtime"><span class="ico">◔</span>运行中</div>
+        <div class="navit" id="nav-projects"><span class="ico">▤</span>项目</div>
+        <div class="navit on" id="nav-sync"><span class="ico">⇄</span>窗口同步 <span class="cnt">2</span></div>
+
+        <div class="grp">账号与操作</div>
+        <div class="navit" id="nav-accounts"><span class="ico">◉</span>账号池</div>
+        <div class="navit" id="nav-sms"><span class="ico">✉</span>接码中心</div>
+
+        <div class="grp">网络</div>
+        <div class="navit" id="nav-proxies"><span class="ico">⛓</span>代理</div>
+        <div class="navit" id="nav-proxy-pool"><span class="ico">≋</span>代理池</div>
+        <div class="navit" id="nav-network-hooks"><span class="ico">♆</span>网络拦截</div>
+        <div class="navit" id="nav-test-cases"><span class="ico">☑</span>测试用例</div>
+        <div class="navit" id="nav-replays"><span class="ico">↻</span>协议重放器</div>
+        <div class="navit" id="nav-packets"><span class="ico">📡</span>抓包面板</div>
+
+        <div class="grp">自动化</div>
+        <div class="navit" id="nav-scripts"><span class="ico">▶</span>自动化脚本</div>
+        <div class="navit" id="nav-ui-replays"><span class="ico">⏺</span>UI 回放</div>
+        <div class="navit" id="nav-schedules"><span class="ico">🕐</span>定时任务</div>
+
+        <div class="grp">指纹资产</div>
+        <div class="navit" id="nav-fingerprints"><span class="ico">✦</span>指纹库</div>
+        <div class="navit" id="nav-fingerprint-templates"><span class="ico">❖</span>指纹模板</div>
+        <div class="navit" id="nav-fingerprint-check"><span class="ico">👁</span>指纹检测</div>
+        <div class="navit" id="nav-extensions"><span class="ico">🧩</span>扩展</div>
+        <div class="navit" id="nav-bookmarks"><span class="ico">★</span>书签</div>
+
+        <div class="grp">系统</div>
+        <div class="navit" id="nav-engines"><span class="ico">⚙</span>浏览器引擎</div>
+        <div class="navit" id="nav-reports"><span class="ico">📈</span>报告</div>
+        <div class="navit" id="nav-trash"><span class="ico">🗑</span>回收站</div>
+        <div class="navit" id="nav-api"><span class="ico">⌘</span>API</div>
+        <div class="navit" id="nav-settings"><span class="ico">⚒</span>设置</div>
+
+        <div class="foot">
+          <div class="navit"><span class="ico">✦</span>AI 助手</div>
+          <div class="navit"><span class="ico">◑</span>浅色主题</div>
+        </div>
+      </aside>
+
+      <!-- 主内容区 -->
+      <div class="main">
+        <div class="topbar">
+          <span class="crumbs">Workspace / <b>窗口同步</b></span>
+          <span class="topsearch">🔍 搜索…<span class="kbd">Ctrl K</span></span>
+        </div>
+
+        <div class="page">
+          <!-- 标题行 -->
+          <div class="page-head">
+            <div>
+              <h2>窗口同步</h2>
+              <p class="desc">勾选 2 个及以上运行中的窗口即可开始同步；主控窗的操作会实时镜像到其余成员窗。</p>
+            </div>
+            <div class="acts">
+              <button class="btn pri">同步启动 <span class="badge" style="background:rgba(255,255,255,.2);color:#fff;box-shadow:none">3</span></button>
+            </div>
+          </div>
+
+          <!-- 进行中的同步组卡片 1 -->
+          <div class="syncgrp">
+            <div class="gh">
+              <span class="ic">⇄</span>
+              <span class="nm">默认同步组</span>
+              <span class="badge info">4 个同步中</span>
+              <div class="acts">
+                <button class="btn xs">暂停</button>
+                <button class="btn xs danger">全部停止</button>
+              </div>
+            </div>
+            <div class="ctrl">
+              <div class="seg">
+                <button class="on">▤ 平铺 row</button>
+                <button>▦ 网格 grid</button>
+                <button>⧉ 层叠 cascade</button>
+              </div>
+              <span class="toggle">同步标签页：<span class="tg"></span></span>
+              <span class="cell sub" style="margin-left:auto">主控窗：TikTok-US-01</span>
+            </div>
+            <div class="members">
+              <span class="mchip main"><span class="dot"></span>TikTok-US-01 · 主控</span>
+              <span class="mchip"><span class="dot"></span>TikTok-US-02</span>
+              <span class="mchip"><span class="dot"></span>TikTok-US-03</span>
+              <span class="mchip"><span class="dot"></span>TikTok-BR-09</span>
+              <span class="mchip off"><span class="dot"></span>TikTok-US-07 · 已剔除</span>
+            </div>
+          </div>
+
+          <!-- 进行中的同步组卡片 2（已暂停） -->
+          <div class="syncgrp paused">
+            <div class="gh">
+              <span class="ic">⇄</span>
+              <span class="nm">电商铺货组</span>
+              <span class="badge plain">已暂停 · 2 个</span>
+              <div class="acts">
+                <button class="btn xs">继续</button>
+                <button class="btn xs danger">全部停止</button>
+              </div>
+            </div>
+            <div class="ctrl">
+              <div class="seg">
+                <button>▤ 平铺 row</button>
+                <button class="on">▦ 网格 grid</button>
+                <button>⧉ 层叠 cascade</button>
+              </div>
+              <span class="toggle">同步标签页：<span class="tg off"></span></span>
+              <span class="cell sub" style="margin-left:auto">主控窗：Amazon-UK-02</span>
+            </div>
+            <div class="members">
+              <span class="mchip main"><span class="dot"></span>Amazon-UK-02 · 主控</span>
+              <span class="mchip"><span class="dot"></span>Shopee-TH-03</span>
+            </div>
+          </div>
+
+          <!-- 环境选择表 -->
+          <div class="card">
+            <div class="card-head">
+              <h3>选择要同步的窗口</h3>
+              <span class="desc">勾选运行中的窗口并点击右上「同步启动」</span>
+              <div class="acts">
+                <span class="badge pri">已选 3</span>
+                <div class="search"><span>🔍</span><input placeholder="搜索名称 / 备注"></div>
+              </div>
+            </div>
+            <div class="card-body tight">
+              <div class="tbl sync">
+                <div class="thead">
+                  <span></span><span>名称</span><span>状态</span><span>备注</span><span>上次运行</span><span>操作</span>
+                </div>
+
+                <div class="trow sel">
+                  <span class="checkbox on"></span>
+                  <span class="cell strong">TikTok-US-01 <span class="badge syncing"><span class="d"></span>同步中</span></span>
+                  <span class="cell"><span class="badge ok"><span class="d"></span>运行中</span></span>
+                  <span class="cell sub">美国 TikTok 矩阵</span>
+                  <span class="cell sub">2026-09-17 09:12</span>
+                  <span class="cell"><button class="btn xs danger">停止</button></span>
+                </div>
+
+                <div class="trow sel">
+                  <span class="checkbox on"></span>
+                  <span class="cell strong">TikTok-US-02 <span class="badge syncing"><span class="d"></span>同步中</span></span>
+                  <span class="cell"><span class="badge ok"><span class="d"></span>运行中</span></span>
+                  <span class="cell sub">美国 TikTok 矩阵</span>
+                  <span class="cell sub">2026-09-17 09:12</span>
+                  <span class="cell"><button class="btn xs danger">停止</button></span>
+                </div>
+
+                <div class="trow">
+                  <span class="checkbox"></span>
+                  <span class="cell strong">TikTok-US-03 <span class="badge syncing"><span class="d"></span>同步中</span></span>
+                  <span class="cell"><span class="badge ok"><span class="d"></span>运行中</span></span>
+                  <span class="cell sub">美国 TikTok 矩阵</span>
+                  <span class="cell sub">2026-09-17 09:10</span>
+                  <span class="cell"><button class="btn xs danger">停止</button></span>
+                </div>
+
+                <div class="trow sel">
+                  <span class="checkbox on"></span>
+                  <span class="cell strong">TikTok-BR-09</span>
+                  <span class="cell"><span class="badge ok"><span class="d"></span>运行中</span></span>
+                  <span class="cell sub">巴西矩阵</span>
+                  <span class="cell sub">2026-09-14 18:09</span>
+                  <span class="cell"><button class="btn xs">打开窗口</button></span>
+                </div>
+
+                <div class="trow">
+                  <span class="checkbox"></span>
+                  <span class="cell strong">Amazon-UK-02</span>
+                  <span class="cell"><span class="badge ok"><span class="d"></span>运行中</span></span>
+                  <span class="cell sub">英国站自养号</span>
+                  <span class="cell sub">2026-09-17 08:30</span>
+                  <span class="cell"><button class="btn xs">打开窗口</button></span>
+                </div>
+
+                <div class="trow">
+                  <span class="checkbox"></span>
+                  <span class="cell strong">Shopee-TH-03</span>
+                  <span class="cell"><span class="badge ok"><span class="d"></span>运行中</span></span>
+                  <span class="cell sub">泰国店群养号</span>
+                  <span class="cell sub">2026-09-17 09:40</span>
+                  <span class="cell"><button class="btn xs">打开窗口</button></span>
+                </div>
+
+                <div class="trow">
+                  <span class="checkbox"></span>
+                  <span class="cell strong">Facebook-AD-07</span>
+                  <span class="cell"><span class="badge">空闲</span></span>
+                  <span class="cell sub">广告投放 BM 号</span>
+                  <span class="cell sub">2026-09-15 14:22</span>
+                  <span class="cell"><button class="btn xs" disabled>打开窗口</button></span>
+                </div>
+              </div>
+              <div class="tbl-foot">
+                <span>共 7 个窗口 · 已选 3 个可同步</span>
+                <span class="acts">
+                  <button class="btn xs">全选运行中的</button>
+                  <button class="btn xs pri">同步启动</button>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设计说明：6~10 条，覆盖布局 / 关键组件 / 交互 / 状态与边界 -->
+  <section class="notes">
+    <h3>设计说明 <span class="tagx">sync</span></h3>
+    <p class="lead">窗口同步页分两段：上段是「进行中的同步组」实时卡片，下段是「选择窗口」启动表。以下为设计取舍。</p>
+    <ol>
+      <li><b>同步启动按钮动态计数。</b>右上 <span class="code">.btn.pri</span>「同步启动」在勾选 ≥2 个时显示数量徽标（白底半透明 <span class="code">.badge</span>），&lt;2 时禁用并提示「至少选择 2 个窗口」，避免无效操作。</li>
+      <li><b>同步组卡片结构。</b>每张 <span class="code">.syncgrp</span>＝标题行（⇄ 图标 + 组名 +「{n} 个同步中」<span class="code">.badge.info</span> + 暂停/全部停止）/ 控制行 / 成员行，把运行态、布局、成员三要素收进一张卡。</li>
+      <li><b>布局切换三态。</b>控制行用 <span class="code">.seg</span> 提供 row / grid / cascade 三种窗口排布，选中态用 <span class="code">--primary-a10</span> 高亮；切换即时重排成员窗，无需二次确认。</li>
+      <li><b>同步标签页开关。</b>「同步标签页: 开」用 <span class="code">.tg</span> 开关（绿=开 / 灰 <span class="code">.off</span>=关），开启时主控新建/切换标签页会同步到成员窗；关闭只同步操作不传标签结构。</li>
+      <li><b>成员主控与剔除态。</b>成员用 <span class="code">.mchip</span>：绿点 <span class="code">.mchip.main</span> 标记主控窗（操作镜像源），普通成员灰点，被剔除成员用 <span class="code">.mchip.off</span> 划线置灰，状态一目了然。</li>
+      <li><b>暂停 / 继续对称。</b>运行组显示「暂停 + 全部停止」；已暂停组（<span class="code">.syncgrp.paused</span> 降透明度）显示「继续 + 全部停止」，停止为 destructive 用 <span class="code">.btn.xs.danger</span> 描边。</li>
+      <li><b>环境选择表。</b><span class="code">.tbl.sync</span> 列＝复选框 / 名称 / 状态 / 备注 / 上次运行 / 操作；组内成员名称后挂蓝色「同步中」<span class="code">.badge.syncing</span>（带呼吸点），未同步但运行中的显示「打开窗口」。</li>
+      <li><b>勾选即选中。</b>勾选行加 <span class="code">.trow.sel</span> 主色底色，表头实时回显「已选 N」；空闲环境不可勾选（操作按钮 <span class="code">:disabled</span>），防止把非运行窗口拉进同步。</li>
+      <li><b>空状态与边界。</b>无任何运行窗口时，表区显示 <span class="code">.empty</span>「没有可用于同步的窗口」+ 引导「去运行中页启动窗口」；同步中若某成员掉线，其 chip 转 <span class="code">.mchip.off</span> 并提示「已离线，已自动剔除」。</li>
+      <li><b>相对现版改进。</b>旧版同步只在小弹窗里罗列窗口；本稿改成页面级「组卡片 + 启动表」双区，主控态、布局、标签页开关与剔除态全部外显，多组并行时不再互相干扰。</li>
+    </ol>
+  </section>
+</div>
+</body>
+</html>

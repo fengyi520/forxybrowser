@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Forxy · 指纹检测 Fingerprint Check</title>
+<style>
+  /* ============================================================
+     Forxy UI 设计稿共享样式 —— 与 ui-kit/src/styles/tokens.css 浅色主题一致
+     生成各页面设计稿时：整段 <style> 原样复制，只改页面内容和标注。
+     ============================================================ */
+  :root{
+    --primary:#535efd; --primary-a10:rgba(83,94,253,.10); --primary-a24:rgba(83,94,253,.24);
+    --success:#1fc16b; --success-a10:rgba(31,193,107,.10); --success-a24:rgba(31,193,107,.24);
+    --warning:#fa7319; --warning-a10:rgba(250,115,25,.10); --warning-a24:rgba(250,115,25,.24);
+    --error:#fb3748;   --error-a10:rgba(251,55,72,.10);   --error-a24:rgba(251,55,72,.24);
+    --info:#3b82f6;    --info-a10:rgba(59,130,246,.10);   --info-a24:rgba(59,130,246,.24);
+    --bg-white-0:#ffffff; --bg-weak-50:#f7f7f7;
+    --t-strong:#171717; --t-sub:#5c5c5c; --t-soft:#a3a3a3; --t-soft300:#d4d4d4;
+    --stroke:#ebebeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:#eef0f4;color:var(--t-strong);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+
+  /* ===== 画板外壳（设计稿画板，不是产品一部分） ===== */
+  .board{max-width:1500px;margin:0 auto;padding:26px 28px 90px}
+  .board-head h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-.01em}
+  .board-head .sub{margin:6px 0 0;font-size:12.5px;color:#6b7280;max-width:820px;line-height:1.7}
+  .board-head{margin-bottom:18px}
+  .crumb{font-size:11px;color:var(--t-soft);margin-bottom:4px}
+
+  /* ===== 桌面窗口 ===== */
+  .win{background:var(--bg-white-0);border-radius:12px;overflow:hidden;
+    box-shadow:0 0 0 1px rgba(16,24,40,.06),0 14px 36px -14px rgba(16,24,40,.22)}
+  .titlebar{height:34px;display:flex;align-items:center;background:var(--bg-white-0);border-bottom:1px solid var(--stroke);user-select:none}
+  .titlebar .t{flex:1;text-align:center;font-size:11px;color:var(--t-soft)}
+  .wbtn{width:46px;height:34px;display:grid;place-items:center;color:var(--t-sub)}
+  .wbtn.close:hover{background:var(--error);color:#fff}
+  .titlebar .lead{width:92px}
+
+  .win-body{display:grid;grid-template-columns:240px 1fr;background:var(--bg-white-0)}
+  @media(min-width:1700px){.win-body{grid-template-columns:280px 1fr}}
+
+  /* ===== 侧边栏 ===== */
+  .side{border-right:1px solid var(--stroke);padding:10px 10px 12px 20px;display:flex;flex-direction:column;min-height:640px}
+  .side .brand{display:flex;align-items:center;gap:10px;padding:6px 0 14px;font-weight:700;font-size:13px;letter-spacing:-.01em}
+  .side .brand .mark{width:22px;height:22px;border-radius:7px;background:linear-gradient(135deg,#535efd,#8b5cf6);
+    display:grid;place-items:center;color:#fff;font-size:12px;font-weight:800}
+  .side .grp{margin-top:14px;font-size:10px;color:var(--t-soft);padding:0 10px 6px;letter-spacing:.04em}
+  .side .grp:first-of-type{margin-top:2px}
+  .navit{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;font-size:12.5px;color:var(--t-sub);position:relative}
+  .navit .ico{width:18px;display:grid;place-items:center;font-size:13px;color:var(--t-soft)}
+  .navit.on{background:var(--primary-a10);color:var(--primary);font-weight:500}
+  .navit.on .ico{color:var(--primary)}
+  .navit:not(.on):hover{background:var(--bg-weak-50);color:var(--t-strong)}
+  .navit .cnt{margin-left:auto;font-size:10px;color:var(--t-soft);background:var(--bg-weak-50);border-radius:999px;padding:1px 7px}
+  .navit.on .cnt{background:var(--primary-a24);color:var(--primary)}
+  .side .foot{margin-top:auto;border-top:1px solid var(--stroke);padding-top:8px}
+
+  /* ===== 主内容 ===== */
+  .main{min-width:0;background:var(--bg-weak-50);display:flex;flex-direction:column}
+  .topbar{display:flex;align-items:center;gap:12px;padding:12px 28px;background:var(--bg-white-0);border-bottom:1px solid var(--stroke)}
+  .crumbs{font-size:12px;color:var(--t-soft)}
+  .crumbs b{color:var(--t-strong);font-weight:500}
+  .topsearch{margin-left:auto;display:flex;align-items:center;gap:8px;width:240px;height:30px;border-radius:8px;
+    background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;color:var(--t-soft);font-size:12px}
+  .topsearch .kbd{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:var(--t-soft);border:1px solid var(--stroke);
+    border-radius:4px;padding:1px 5px;background:#fff}
+
+  .page{padding:22px 28px 30px;flex:1}
+  .page-head{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+  .page-head h2{margin:0;font-size:19px;font-weight:600;letter-spacing:-.01em}
+  .page-head .desc{margin:5px 0 0;font-size:12px;color:var(--t-sub);max-width:680px;line-height:1.65}
+  .page-head .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .grow{flex:1}
+
+  /* ===== 组件：Metric 卡 ===== */
+  .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+  .metrics.c3{grid-template-columns:repeat(3,1fr)}
+  .metric{background:var(--bg-white-0);border-radius:10px;box-shadow:0 0 0 1px var(--stroke);padding:14px 16px}
+  .metric .lb{font-size:11px;color:var(--t-soft);display:flex;align-items:center;gap:6px}
+  .metric .v{font-size:24px;font-weight:700;margin-top:4px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .metric .v.acc{color:var(--primary)}
+  .metric .v.ok{color:var(--success)}
+  .metric .v.warn{color:var(--warning)}
+  .metric .hint{font-size:10.5px;color:var(--t-soft);margin-top:2px}
+  .pulse{width:8px;height:8px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+  @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
+
+  /* ===== 组件：卡片 ===== */
+  .card{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden}
+  .card + .card{margin-top:14px}
+  .card-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--stroke)}
+  .card-head h3{margin:0;font-size:13.5px;font-weight:600}
+  .card-head .desc{font-size:11.5px;color:var(--t-soft)}
+  .card-head .acts{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .card-body{padding:14px 16px}
+  .card-body.tight{padding:0}
+
+  /* ===== 组件：按钮 ===== */
+  .btn{display:inline-flex;align-items:center;gap:6px;border:0;border-radius:8px;padding:7px 14px;font-family:inherit;
+    font-size:12.5px;font-weight:500;cursor:pointer;background:var(--bg-white-0);color:var(--t-sub);
+    box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .btn:hover{background:var(--bg-weak-50)}
+  .btn.pri{background:var(--primary);color:#fff;box-shadow:none}
+  .btn.pri:hover{opacity:.92;background:var(--primary)}
+  .btn.danger{color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24);background:var(--bg-white-0)}
+  .btn.danger.fill{background:var(--error);color:#fff;box-shadow:none}
+  .btn.ghost{background:transparent;box-shadow:none}
+  .btn.sm{padding:4px 10px;font-size:11.5px;border-radius:7px}
+  .btn.xs{padding:2px 8px;font-size:11px;border-radius:6px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .iconbtn{display:inline-grid;place-items:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;
+    color:var(--t-sub);cursor:pointer;font-size:13px}
+  .iconbtn:hover{background:var(--bg-weak-50)}
+  .iconbtn.danger:hover{background:var(--error-a10);color:var(--error)}
+
+  /* ===== 组件：徽标 / chip ===== */
+  .badge{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2.5px 9px;font-size:11px;font-weight:500;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .badge .d{width:5px;height:5px;border-radius:50%;background:currentColor}
+  .badge.ok{background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .badge.warn{background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)}
+  .badge.err{background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .badge.pri{background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .badge.info{background:var(--info-a10);color:var(--info);box-shadow:inset 0 0 0 1px var(--info-a24)}
+  .badge.plain{background:transparent;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .chip{display:inline-flex;align-items:center;gap:5px;border-radius:6px;font-size:11px;padding:2px 7px;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .code{font-family:var(--mono);font-size:11px;background:var(--bg-weak-50);border-radius:4px;padding:1px 5px;color:var(--t-sub)}
+
+  /* ===== 组件：表格 ===== */
+  .tbl{width:100%}
+  .thead,.trow{display:grid;align-items:center;gap:10px;padding:0 16px}
+  .thead{height:34px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);
+    font-size:10px;letter-spacing:.05em;color:var(--t-soft);font-weight:500}
+  .trow{height:44px;border-bottom:1px solid var(--stroke);font-size:12.5px;background:var(--bg-white-0)}
+  .trow:last-child{border-bottom:0}
+  .trow:hover{background:var(--bg-weak-50)}
+  .trow.sel{background:var(--primary-a10)}
+  .cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cell.mono{font-family:var(--mono);font-size:11.5px}
+  .cell.sub{font-size:11px;color:var(--t-soft)}
+  .cell.strong{font-weight:500;color:var(--t-strong)}
+  .cell.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--t-sub)}
+  .checkbox{width:15px;height:15px;border-radius:4px;box-shadow:inset 0 0 0 1.5px var(--t-soft300);background:#fff;display:inline-block;flex:none}
+  .checkbox.on{background:var(--primary);box-shadow:none;position:relative}
+  .checkbox.on::after{content:"";position:absolute;left:4px;top:1.5px;width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+  .flag{display:inline-block;font-size:13px;line-height:1}
+  .tbl-foot{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--stroke);font-size:11.5px;color:var(--t-soft)}
+  .tbl-foot .acts{margin-left:auto;display:flex;gap:6px}
+
+  /* ===== 组件：工具条 / tabs / 搜索 ===== */
+  .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)}
+  .search{display:flex;align-items:center;gap:8px;border-radius:8px;background:var(--bg-weak-50);
+    box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;height:30px;min-width:200px}
+  .search input{border:0;background:transparent;outline:none;font-family:inherit;font-size:12px;width:100%;color:var(--t-strong)}
+  .search input::placeholder{color:var(--t-soft)}
+  .field{display:flex;align-items:center;gap:7px;border-radius:8px;padding:5px 10px;font-size:12px;color:var(--t-sub);
+    background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);height:30px}
+  .field.set{color:var(--primary);background:var(--primary-a10);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .field .cv{font-size:9px;color:var(--t-soft)}
+  .seg{display:inline-flex;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .seg button{cursor:pointer;border:0;background:var(--bg-white-0);color:var(--t-sub);font-family:inherit;font-size:11.5px;padding:5px 11px}
+  .seg button.on{background:var(--primary-a10);color:var(--primary);font-weight:600}
+  .tabs{display:flex;gap:4px;flex-wrap:wrap}
+  .tabs .tab{border-radius:8px;padding:5px 12px;font-size:12px;color:var(--t-sub);background:transparent;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+  .tabs .tab.on{background:var(--primary);color:#fff;font-weight:500}
+  .tabs .tab:not(.on){box-shadow:inset 0 0 0 1px var(--stroke);background:var(--bg-white-0)}
+  .tabs .tab .n{font-size:10px;border-radius:999px;padding:0 6px;background:rgba(255,255,255,.25)}
+  .tabs .tab:not(.on) .n{background:var(--bg-weak-50);color:var(--t-soft)}
+
+  /* ===== 组件：空状态 ===== */
+  .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:44px 20px;text-align:center}
+  .empty .ico{width:56px;height:56px;border-radius:16px;background:var(--primary-a10);display:grid;place-items:center;font-size:24px;margin-bottom:6px}
+  .empty h4{margin:0;font-size:14px;font-weight:600}
+  .empty p{margin:0;font-size:12px;color:var(--t-sub);max-width:420px;line-height:1.7}
+  .empty .acts{display:flex;gap:8px;margin-top:10px}
+
+  /* ===== 组件：弹窗示意 ===== */
+  .modal-dim{position:absolute;inset:0;background:rgba(23,23,23,.35);border-radius:12px;display:grid;place-items:center;z-index:5}
+  .modal{width:460px;max-width:92%;background:var(--bg-white-0);border-radius:12px;box-shadow:0 24px 60px -12px rgba(16,24,40,.4);overflow:hidden}
+  .modal .mh{padding:14px 18px 0;font-size:14px;font-weight:600}
+  .modal .mb{padding:10px 18px 16px;font-size:12.5px;color:var(--t-sub);line-height:1.7}
+  .modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--stroke);background:var(--bg-weak-50)}
+  .form-row{margin-bottom:10px}
+  .form-row label{display:block;font-size:11.5px;color:var(--t-sub);margin-bottom:4px}
+  .input{width:100%;height:32px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;font-size:12.5px;font-family:inherit;background:var(--bg-white-0);color:var(--t-strong)}
+
+  /* ===== 状态栏（抓包等页面用） ===== */
+  .statusbar{display:flex;align-items:center;gap:12px;padding:7px 16px;border-top:1px solid var(--stroke);
+    background:var(--bg-white-0);font-size:11px;color:var(--t-sub);font-variant-numeric:tabular-nums}
+  .statusbar .dot{width:7px;height:7px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+
+  /* ===== 设计说明标注区 ===== */
+  .notes{margin-top:26px;background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);padding:20px 24px}
+  .notes h3{margin:0 0 4px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .notes h3 .tagx{font-size:10px;font-weight:600;color:var(--primary);background:var(--primary-a10);
+    border-radius:999px;padding:2px 9px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .notes .lead{font-size:12px;color:var(--t-sub);margin:0 0 14px;line-height:1.7}
+  .notes ol{margin:0;padding:0;list-style:none;counter-reset:n;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:900px){.notes ol{grid-template-columns:1fr}}
+  .notes li{counter-increment:n;background:var(--bg-weak-50);border-radius:10px;padding:12px 14px 12px 40px;position:relative;font-size:12px;line-height:1.75;color:var(--t-sub)}
+  .notes li::before{content:counter(n);position:absolute;left:13px;top:12px;width:18px;height:18px;border-radius:6px;
+    background:var(--primary);color:#fff;font-size:10.5px;font-weight:700;display:grid;place-items:center}
+  .notes li b{color:var(--t-strong)}
+  .notes li .code{font-size:10.5px}
+
+  /* page-specific */
+  .check-top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--bg-white-0);border-radius:12px;
+    box-shadow:0 0 0 1px var(--stroke);padding:14px 16px;margin-bottom:16px}
+  .check-top .lab{font-size:12px;color:var(--t-sub)}
+  .sel{position:relative}
+  .sel .field{cursor:pointer}
+  .warnbar{display:flex;align-items:center;gap:12px;background:var(--warning-a10);box-shadow:inset 0 0 0 1px var(--warning-a24);
+    border-radius:10px;padding:11px 14px;margin-bottom:16px;font-size:12.5px;color:var(--warning)}
+  .warnbar .ico{font-size:15px}
+  .warnbar .acts{margin-left:auto}
+  .coherence{display:flex;align-items:center;gap:18px;background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);padding:18px 20px;margin-bottom:16px}
+  .score{width:96px;height:96px;border-radius:50%;display:grid;place-items:center;flex:none;font-weight:700;font-size:30px;
+    color:#fff;background:var(--warning);box-shadow:0 6px 20px -6px var(--warning)}
+  .coherence .ctx h3{margin:0 0 4px;font-size:15px;font-weight:600}
+  .coherence .ctx p{margin:0;font-size:12px;color:var(--t-sub);line-height:1.7}
+  .issue{display:grid;grid-template-columns:120px 1fr;gap:12px;align-items:start;padding:11px 14px;border-radius:10px;
+    font-size:12px;margin-bottom:8px}
+  .issue.err{background:var(--error-a10);box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .issue.warn{background:var(--warning-a10);box-shadow:inset 0 0 0 1px var(--warning-a24)}
+  .issue.soft{background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .issue .fld{font-family:var(--mono);font-size:11px;color:var(--t-strong);word-break:break-all}
+  .issue .body{color:var(--t-sub);line-height:1.6}
+  .issue .body .exp{font-family:var(--mono);color:var(--t-strong);font-size:11px}
+  .issue .body .arrow{color:var(--t-soft);margin:0 4px}
+  .issue .body .act{font-family:var(--mono);color:var(--error);font-size:11px}
+  .issue.warn .body .act{color:var(--warning)}
+  .result-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px;margin-top:4px}
+  .kv{display:flex;flex-direction:column;gap:7px}
+  .kv .r{display:grid;grid-template-columns:128px 1fr;gap:10px;font-size:12px;align-items:baseline}
+  .kv .r .k{color:var(--t-soft)}
+  .kv .r .v{color:var(--t-strong);min-width:0}
+  .kv .r .v.mono{font-family:var(--mono);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .kv .r .v.ok{color:var(--success);font-weight:500}
+  .fontcloud{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+  .devchip{display:inline-flex;align-items:center;gap:5px;border-radius:6px;font-size:11px;padding:3px 8px;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .devchip.on{color:var(--success);background:var(--success-a10);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .devchip.off{color:var(--t-soft);opacity:.7}
+  .hashbadge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:3px 10px;font-size:11px;font-weight:500;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke);font-family:var(--mono)}
+  .hashbadge .d{width:6px;height:6px;border-radius:50%}
+  .hashbadge.ok .d{background:var(--success);box-shadow:0 0 0 3px var(--success-a24)}
+  .hashbadge.warn .d{background:var(--warning);box-shadow:0 0 0 3px var(--warning-a24)}
+</style>
+</head>
+<body>
+<div class="board">
+  <div class="board-head">
+    <div class="crumb">Forxy UI 重设计 · 设计稿</div>
+    <h1>指纹检测 Fingerprint Check</h1>
+    <p class="sub">把运行中的浏览器实况与配置逐一比对，给出一致性与逐项指标。本稿重做环境选择、一致性报告卡（大号分数徽标）与 6 类检测卡片网格。</p>
+  </div>
+
+  <div class="win" style="position:relative">
+    <!-- 标题栏：居中 Forxy，右侧 Windows 窗口按钮 -->
+    <div class="titlebar">
+      <span class="lead"></span>
+      <span class="t">Forxy</span>
+      <span class="lead" style="display:flex">
+        <span class="wbtn">—</span><span class="wbtn">▢</span><span class="wbtn close">✕</span>
+      </span>
+    </div>
+
+    <div class="win-body">
+      <!-- 侧边栏：按当前页面把对应 .navit 加 .on；右上 cnt 徽标可选 -->
+      <aside class="side">
+        <div class="brand"><span class="mark">F</span><span>Forxy</span></div>
+
+        <div class="grp">环境</div>
+        <div class="navit" id="nav-browsers"><span class="ico">▦</span>浏览器环境</div>
+        <div class="navit" id="nav-runtime"><span class="ico">◔</span>运行中</div>
+        <div class="navit" id="nav-projects"><span class="ico">▤</span>项目</div>
+        <div class="navit" id="nav-sync"><span class="ico">⇄</span>窗口同步</div>
+
+        <div class="grp">账号与操作</div>
+        <div class="navit" id="nav-accounts"><span class="ico">◉</span>账号池</div>
+        <div class="navit" id="nav-sms"><span class="ico">✉</span>接码中心</div>
+
+        <div class="grp">网络</div>
+        <div class="navit" id="nav-proxies"><span class="ico">⛓</span>代理</div>
+        <div class="navit" id="nav-proxy-pool"><span class="ico">≋</span>代理池</div>
+        <div class="navit" id="nav-network-hooks"><span class="ico">♆</span>网络拦截</div>
+        <div class="navit" id="nav-test-cases"><span class="ico">☑</span>测试用例</div>
+        <div class="navit" id="nav-replays"><span class="ico">↻</span>协议重放器</div>
+        <div class="navit" id="nav-packets"><span class="ico">📡</span>抓包面板</div>
+
+        <div class="grp">自动化</div>
+        <div class="navit" id="nav-scripts"><span class="ico">▶</span>自动化脚本</div>
+        <div class="navit" id="nav-ui-replays"><span class="ico">⏺</span>UI 回放</div>
+        <div class="navit" id="nav-schedules"><span class="ico">🕐</span>定时任务</div>
+
+        <div class="grp">指纹资产</div>
+        <div class="navit" id="nav-fingerprints"><span class="ico">✦</span>指纹库</div>
+        <div class="navit" id="nav-fingerprint-templates"><span class="ico">❖</span>指纹模板</div>
+        <div class="navit on" id="nav-fingerprint-check"><span class="ico">👁</span>指纹检测</div>
+        <div class="navit" id="nav-extensions"><span class="ico">🧩</span>扩展</div>
+        <div class="navit" id="nav-bookmarks"><span class="ico">★</span>书签</div>
+
+        <div class="grp">系统</div>
+        <div class="navit" id="nav-engines"><span class="ico">⚙</span>浏览器引擎</div>
+        <div class="navit" id="nav-reports"><span class="ico">📈</span>报告</div>
+        <div class="navit" id="nav-trash"><span class="ico">🗑</span>回收站</div>
+        <div class="navit" id="nav-api"><span class="ico">⌘</span>API</div>
+        <div class="navit" id="nav-settings"><span class="ico">⚒</span>设置</div>
+
+        <div class="foot">
+          <div class="navit"><span class="ico">✦</span>AI 助手</div>
+          <div class="navit"><span class="ico">◑</span>浅色主题</div>
+        </div>
+      </aside>
+
+      <!-- 主内容区 -->
+      <div class="main">
+        <div class="topbar">
+          <span class="crumbs">Workspace / <b>指纹资产 / 指纹检测</b></span>
+          <span class="topsearch">🔍 搜索…<span class="kbd">Ctrl K</span></span>
+        </div>
+
+        <div class="page">
+          <!-- PAGE_CONTENT -->
+          <div class="page-head">
+            <div>
+              <h2>指纹检测</h2>
+              <p class="desc">把运行中的浏览器实况与配置逐项比对，发现泄露、错位或不一致的暴露面。</p>
+            </div>
+          </div>
+
+          <!-- 顶部：环境选择 + 运行检测 -->
+          <div class="check-top">
+            <span class="lab">环境</span>
+            <div class="sel">
+              <span class="field set">🔍 北美 Windows / Chrome · env-2291 <span class="cv">▾</span></span>
+            </div>
+            <button class="btn pri" style="margin-left:auto">▶ 运行检测</button>
+          </div>
+
+          <!-- 未运行提示条 -->
+          <div class="warnbar">
+            <span class="ico">⚠</span>
+            <span>浏览器窗口未运行 —— 运行检测会先启动它。</span>
+            <span class="acts"><button class="btn sm">▶ 启动并检测</button></span>
+          </div>
+
+          <!-- 一致性报告卡 -->
+          <div class="coherence">
+            <div class="score">87<small style="font-size:13px;font-weight:500">/100</small></div>
+            <div class="ctx">
+              <h3>Fingerprint coherence</h3>
+              <p>已与运行中的浏览器实况比对（检测于 2026-09-17 14:32）。≥90 绿 / ≥70 黄 / 其余红；当前 87 为「黄」，存在 1 处 error 与 2 处 warning。</p>
+            </div>
+          </div>
+
+          <!-- 问题列表 -->
+          <div style="display:flex;flex-direction:column;margin-bottom:18px">
+            <div class="issue err">
+              <span class="fld">hardwareConcurrency</span>
+              <span class="body">检测到真实的 CPU 核数与配置不符，存在泄露风险。
+                <span class="exp">期望 10</span><span class="arrow">→</span><span class="act">实际 16</span>
+              </span>
+            </div>
+            <div class="issue warn">
+              <span class="fld">timezone</span>
+              <span class="body">时区与代理 IP 归属地不一致。
+                <span class="exp">期望 America/New_York</span><span class="arrow">→</span><span class="act">实际 America/Chicago</span>
+              </span>
+            </div>
+            <div class="issue warn">
+              <span class="fld">languages</span>
+              <span class="body">导航语言顺序与区域不匹配。
+                <span class="exp">期望 ["en-US","en"]</span><span class="arrow">→</span><span class="act">实际 ["en-GB","en"]</span>
+              </span>
+            </div>
+            <div class="issue soft">
+              <span class="fld">webdriver</span>
+              <span class="body">未发现矛盾 —— <code class="code">navigator.webdriver</code> 为 false，自动化痕迹已屏蔽。</span>
+            </div>
+          </div>
+
+          <!-- 检测结果卡片网格 -->
+          <div class="result-grid">
+            <div class="card">
+              <div class="card-head"><h3>浏览器与平台</h3></div>
+              <div class="card-body">
+                <div class="kv">
+                  <div class="r"><span class="k">UA</span><span class="v mono">Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit…</span></div>
+                  <div class="r"><span class="k">Platform</span><span class="v ok">Win32</span></div>
+                  <div class="r"><span class="k">Webdriver</span><span class="v ok">false</span></div>
+                  <div class="r"><span class="k">插件</span><span class="v">Chrome PDF Viewer, …(3)</span></div>
+                  <div class="r"><span class="k">MIME</span><span class="v mono">application/pdf, …</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3>语言与时区</h3></div>
+              <div class="card-body">
+                <div class="kv">
+                  <div class="r"><span class="k">语言</span><span class="v">["en-US","en"]</span></div>
+                  <div class="r"><span class="k">时区</span><span class="v">America/New_York</span></div>
+                  <div class="r"><span class="k">UTC 偏移</span><span class="v">-300 (EST)</span></div>
+                  <div class="r"><span class="k">区域</span><span class="v">US</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3>屏幕与窗口</h3></div>
+              <div class="card-body">
+                <div class="kv">
+                  <div class="r"><span class="k">分辨率</span><span class="v">1920 × 1080</span></div>
+                  <div class="r"><span class="k">可用区</span><span class="v">1920 × 1040</span></div>
+                  <div class="r"><span class="k">DPI</span><span class="v">1.5</span></div>
+                  <div class="r"><span class="k">色彩深度</span><span class="v">24 bit</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3>硬件与存储</h3></div>
+              <div class="card-body">
+                <div class="kv">
+                  <div class="r"><span class="k">CPU 核数</span><span class="v">10 核</span></div>
+                  <div class="r"><span class="k">内存</span><span class="v">16 GB</span></div>
+                  <div class="r"><span class="k">触点</span><span class="v">0（无触屏）</span></div>
+                  <div class="r"><span class="k">DNT</span><span class="v ok">0</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3>Canvas / WebGL / Audio</h3></div>
+              <div class="card-body">
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+                  <span class="hashbadge ok"><span class="d"></span>Canvas a3f1·9c</span>
+                  <span class="hashbadge ok"><span class="d"></span>Audio 4b2e·71</span>
+                </div>
+                <div class="kv">
+                  <div class="r"><span class="k">WebGL 厂商</span><span class="v mono">Google Inc. (Intel)</span></div>
+                  <div class="r"><span class="k">WebGL 渲染</span><span class="v mono">ANGLE (Intel Iris Xe Direct3D11…)</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3>字体</h3></div>
+              <div class="card-body">
+                <div class="kv">
+                  <div class="r"><span class="k">字体数</span><span class="v">312</span></div>
+                </div>
+                <div class="fontcloud">
+                  <span class="chip">Arial</span><span class="chip">Segoe UI</span><span class="chip">Roboto</span>
+                  <span class="chip">Helvetica</span><span class="chip">Calibri</span><span class="chip">Verdana</span>
+                  <span class="chip">Tahoma</span><span class="chip">Cambria</span><span class="chip">Consolas</span>
+                  <span class="chip">Georgia</span><span class="chip">Times New Roman</span><span class="chip">+300</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3>深度设备 API</h3></div>
+              <div class="card-body">
+                <div class="kv">
+                  <div class="r"><span class="k">WebGPU</span><span class="v mono">adapter: Intel Iris Xe Graphics (vendor 0x8086)</span></div>
+                  <div class="r"><span class="k">USB</span><span class="v">available, 0 devices</span></div>
+                  <div class="r"><span class="k">Bluetooth</span><span class="v">unavailable</span></div>
+                  <div class="r"><span class="k">HID</span><span class="v">available</span></div>
+                  <div class="r"><span class="k">Serial</span><span class="v">unavailable</span></div>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
+                  <span class="devchip on">USB</span><span class="devchip off">Bluetooth</span>
+                  <span class="devchip on">HID</span><span class="devchip off">Serial</span>
+                  <span class="devchip on">WebGPU</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设计说明：6~10 条，覆盖布局 / 关键组件 / 交互 / 状态与边界 -->
+  <section class="notes">
+    <h3>设计说明 <span class="tagx">fingerprint-check</span></h3>
+    <p class="lead">本页把「检测」做成先选环境再跑、先给总分再给明细的漏斗式体验；重做一致性报告卡（大号分数徽标 87/100）与 6 类检测卡片网格，并用彩色问题列表区分 error / warning / 提示。</p>
+    <ol>
+      <li><b>布局结构</b>：顶部 <code>.check-top</code> 放环境 Select（<code>.field.set</code> 可搜索态）+ 主色「运行检测」；其下 <code>.warnbar</code> 未运行提示条；中部 <code>.coherence</code> 一致性报告卡；再下为彩色问题列表，最后是 <code>.result-grid</code>（<code>minmax(360px,1fr)</code>）6 类 KV 卡片。</li>
+      <li><b>一致性报告卡</b>：<code>.coherence</code> 左侧大号圆形分数徽标 <code>.score</code>（87 用 <code>--warning</code> 黄；≥90 绿 / ≥70 黄 / 其余红），右侧标题「Fingerprint coherence」+ 说明「已与运行中的浏览器实况比对」及检测时间。</li>
+      <li><b>问题列表配色</b>：<code>.issue.err</code> 红底（error）、<code>.issue.warn</code> 黄底（warning）、<code>.issue.soft</code> 灰底（提示）；等宽 <code>.fld</code> 字段名 + 消息，矛盾项用「<span class="code">期望 X → 实际 Y</span>」彩色对照，实际值用 <code>.act</code>（红/黄）。</li>
+      <li><b>运行 / 加载态</b>：点「运行检测」后按钮变「Checking…」并禁用（<code>.btn:disabled</code>），分数徽标与卡片出现骨架/脉冲（复用 <code>.pulse</code>）；检测中覆盖半透明遮罩。</li>
+      <li><b>未运行提示</b>：当所选环境浏览器未启动，显示 <code>.warnbar</code>（<code>--warning-a10</code> / <code>--warning-a24</code>），并提供「启动并检测」按钮，点击先拉起窗口再跑检测。</li>
+      <li><b>检测卡片</b>：6 张 <code>.card</code> 各含 <code>.card-head</code> 标题与 <code>.kv</code> KV 行；「Canvas/WebGL/Audio」用 <code>.hashbadge</code> 绿点展示哈希短码；「字体」用 <code>.chip</code> 云；「深度设备 API」用 <code>.devchip</code> 绿/灰区分可用能力。</li>
+      <li><b>绿色状态</b>：当某维度（如 webdriver、platform）与配置完全一致时，问题列表里画一条灰底「未发现矛盾」对照行（本稿已含 webdriver 一行示意）；若全部一致则该列表为空，仅在报告卡显示绿色 100 分。</li>
+      <li><b>侧栏与面包屑</b>：侧栏 <code>#nav-fingerprint-check</code> 加 <code>.on</code>；面包屑「指纹资产 / 指纹检测」；模板默认 <code>nav-browsers</code> 的 <code>on</code> 已移除。</li>
+      <li><b>本稿改进点</b>：旧版检测只给长列表；现以「总分先行 + 问题分级 + 分类卡片」三段呈现，重点矛盾（error 红）最易被看见，深度设备 API 等高级维度单独成卡，便于排查自动化痕迹。</li>
+    </ol>
+  </section>
+</div>
+</body>
+</html>

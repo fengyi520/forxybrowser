@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Forxy · 代理池</title>
+<style>
+  /* ============================================================
+     Forxy UI 设计稿共享样式 —— 与 ui-kit/src/styles/tokens.css 浅色主题一致
+     生成各页面设计稿时：整段 <style> 原样复制，只改页面内容和标注。
+     ============================================================ */
+  :root{
+    --primary:#535efd; --primary-a10:rgba(83,94,253,.10); --primary-a24:rgba(83,94,253,.24);
+    --success:#1fc16b; --success-a10:rgba(31,193,107,.10); --success-a24:rgba(31,193,107,.24);
+    --warning:#fa7319; --warning-a10:rgba(250,115,25,.10); --warning-a24:rgba(250,115,25,.24);
+    --error:#fb3748;   --error-a10:rgba(251,55,72,.10);   --error-a24:rgba(251,55,72,.24);
+    --info:#3b82f6;    --info-a10:rgba(59,130,246,.10);   --info-a24:rgba(59,130,246,.24);
+    --bg-white-0:#ffffff; --bg-weak-50:#f7f7f7;
+    --t-strong:#171717; --t-sub:#5c5c5c; --t-soft:#a3a3a3; --t-soft300:#d4d4d4;
+    --stroke:#ebebeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:#eef0f4;color:var(--t-strong);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+
+  /* ===== 画板外壳（设计稿画板，不是产品一部分） ===== */
+  .board{max-width:1500px;margin:0 auto;padding:26px 28px 90px}
+  .board-head h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-.01em}
+  .board-head .sub{margin:6px 0 0;font-size:12.5px;color:#6b7280;max-width:820px;line-height:1.7}
+  .board-head{margin-bottom:18px}
+  .crumb{font-size:11px;color:var(--t-soft);margin-bottom:4px}
+
+  /* ===== 桌面窗口 ===== */
+  .win{background:var(--bg-white-0);border-radius:12px;overflow:hidden;
+    box-shadow:0 0 0 1px rgba(16,24,40,.06),0 14px 36px -14px rgba(16,24,40,.22)}
+  .titlebar{height:34px;display:flex;align-items:center;background:var(--bg-white-0);border-bottom:1px solid var(--stroke);user-select:none}
+  .titlebar .t{flex:1;text-align:center;font-size:11px;color:var(--t-soft)}
+  .wbtn{width:46px;height:34px;display:grid;place-items:center;color:var(--t-sub)}
+  .wbtn.close:hover{background:var(--error);color:#fff}
+  .titlebar .lead{width:92px}
+
+  .win-body{display:grid;grid-template-columns:240px 1fr;background:var(--bg-white-0)}
+  @media(min-width:1700px){.win-body{grid-template-columns:280px 1fr}}
+
+  /* ===== 侧边栏 ===== */
+  .side{border-right:1px solid var(--stroke);padding:10px 10px 12px 20px;display:flex;flex-direction:column;min-height:640px}
+  .side .brand{display:flex;align-items:center;gap:10px;padding:6px 0 14px;font-weight:700;font-size:13px;letter-spacing:-.01em}
+  .side .brand .mark{width:22px;height:22px;border-radius:7px;background:linear-gradient(135deg,#535efd,#8b5cf6);
+    display:grid;place-items:center;color:#fff;font-size:12px;font-weight:800}
+  .side .grp{margin-top:14px;font-size:10px;color:var(--t-soft);padding:0 10px 6px;letter-spacing:.04em}
+  .side .grp:first-of-type{margin-top:2px}
+  .navit{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;font-size:12.5px;color:var(--t-sub);position:relative}
+  .navit .ico{width:18px;display:grid;place-items:center;font-size:13px;color:var(--t-soft)}
+  .navit.on{background:var(--primary-a10);color:var(--primary);font-weight:500}
+  .navit.on .ico{color:var(--primary)}
+  .navit:not(.on):hover{background:var(--bg-weak-50);color:var(--t-strong)}
+  .navit .cnt{margin-left:auto;font-size:10px;color:var(--t-soft);background:var(--bg-weak-50);border-radius:999px;padding:1px 7px}
+  .navit.on .cnt{background:var(--primary-a24);color:var(--primary)}
+  .side .foot{margin-top:auto;border-top:1px solid var(--stroke);padding-top:8px}
+
+  /* ===== 主内容 ===== */
+  .main{min-width:0;background:var(--bg-weak-50);display:flex;flex-direction:column}
+  .topbar{display:flex;align-items:center;gap:12px;padding:12px 28px;background:var(--bg-white-0);border-bottom:1px solid var(--stroke)}
+  .crumbs{font-size:12px;color:var(--t-soft)}
+  .crumbs b{color:var(--t-strong);font-weight:500}
+  .topsearch{margin-left:auto;display:flex;align-items:center;gap:8px;width:240px;height:30px;border-radius:8px;
+    background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;color:var(--t-soft);font-size:12px}
+  .topsearch .kbd{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:var(--t-soft);border:1px solid var(--stroke);
+    border-radius:4px;padding:1px 5px;background:#fff}
+
+  .page{padding:22px 28px 30px;flex:1}
+  .page-head{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+  .page-head h2{margin:0;font-size:19px;font-weight:600;letter-spacing:-.01em}
+  .page-head .desc{margin:5px 0 0;font-size:12px;color:var(--t-sub);max-width:680px;line-height:1.65}
+  .page-head .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .grow{flex:1}
+
+  /* ===== 组件：Metric 卡 ===== */
+  .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+  .metrics.c3{grid-template-columns:repeat(3,1fr)}
+  .metric{background:var(--bg-white-0);border-radius:10px;box-shadow:0 0 0 1px var(--stroke);padding:14px 16px}
+  .metric .lb{font-size:11px;color:var(--t-soft);display:flex;align-items:center;gap:6px}
+  .metric .v{font-size:24px;font-weight:700;margin-top:4px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .metric .v.acc{color:var(--primary)}
+  .metric .v.ok{color:var(--success)}
+  .metric .v.warn{color:var(--warning)}
+  .metric .hint{font-size:10.5px;color:var(--t-soft);margin-top:2px}
+  .pulse{width:8px;height:8px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+  @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
+
+  /* ===== 组件：卡片 ===== */
+  .card{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden}
+  .card + .card{margin-top:14px}
+  .card-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--stroke)}
+  .card-head h3{margin:0;font-size:13.5px;font-weight:600}
+  .card-head .desc{font-size:11.5px;color:var(--t-soft)}
+  .card-head .acts{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .card-body{padding:14px 16px}
+  .card-body.tight{padding:0}
+
+  /* ===== 组件：按钮 ===== */
+  .btn{display:inline-flex;align-items:center;gap:6px;border:0;border-radius:8px;padding:7px 14px;font-family:inherit;
+    font-size:12.5px;font-weight:500;cursor:pointer;background:var(--bg-white-0);color:var(--t-sub);
+    box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .btn:hover{background:var(--bg-weak-50)}
+  .btn.pri{background:var(--primary);color:#fff;box-shadow:none}
+  .btn.pri:hover{opacity:.92;background:var(--primary)}
+  .btn.danger{color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24);background:var(--bg-white-0)}
+  .btn.danger.fill{background:var(--error);color:#fff;box-shadow:none}
+  .btn.ghost{background:transparent;box-shadow:none}
+  .btn.sm{padding:4px 10px;font-size:11.5px;border-radius:7px}
+  .btn.xs{padding:2px 8px;font-size:11px;border-radius:6px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .iconbtn{display:inline-grid;place-items:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;
+    color:var(--t-sub);cursor:pointer;font-size:13px}
+  .iconbtn:hover{background:var(--bg-weak-50)}
+  .iconbtn.danger:hover{background:var(--error-a10);color:var(--error)}
+
+  /* ===== 组件：徽标 / chip ===== */
+  .badge{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2.5px 9px;font-size:11px;font-weight:500;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .badge .d{width:5px;height:5px;border-radius:50%;background:currentColor}
+  .badge.ok{background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .badge.warn{background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)}
+  .badge.err{background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .badge.pri{background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .badge.info{background:var(--info-a10);color:var(--info);box-shadow:inset 0 0 0 1px var(--info-a24)}
+  .badge.plain{background:transparent;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .chip{display:inline-flex;align-items:center;gap:5px;border-radius:6px;font-size:11px;padding:2px 7px;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .code{font-family:var(--mono);font-size:11px;background:var(--bg-weak-50);border-radius:4px;padding:1px 5px;color:var(--t-sub)}
+
+  /* ===== 组件：表格 ===== */
+  .tbl{width:100%}
+  .thead,.trow{display:grid;align-items:center;gap:10px;padding:0 16px}
+  .thead{height:34px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);
+    font-size:10px;letter-spacing:.05em;color:var(--t-soft);font-weight:500}
+  .trow{height:44px;border-bottom:1px solid var(--stroke);font-size:12.5px;background:var(--bg-white-0)}
+  .trow:last-child{border-bottom:0}
+  .trow:hover{background:var(--bg-weak-50)}
+  .trow.sel{background:var(--primary-a10)}
+  .cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cell.mono{font-family:var(--mono);font-size:11.5px}
+  .cell.sub{font-size:11px;color:var(--t-soft)}
+  .cell.strong{font-weight:500;color:var(--t-strong)}
+  .cell.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--t-sub)}
+  .checkbox{width:15px;height:15px;border-radius:4px;box-shadow:inset 0 0 0 1.5px var(--t-soft300);background:#fff;display:inline-block;flex:none}
+  .checkbox.on{background:var(--primary);box-shadow:none;position:relative}
+  .checkbox.on::after{content:"";position:absolute;left:4px;top:1.5px;width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+  .flag{display:inline-block;font-size:13px;line-height:1}
+  .tbl-foot{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--stroke);font-size:11.5px;color:var(--t-soft)}
+  .tbl-foot .acts{margin-left:auto;display:flex;gap:6px}
+
+  /* ===== 组件：工具条 / tabs / 搜索 ===== */
+  .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)}
+  .search{display:flex;align-items:center;gap:8px;border-radius:8px;background:var(--bg-weak-50);
+    box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;height:30px;min-width:200px}
+  .search input{border:0;background:transparent;outline:none;font-family:inherit;font-size:12px;width:100%;color:var(--t-strong)}
+  .search input::placeholder{color:var(--t-soft)}
+  .field{display:flex;align-items:center;gap:7px;border-radius:8px;padding:5px 10px;font-size:12px;color:var(--t-sub);
+    background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);height:30px}
+  .field.set{color:var(--primary);background:var(--primary-a10);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .field .cv{font-size:9px;color:var(--t-soft)}
+  .seg{display:inline-flex;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .seg button{cursor:pointer;border:0;background:var(--bg-white-0);color:var(--t-sub);font-family:inherit;font-size:11.5px;padding:5px 11px}
+  .seg button.on{background:var(--primary-a10);color:var(--primary);font-weight:600}
+  .tabs{display:flex;gap:4px;flex-wrap:wrap}
+  .tabs .tab{border-radius:8px;padding:5px 12px;font-size:12px;color:var(--t-sub);background:transparent;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+  .tabs .tab.on{background:var(--primary);color:#fff;font-weight:500}
+  .tabs .tab:not(.on){box-shadow:inset 0 0 0 1px var(--stroke);background:var(--bg-white-0)}
+  .tabs .tab .n{font-size:10px;border-radius:999px;padding:0 6px;background:rgba(255,255,255,.25)}
+  .tabs .tab:not(.on) .n{background:var(--bg-weak-50);color:var(--t-soft)}
+
+  /* ===== 组件：空状态 ===== */
+  .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:44px 20px;text-align:center}
+  .empty .ico{width:56px;height:56px;border-radius:16px;background:var(--primary-a10);display:grid;place-items:center;font-size:24px;margin-bottom:6px}
+  .empty h4{margin:0;font-size:14px;font-weight:600}
+  .empty p{margin:0;font-size:12px;color:var(--t-sub);max-width:420px;line-height:1.7}
+  .empty .acts{display:flex;gap:8px;margin-top:10px}
+
+  /* ===== 组件：弹窗示意 ===== */
+  .modal-dim{position:absolute;inset:0;background:rgba(23,23,23,.35);border-radius:12px;display:grid;place-items:center;z-index:5}
+  .modal{width:460px;max-width:92%;background:var(--bg-white-0);border-radius:12px;box-shadow:0 24px 60px -12px rgba(16,24,40,.4);overflow:hidden}
+  .modal .mh{padding:14px 18px 0;font-size:14px;font-weight:600}
+  .modal .mb{padding:10px 18px 16px;font-size:12.5px;color:var(--t-sub);line-height:1.7}
+  .modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--stroke);background:var(--bg-weak-50)}
+  .form-row{margin-bottom:10px}
+  .form-row label{display:block;font-size:11.5px;color:var(--t-sub);margin-bottom:4px}
+  .input{width:100%;height:32px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;font-size:12.5px;font-family:inherit;background:var(--bg-white-0);color:var(--t-strong)}
+
+  /* ===== 状态栏（抓包等页面用） ===== */
+  .statusbar{display:flex;align-items:center;gap:12px;padding:7px 16px;border-top:1px solid var(--stroke);
+    background:var(--bg-white-0);font-size:11px;color:var(--t-soft);font-variant-numeric:tabular-nums}
+  .statusbar .dot{width:7px;height:7px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+
+  /* ===== 设计说明标注区 ===== */
+  .notes{margin-top:26px;background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);padding:20px 24px}
+  .notes h3{margin:0 0 4px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .notes h3 .tagx{font-size:10px;font-weight:600;color:var(--primary);background:var(--primary-a10);
+    border-radius:999px;padding:2px 9px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .notes .lead{font-size:12px;color:var(--t-sub);margin:0 0 14px;line-height:1.7}
+  .notes ol{margin:0;padding:0;list-style:none;counter-reset:n;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:900px){.notes ol{grid-template-columns:1fr}}
+  .notes li{counter-increment:n;background:var(--bg-weak-50);border-radius:10px;padding:12px 14px 12px 40px;position:relative;font-size:12px;line-height:1.75;color:var(--t-sub)}
+  .notes li::before{content:counter(n);position:absolute;left:13px;top:12px;width:18px;height:18px;border-radius:6px;
+    background:var(--primary);color:#fff;font-size:10.5px;font-weight:700;display:grid;place-items:center}
+  .notes li b{color:var(--t-strong)}
+  .notes li .code{font-size:10.5px}
+
+  /* page-specific */
+  .cols-pool{grid-template-columns:1.6fr 1fr 1.7fr 1fr 1fr}
+  .pool-members{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+  .pool-members .m{font-size:11px;background:var(--bg-weak-50);border-radius:6px;padding:2px 7px;color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .pool-members .more{font-size:11px;color:var(--t-soft)}
+  .nextip-pop{position:absolute;right:8px;top:40px;background:#fff;border-radius:10px;box-shadow:0 0 0 1px var(--stroke),0 12px 30px -8px rgba(16,24,40,.3);
+    padding:14px;width:240px;z-index:6;font-size:12px}
+  .nextip-pop .row{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px dashed var(--stroke);color:var(--t-soft)}
+  .nextip-pop .row:last-child{border-bottom:0}
+  .nextip-pop .row b{color:var(--t-strong);font-weight:500}
+</style>
+</head>
+<body>
+<div class="board">
+  <div class="board-head">
+    <div class="crumb">Forxy UI 重设计 · 设计稿</div>
+    <h1>代理池</h1>
+    <p class="sub">把多个代理编排为可轮换的出口资源，环境按需取用下一个出口 IP。本稿统一策略徽标配色、池内成员预览（前 3 + N），并给出「下一个出口 IP」预览弹窗与空态示意。</p>
+  </div>
+
+  <div class="win" style="position:relative">
+    <div class="titlebar">
+      <span class="lead"></span>
+      <span class="t">Forxy</span>
+      <span class="lead" style="display:flex">
+        <span class="wbtn">—</span><span class="wbtn">▢</span><span class="wbtn close">✕</span>
+      </span>
+    </div>
+
+    <div class="win-body">
+      <aside class="side">
+        <div class="brand"><span class="mark">F</span><span>Forxy</span></div>
+
+        <div class="grp">环境</div>
+        <div class="navit" id="nav-browsers"><span class="ico">▦</span>浏览器环境</div>
+        <div class="navit" id="nav-runtime"><span class="ico">◔</span>运行中</div>
+        <div class="navit" id="nav-projects"><span class="ico">▤</span>项目</div>
+        <div class="navit" id="nav-sync"><span class="ico">⇄</span>窗口同步</div>
+
+        <div class="grp">账号与操作</div>
+        <div class="navit" id="nav-accounts"><span class="ico">◉</span>账号池</div>
+        <div class="navit" id="nav-sms"><span class="ico">✉</span>接码中心</div>
+
+        <div class="grp">网络</div>
+        <div class="navit" id="nav-proxies"><span class="ico">⛓</span>代理</div>
+        <div class="navit on" id="nav-proxy-pool"><span class="ico">≋</span>代理池</div>
+        <div class="navit" id="nav-network-hooks"><span class="ico">♆</span>网络拦截</div>
+        <div class="navit" id="nav-test-cases"><span class="ico">☑</span>测试用例</div>
+        <div class="navit" id="nav-replays"><span class="ico">↻</span>协议重放器</div>
+        <div class="navit" id="nav-packets"><span class="ico">📡</span>抓包面板</div>
+
+        <div class="grp">自动化</div>
+        <div class="navit" id="nav-scripts"><span class="ico">▶</span>自动化脚本</div>
+        <div class="navit" id="nav-ui-replays"><span class="ico">⏺</span>UI 回放</div>
+        <div class="navit" id="nav-schedules"><span class="ico">🕐</span>定时任务</div>
+
+        <div class="grp">指纹资产</div>
+        <div class="navit" id="nav-fingerprints"><span class="ico">✦</span>指纹库</div>
+        <div class="navit" id="nav-fingerprint-templates"><span class="ico">❖</span>指纹模板</div>
+        <div class="navit" id="nav-fingerprint-check"><span class="ico">👁</span>指纹检测</div>
+        <div class="navit" id="nav-extensions"><span class="ico">🧩</span>扩展</div>
+        <div class="navit" id="nav-bookmarks"><span class="ico">★</span>书签</div>
+
+        <div class="grp">系统</div>
+        <div class="navit" id="nav-engines"><span class="ico">⚙</span>浏览器引擎</div>
+        <div class="navit" id="nav-reports"><span class="ico">📈</span>报告</div>
+        <div class="navit" id="nav-trash"><span class="ico">🗑</span>回收站</div>
+        <div class="navit" id="nav-api"><span class="ico">⌘</span>API</div>
+        <div class="navit" id="nav-settings"><span class="ico">⚒</span>设置</div>
+
+        <div class="foot">
+          <div class="navit"><span class="ico">✦</span>AI 助手</div>
+          <div class="navit"><span class="ico">◑</span>浅色主题</div>
+        </div>
+      </aside>
+
+      <div class="main">
+        <div class="topbar">
+          <span class="crumbs">Workspace / <b>网络 / 代理池</b></span>
+          <span class="topsearch">🔍 搜索…<span class="kbd">Ctrl K</span></span>
+        </div>
+
+        <div class="page">
+          <div class="page-head">
+            <div>
+              <h2>代理池</h2>
+              <p class="desc">将若干代理组合为可轮换的资源池，环境按策略（轮询 / 随机 / 按国家）取用出口。本稿补充 Metric 概览、池内成员预览与「下一个出口 IP」预览弹窗。</p>
+            </div>
+            <div class="acts">
+              <button class="btn">导入到池</button>
+              <button class="btn pri">＋ 新建池</button>
+            </div>
+          </div>
+
+          <div class="metrics c3">
+            <div class="metric">
+              <div class="lb">代理池数量</div>
+              <div class="v acc">7</div>
+              <div class="hint">含 1 个按国家策略池</div>
+            </div>
+            <div class="metric">
+              <div class="lb">池内代理</div>
+              <div class="v">42</div>
+              <div class="hint">去重后有效代理</div>
+            </div>
+            <div class="metric">
+              <div class="lb">覆盖国家</div>
+              <div class="v ok">11</div>
+              <div class="hint">🇺🇸 🇭🇰 🇯🇵 🇩🇪 🇸🇬 …</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="toolbar">
+              <div class="search"><span>🔍</span><input placeholder="搜索池名称 / 备注…" /></div>
+              <div class="seg" style="margin-left:auto">
+                <button class="on">全部</button>
+                <button>轮询</button>
+                <button>随机</button>
+                <button>按国家</button>
+              </div>
+            </div>
+
+            <div class="tbl">
+              <div class="thead cols-pool">
+                <span>池（名称 / 备注）</span>
+                <span>策略</span>
+                <span>池内代理</span>
+                <span>失败轮换</span>
+                <span>操作</span>
+              </div>
+
+              <div class="trow cols-pool">
+                <span class="cell">
+                  <div class="strong">住宅轮询池-A</div>
+                  <div class="sub">美国住宅 IP，跑量账号用</div>
+                </span>
+                <span class="cell"><span class="badge info">Round robin</span></span>
+                <span class="cell">
+                  <div class="pool-members">
+                    <span class="m">美西住宅-01</span><span class="m">美东住宅-02</span><span class="m">美中住宅-03</span><span class="more">+9</span>
+                  </div>
+                </span>
+                <span class="cell"><span class="badge ok">跳过失败</span></span>
+                <span style="position:relative;display:flex;gap:6px">
+                  <button class="iconbtn" title="下一个出口 IP">👁</button>
+                  <button class="iconbtn" title="编辑">✎</button>
+                  <button class="iconbtn danger" title="删除">🗑</button>
+                  <div class="nextip-pop">
+                    <div class="row"><span>下一个出口</span><b class="code">1.2.3.4</b></div>
+                    <div class="row"><span>位置</span><b>🇺🇸 洛杉矶</b></div>
+                    <div class="row"><span>类型</span><b>SOCKS5</b></div>
+                    <div class="row"><span>指针</span><b>第 4 / 12 个</b></div>
+                  </div>
+                </span>
+              </div>
+
+              <div class="trow cols-pool">
+                <span class="cell">
+                  <div class="strong">全球随机池-B</div>
+                  <div class="sub">跨区随机，注册矩阵用</div>
+                </span>
+                <span class="cell"><span class="badge pri">Random</span></span>
+                <span class="cell">
+                  <div class="pool-members">
+                    <span class="m">hk-gw-02</span><span class="m">sg-01</span><span class="m">fr-par-06</span><span class="more">+15</span>
+                  </div>
+                </span>
+                <span class="cell"><span class="badge ok">跳过失败</span></span>
+                <span style="position:relative;display:flex;gap:6px">
+                  <button class="iconbtn" title="下一个出口 IP">👁</button>
+                  <button class="iconbtn" title="编辑">✎</button>
+                  <button class="iconbtn danger" title="删除">🗑</button>
+                </span>
+              </div>
+
+              <div class="trow cols-pool">
+                <span class="cell">
+                  <div class="strong">按国家-欧洲</div>
+                  <div class="sub">DE/FR/GB 三国家轮换</div>
+                </span>
+                <span class="cell"><span class="badge warn">Country 🇪🇺</span></span>
+                <span class="cell">
+                  <div class="pool-members">
+                    <span class="m">de-ffm-04</span><span class="m">fr-par-06</span><span class="m">uk-lon-05</span><span class="more">+2</span>
+                  </div>
+                </span>
+                <span class="cell"><span class="badge plain">不跳过</span></span>
+                <span style="position:relative;display:flex;gap:6px">
+                  <button class="iconbtn" title="下一个出口 IP">👁</button>
+                  <button class="iconbtn" title="编辑">✎</button>
+                  <button class="iconbtn danger" title="删除">🗑</button>
+                </span>
+              </div>
+
+              <div class="trow cols-pool">
+                <span class="cell">
+                  <div class="strong">亚太住宅池-C</div>
+                  <div class="sub">JP/KR/SG 高匿住宅</div>
+                </span>
+                <span class="cell"><span class="badge info">Round robin</span></span>
+                <span class="cell">
+                  <div class="pool-members">
+                    <span class="m">jp-osaka-03</span><span class="m">sg-01</span><span class="m">kr-seo-08</span><span class="more">+6</span>
+                  </div>
+                </span>
+                <span class="cell"><span class="badge ok">跳过失败</span></span>
+                <span style="position:relative;display:flex;gap:6px">
+                  <button class="iconbtn" title="下一个出口 IP">👁</button>
+                  <button class="iconbtn" title="编辑">✎</button>
+                  <button class="iconbtn danger" title="删除">🗑</button>
+                </span>
+              </div>
+
+              <div class="trow cols-pool">
+                <span class="cell">
+                  <div class="strong">静态独享池-D</div>
+                  <div class="sub">长期固定 IP，养号专用</div>
+                </span>
+                <span class="cell"><span class="badge pri">Random</span></span>
+                <span class="cell">
+                  <div class="pool-members">
+                    <span class="m">ca-tor-07</span><span class="more">+3</span>
+                  </div>
+                </span>
+                <span class="cell"><span class="badge plain">不跳过</span></span>
+                <span style="position:relative;display:flex;gap:6px">
+                  <button class="iconbtn" title="下一个出口 IP">👁</button>
+                  <button class="iconbtn" title="编辑">✎</button>
+                  <button class="iconbtn danger" title="删除">🗑</button>
+                </span>
+              </div>
+
+              <div class="trow cols-pool">
+                <span class="cell">
+                  <div class="strong">轮换测试池-E</div>
+                  <div class="sub">临时验证用，3 个成员</div>
+                </span>
+                <span class="cell"><span class="badge warn">Country 🇺🇸</span></span>
+                <span class="cell">
+                  <div class="pool-members">
+                    <span class="m">美西住宅-01</span><span class="m">美东住宅-02</span><span class="m">美中住宅-03</span>
+                  </div>
+                </span>
+                <span class="cell"><span class="badge ok">跳过失败</span></span>
+                <span style="position:relative;display:flex;gap:6px">
+                  <button class="iconbtn" title="下一个出口 IP">👁</button>
+                  <button class="iconbtn" title="编辑">✎</button>
+                  <button class="iconbtn danger" title="删除">🗑</button>
+                </span>
+              </div>
+
+              <div class="tbl-foot">
+                <span>共 7 个代理池</span>
+                <span class="acts">
+                  <button class="btn xs">新建池</button>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 空态示意 -->
+          <div class="card" style="margin-top:14px">
+            <div class="empty">
+              <div class="ico">≋</div>
+              <h4>还没有代理池</h4>
+              <p>把多个代理编排成可轮换的资源池后，环境即可按策略自动取用下一个出口 IP，降低单 IP 复用风险。</p>
+              <div class="acts">
+                <button class="btn pri">＋ 新建池</button>
+                <button class="btn">从代理批量建池</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section class="notes">
+    <h3>设计说明 <span class="tagx">proxy-pool</span></h3>
+    <p class="lead">代理池是代理之上的编排层，本稿重在策略徽标配色、池内成员预览密度，以及「下一个出口 IP」的可预览性。</p>
+    <ol>
+      <li><b>布局结构：</b>标题区（<span class="code">page-head</span>）含主色「新建池」；上方三张 Metric（池数量 / 池内代理 / 覆盖国家，<span class="code">.metrics.c3</span>）；其下主表卡 + 一张空态示意卡。</li>
+      <li><b>关键组件与列设计：</b>表格 5 列（池名+备注 / 策略 / 池内代理 / 失败轮换 / 操作），列宽 <span class="code">.cols-pool</span>，名称列下行灰色备注 <span class="code">.cell.sub</span>，操作列用三个 <span class="code">.iconbtn</span>（眼睛/编辑/红色删除）。</li>
+      <li><b>策略徽标配色：</b>Round robin 用 <span class="code">.badge.info</span>（蓝）、Random 用 <span class="code">.badge.pri</span>（主色 #535efd）、Country 用 <span class="code">.badge.warn</span>（黄 #fa7319）+ 国旗，一处即可读出编排逻辑。</li>
+      <li><b>池内成员预览：</b>用 <span class="code">.pool-members</span> 展示前 3 个代理名 chip，超出以 <span class="code">+N</span> 折叠，避免成员过多撑爆行高，点池名可进池详情看完整列表。</li>
+      <li><b>失败轮换状态：</b>「跳过失败」用绿色 <span class="code">.badge.ok</span>、「不跳过」用灰色 <span class="code">.badge.plain</span>，明确池在成员失效时的行为，利于排障。</li>
+      <li><b>下一个出口 IP 预览：</b>点眼睛图标弹 <span class="code">.nextip-pop</span>，展示即将分配的出口 IP、位置、类型与轮换指针（第 N/总），无需真正触发一次请求即可预判。</li>
+      <li><b>池编辑器（交互）：</b>「新建池 / 编辑」弹 <span class="code">.modal</span>，含池名、策略 Select、成员多选（从代理列表勾选）、失败轮换开关；保存后 Metric 与表格同步刷新。</li>
+      <li><b>空态设计：</b>无池时展示 <span class="code">.empty</span>（图标 + 说明 + 主色「新建池」+「从代理批量建池」），降低首次使用门槛。</li>
+      <li><b>状态与边界：</b>删除池为危险操作需二次确认；池内 0 成员时操作列置灰并提示「请先添加代理」；成员全部失败时策略徽标旁追加 <span class="code">.badge.err</span>「全部离线」。</li>
+      <li><b>本稿改进点：</b>将原有扁平列表升级为「Metric 概览 + 成员预览 + 出口预览」三维视图，策略与轮换意图可视化，减少进入详情页的次数。</li>
+    </ol>
+  </section>
+</div>
+</body>
+</html>

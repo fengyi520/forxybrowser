@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Forxy · 测试用例</title>
+<style>
+  /* ============================================================
+     Forxy UI 设计稿共享样式 —— 与 ui-kit/src/styles/tokens.css 浅色主题一致
+     生成各页面设计稿时：整段 <style> 原样复制，只改页面内容和标注。
+     ============================================================ */
+  :root{
+    --primary:#535efd; --primary-a10:rgba(83,94,253,.10); --primary-a24:rgba(83,94,253,.24);
+    --success:#1fc16b; --success-a10:rgba(31,193,107,.10); --success-a24:rgba(31,193,107,.24);
+    --warning:#fa7319; --warning-a10:rgba(250,115,25,.10); --warning-a24:rgba(250,115,25,.24);
+    --error:#fb3748;   --error-a10:rgba(251,55,72,.10);   --error-a24:rgba(251,55,72,.24);
+    --info:#3b82f6;    --info-a10:rgba(59,130,246,.10);   --info-a24:rgba(59,130,246,.24);
+    --bg-white-0:#ffffff; --bg-weak-50:#f7f7f7;
+    --t-strong:#171717; --t-sub:#5c5c5c; --t-soft:#a3a3a3; --t-soft300:#d4d4d4;
+    --stroke:#ebebeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:#eef0f4;color:var(--t-strong);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+
+  /* ===== 画板外壳（设计稿画板，不是产品一部分） ===== */
+  .board{max-width:1500px;margin:0 auto;padding:26px 28px 90px}
+  .board-head h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-.01em}
+  .board-head .sub{margin:6px 0 0;font-size:12.5px;color:#6b7280;max-width:820px;line-height:1.7}
+  .board-head{margin-bottom:18px}
+  .crumb{font-size:11px;color:var(--t-soft);margin-bottom:4px}
+
+  /* ===== 桌面窗口 ===== */
+  .win{background:var(--bg-white-0);border-radius:12px;overflow:hidden;
+    box-shadow:0 0 0 1px rgba(16,24,40,.06),0 14px 36px -14px rgba(16,24,40,.22)}
+  .titlebar{height:34px;display:flex;align-items:center;background:var(--bg-white-0);border-bottom:1px solid var(--stroke);user-select:none}
+  .titlebar .t{flex:1;text-align:center;font-size:11px;color:var(--t-soft)}
+  .wbtn{width:46px;height:34px;display:grid;place-items:center;color:var(--t-sub)}
+  .wbtn.close:hover{background:var(--error);color:#fff}
+  .titlebar .lead{width:92px}
+
+  .win-body{display:grid;grid-template-columns:240px 1fr;background:var(--bg-white-0)}
+  @media(min-width:1700px){.win-body{grid-template-columns:280px 1fr}}
+
+  /* ===== 侧边栏 ===== */
+  .side{border-right:1px solid var(--stroke);padding:10px 10px 12px 20px;display:flex;flex-direction:column;min-height:640px}
+  .side .brand{display:flex;align-items:center;gap:10px;padding:6px 0 14px;font-weight:700;font-size:13px;letter-spacing:-.01em}
+  .side .brand .mark{width:22px;height:22px;border-radius:7px;background:linear-gradient(135deg,#535efd,#8b5cf6);
+    display:grid;place-items:center;color:#fff;font-size:12px;font-weight:800}
+  .side .grp{margin-top:14px;font-size:10px;color:var(--t-soft);padding:0 10px 6px;letter-spacing:.04em}
+  .side .grp:first-of-type{margin-top:2px}
+  .navit{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;font-size:12.5px;color:var(--t-sub);position:relative}
+  .navit .ico{width:18px;display:grid;place-items:center;font-size:13px;color:var(--t-soft)}
+  .navit.on{background:var(--primary-a10);color:var(--primary);font-weight:500}
+  .navit.on .ico{color:var(--primary)}
+  .navit:not(.on):hover{background:var(--bg-weak-50);color:var(--t-strong)}
+  .navit .cnt{margin-left:auto;font-size:10px;color:var(--t-soft);background:var(--bg-weak-50);border-radius:999px;padding:1px 7px}
+  .navit.on .cnt{background:var(--primary-a24);color:var(--primary)}
+  .side .foot{margin-top:auto;border-top:1px solid var(--stroke);padding-top:8px}
+
+  /* ===== 主内容 ===== */
+  .main{min-width:0;background:var(--bg-weak-50);display:flex;flex-direction:column}
+  .topbar{display:flex;align-items:center;gap:12px;padding:12px 28px;background:var(--bg-white-0);border-bottom:1px solid var(--stroke)}
+  .crumbs{font-size:12px;color:var(--t-soft)}
+  .crumbs b{color:var(--t-strong);font-weight:500}
+  .topsearch{margin-left:auto;display:flex;align-items:center;gap:8px;width:240px;height:30px;border-radius:8px;
+    background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;color:var(--t-soft);font-size:12px}
+  .topsearch .kbd{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:var(--t-soft);border:1px solid var(--stroke);
+    border-radius:4px;padding:1px 5px;background:#fff}
+
+  .page{padding:22px 28px 30px;flex:1}
+  .page-head{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+  .page-head h2{margin:0;font-size:19px;font-weight:600;letter-spacing:-.01em}
+  .page-head .desc{margin:5px 0 0;font-size:12px;color:var(--t-sub);max-width:680px;line-height:1.65}
+  .page-head .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .grow{flex:1}
+
+  /* ===== 组件：Metric 卡 ===== */
+  .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+  .metrics.c3{grid-template-columns:repeat(3,1fr)}
+  .metric{background:var(--bg-white-0);border-radius:10px;box-shadow:0 0 0 1px var(--stroke);padding:14px 16px}
+  .metric .lb{font-size:11px;color:var(--t-soft);display:flex;align-items:center;gap:6px}
+  .metric .v{font-size:24px;font-weight:700;margin-top:4px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .metric .v.acc{color:var(--primary)}
+  .metric .v.ok{color:var(--success)}
+  .metric .v.warn{color:var(--warning)}
+  .metric .hint{font-size:10.5px;color:var(--t-soft);margin-top:2px}
+  .pulse{width:8px;height:8px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+  @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
+
+  /* ===== 组件：卡片 ===== */
+  .card{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden}
+  .card + .card{margin-top:14px}
+  .card-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--stroke)}
+  .card-head h3{margin:0;font-size:13.5px;font-weight:600}
+  .card-head .desc{font-size:11.5px;color:var(--t-soft)}
+  .card-head .acts{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .card-body{padding:14px 16px}
+  .card-body.tight{padding:0}
+
+  /* ===== 组件：按钮 ===== */
+  .btn{display:inline-flex;align-items:center;gap:6px;border:0;border-radius:8px;padding:7px 14px;font-family:inherit;
+    font-size:12.5px;font-weight:500;cursor:pointer;background:var(--bg-white-0);color:var(--t-sub);
+    box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .btn:hover{background:var(--bg-weak-50)}
+  .btn.pri{background:var(--primary);color:#fff;box-shadow:none}
+  .btn.pri:hover{opacity:.92;background:var(--primary)}
+  .btn.danger{color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24);background:var(--bg-white-0)}
+  .btn.danger.fill{background:var(--error);color:#fff;box-shadow:none}
+  .btn.ghost{background:transparent;box-shadow:none}
+  .btn.sm{padding:4px 10px;font-size:11.5px;border-radius:7px}
+  .btn.xs{padding:2px 8px;font-size:11px;border-radius:6px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .iconbtn{display:inline-grid;place-items:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;
+    color:var(--t-sub);cursor:pointer;font-size:13px}
+  .iconbtn:hover{background:var(--bg-weak-50)}
+  .iconbtn.danger:hover{background:var(--error-a10);color:var(--error)}
+
+  /* ===== 组件：徽标 / chip ===== */
+  .badge{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2.5px 9px;font-size:11px;font-weight:500;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .badge .d{width:5px;height:5px;border-radius:50%;background:currentColor}
+  .badge.ok{background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .badge.warn{background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)}
+  .badge.err{background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .badge.pri{background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .badge.info{background:var(--info-a10);color:var(--info);box-shadow:inset 0 0 0 1px var(--info-a24)}
+  .badge.plain{background:transparent;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .chip{display:inline-flex;align-items:center;gap:5px;border-radius:6px;font-size:11px;padding:2px 7px;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .code{font-family:var(--mono);font-size:11px;background:var(--bg-weak-50);border-radius:4px;padding:1px 5px;color:var(--t-sub)}
+
+  /* ===== 组件：表格 ===== */
+  .tbl{width:100%}
+  .thead,.trow{display:grid;align-items:center;gap:10px;padding:0 16px}
+  .thead{height:34px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);
+    font-size:10px;letter-spacing:.05em;color:var(--t-soft);font-weight:500}
+  .trow{height:44px;border-bottom:1px solid var(--stroke);font-size:12.5px;background:var(--bg-white-0)}
+  .trow:last-child{border-bottom:0}
+  .trow:hover{background:var(--bg-weak-50)}
+  .trow.sel{background:var(--primary-a10)}
+  .cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cell.mono{font-family:var(--mono);font-size:11.5px}
+  .cell.sub{font-size:11px;color:var(--t-soft)}
+  .cell.strong{font-weight:500;color:var(--t-strong)}
+  .cell.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--t-sub)}
+  .checkbox{width:15px;height:15px;border-radius:4px;box-shadow:inset 0 0 0 1.5px var(--t-soft300);background:#fff;display:inline-block;flex:none}
+  .checkbox.on{background:var(--primary);box-shadow:none;position:relative}
+  .checkbox.on::after{content:"";position:absolute;left:4px;top:1.5px;width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+  .flag{display:inline-block;font-size:13px;line-height:1}
+  .tbl-foot{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--stroke);font-size:11.5px;color:var(--t-soft)}
+  .tbl-foot .acts{margin-left:auto;display:flex;gap:6px}
+
+  /* ===== 组件：工具条 / tabs / 搜索 ===== */
+  .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)}
+  .search{display:flex;align-items:center;gap:8px;border-radius:8px;background:var(--bg-weak-50);
+    box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;height:30px;min-width:200px}
+  .search input{border:0;background:transparent;outline:none;font-family:inherit;font-size:12px;width:100%;color:var(--t-strong)}
+  .search input::placeholder{color:var(--t-soft)}
+  .field{display:flex;align-items:center;gap:7px;border-radius:8px;padding:5px 10px;font-size:12px;color:var(--t-sub);
+    background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);height:30px}
+  .field.set{color:var(--primary);background:var(--primary-a10);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .field .cv{font-size:9px;color:var(--t-soft)}
+  .seg{display:inline-flex;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .seg button{cursor:pointer;border:0;background:var(--bg-white-0);color:var(--t-sub);font-family:inherit;font-size:11.5px;padding:5px 11px}
+  .seg button.on{background:var(--primary-a10);color:var(--primary);font-weight:600}
+  .tabs{display:flex;gap:4px;flex-wrap:wrap}
+  .tabs .tab{border-radius:8px;padding:5px 12px;font-size:12px;color:var(--t-sub);background:transparent;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+  .tabs .tab.on{background:var(--primary);color:#fff;font-weight:500}
+  .tabs .tab:not(.on){box-shadow:inset 0 0 0 1px var(--stroke);background:var(--bg-white-0)}
+  .tabs .tab .n{font-size:10px;border-radius:999px;padding:0 6px;background:rgba(255,255,255,.25)}
+  .tabs .tab:not(.on) .n{background:var(--bg-weak-50);color:var(--t-soft)}
+
+  /* ===== 组件：空状态 ===== */
+  .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:44px 20px;text-align:center}
+  .empty .ico{width:56px;height:56px;border-radius:16px;background:var(--primary-a10);display:grid;place-items:center;font-size:24px;margin-bottom:6px}
+  .empty h4{margin:0;font-size:14px;font-weight:600}
+  .empty p{margin:0;font-size:12px;color:var(--t-sub);max-width:420px;line-height:1.7}
+  .empty .acts{display:flex;gap:8px;margin-top:10px}
+
+  /* ===== 组件：弹窗示意 ===== */
+  .modal-dim{position:absolute;inset:0;background:rgba(23,23,23,.35);border-radius:12px;display:grid;place-items:center;z-index:5}
+  .modal{width:460px;max-width:92%;background:var(--bg-white-0);border-radius:12px;box-shadow:0 24px 60px -12px rgba(16,24,40,.4);overflow:hidden}
+  .modal .mh{padding:14px 18px 0;font-size:14px;font-weight:600}
+  .modal .mb{padding:10px 18px 16px;font-size:12.5px;color:var(--t-sub);line-height:1.7}
+  .modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--stroke);background:var(--bg-weak-50)}
+  .form-row{margin-bottom:10px}
+  .form-row label{display:block;font-size:11.5px;color:var(--t-sub);margin-bottom:4px}
+  .input{width:100%;height:32px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;font-size:12.5px;font-family:inherit;background:var(--bg-white-0);color:var(--t-strong)}
+
+  /* ===== 状态栏（抓包等页面用） ===== */
+  .statusbar{display:flex;align-items:center;gap:12px;padding:7px 16px;border-top:1px solid var(--stroke);
+    background:var(--bg-white-0);font-size:11px;color:var(--t-soft);font-variant-numeric:tabular-nums}
+  .statusbar .dot{width:7px;height:7px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+
+  /* ===== 设计说明标注区 ===== */
+  .notes{margin-top:26px;background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);padding:20px 24px}
+  .notes h3{margin:0 0 4px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .notes h3 .tagx{font-size:10px;font-weight:600;color:var(--primary);background:var(--primary-a10);
+    border-radius:999px;padding:2px 9px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .notes .lead{font-size:12px;color:var(--t-sub);margin:0 0 14px;line-height:1.7}
+  .notes ol{margin:0;padding:0;list-style:none;counter-reset:n;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:900px){.notes ol{grid-template-columns:1fr}}
+  .notes li{counter-increment:n;background:var(--bg-weak-50);border-radius:10px;padding:12px 14px 12px 40px;position:relative;font-size:12px;line-height:1.75;color:var(--t-sub)}
+  .notes li::before{content:counter(n);position:absolute;left:13px;top:12px;width:18px;height:18px;border-radius:6px;
+    background:var(--primary);color:#fff;font-size:10.5px;font-weight:700;display:grid;place-items:center}
+  .notes li b{color:var(--t-strong)}
+  .notes li .code{font-size:10.5px}
+
+  /* page-specific */
+  .cols2{display:grid;grid-template-columns:1.5fr 1fr;gap:14px;align-items:start}
+  @media(max-width:1100px){.cols2{grid-template-columns:1fr}}
+  .case{display:flex;align-items:center;gap:10px;padding:11px 14px;border-bottom:1px solid var(--stroke)}
+  .case:last-child{border-bottom:0}
+  .case:hover{background:var(--bg-weak-50)}
+  .case .name{font-weight:500}
+  .case .summary{font-size:10.5px;color:var(--t-soft);margin-top:2px}
+  .case .tags{display:flex;gap:5px;flex-wrap:wrap;margin-top:4px}
+  .case .acts{display:flex;gap:4px;margin-left:auto}
+  .assert{display:flex;align-items:center;gap:8px;padding:7px 14px;font-size:11.5px;border-top:1px dashed var(--stroke)}
+  .assert .tag{font-family:var(--mono);font-size:10px;color:var(--t-sub)}
+  .assert .stat{width:16px;height:16px;border-radius:5px;display:grid;place-items:center;font-size:10px;color:#fff;flex:none}
+  .stat.pass{background:var(--success)} .stat.fail{background:var(--error)}
+  .baseline{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--stroke);font-size:12px}
+  .baseline:last-child{border-bottom:0}
+  .baseline .meta{font-size:10.5px;color:var(--t-soft)}
+  .baseline .acts{display:flex;gap:4px;margin-left:auto}
+  .diffgrp{margin-bottom:10px}
+  .diffgrp h5{margin:0 0 6px;font-size:11.5px;color:var(--t-sub);display:flex;align-items:center;gap:6px}
+  .diffitem{display:flex;align-items:center;gap:8px;font-family:var(--mono);font-size:11px;padding:4px 8px;border-radius:6px;background:var(--bg-weak-50);margin-bottom:4px;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .diffitem.add{color:var(--success)} .diffitem.del{color:var(--error)} .diffitem.chg{color:var(--warning)}
+  .diffitem .op{font-weight:700;width:14px}
+  .pre{background:#0f1222;color:#cdd3ff;border-radius:8px;padding:10px 12px;font-family:var(--mono);font-size:10.5px;line-height:1.6;overflow:auto;max-height:150px}
+</style>
+</head>
+<body>
+<div class="board">
+  <div class="board-head">
+    <div class="crumb">Forxy UI 重设计 · 设计稿</div>
+    <h1>测试用例 / 基线回归</h1>
+    <p class="sub">对选定环境跑断言回归与 HAR 接口契约比对。本稿双栏：左侧测试用例（结果徽标 + 断言摘要 + 选中展开），右侧 HAR 基线与 Diff 结果，覆盖「新建用例 / 矩阵运行」弹窗。</p>
+  </div>
+
+  <div class="win" style="position:relative">
+    <div class="titlebar">
+      <span class="lead"></span>
+      <span class="t">Forxy</span>
+      <span class="lead" style="display:flex">
+        <span class="wbtn">—</span><span class="wbtn">▢</span><span class="wbtn close">✕</span>
+      </span>
+    </div>
+
+    <div class="win-body">
+      <aside class="side">
+        <div class="brand"><span class="mark">F</span><span>Forxy</span></div>
+
+        <div class="grp">环境</div>
+        <div class="navit" id="nav-browsers"><span class="ico">▦</span>浏览器环境</div>
+        <div class="navit" id="nav-runtime"><span class="ico">◔</span>运行中</div>
+        <div class="navit" id="nav-projects"><span class="ico">▤</span>项目</div>
+        <div class="navit" id="nav-sync"><span class="ico">⇄</span>窗口同步</div>
+
+        <div class="grp">账号与操作</div>
+        <div class="navit" id="nav-accounts"><span class="ico">◉</span>账号池</div>
+        <div class="navit" id="nav-sms"><span class="ico">✉</span>接码中心</div>
+
+        <div class="grp">网络</div>
+        <div class="navit" id="nav-proxies"><span class="ico">⛓</span>代理</div>
+        <div class="navit" id="nav-proxy-pool"><span class="ico">≋</span>代理池</div>
+        <div class="navit" id="nav-network-hooks"><span class="ico">♆</span>网络拦截</div>
+        <div class="navit on" id="nav-test-cases"><span class="ico">☑</span>测试用例</div>
+        <div class="navit" id="nav-replays"><span class="ico">↻</span>协议重放器</div>
+        <div class="navit" id="nav-packets"><span class="ico">📡</span>抓包面板</div>
+
+        <div class="grp">自动化</div>
+        <div class="navit" id="nav-scripts"><span class="ico">▶</span>自动化脚本</div>
+        <div class="navit" id="nav-ui-replays"><span class="ico">⏺</span>UI 回放</div>
+        <div class="navit" id="nav-schedules"><span class="ico">🕐</span>定时任务</div>
+
+        <div class="grp">指纹资产</div>
+        <div class="navit" id="nav-fingerprints"><span class="ico">✦</span>指纹库</div>
+        <div class="navit" id="nav-fingerprint-templates"><span class="ico">❖</span>指纹模板</div>
+        <div class="navit" id="nav-fingerprint-check"><span class="ico">👁</span>指纹检测</div>
+        <div class="navit" id="nav-extensions"><span class="ico">🧩</span>扩展</div>
+        <div class="navit" id="nav-bookmarks"><span class="ico">★</span>书签</div>
+
+        <div class="grp">系统</div>
+        <div class="navit" id="nav-engines"><span class="ico">⚙</span>浏览器引擎</div>
+        <div class="navit" id="nav-reports"><span class="ico">📈</span>报告</div>
+        <div class="navit" id="nav-trash"><span class="ico">🗑</span>回收站</div>
+        <div class="navit" id="nav-api"><span class="ico">⌘</span>API</div>
+        <div class="navit" id="nav-settings"><span class="ico">⚒</span>设置</div>
+
+        <div class="foot">
+          <div class="navit"><span class="ico">✦</span>AI 助手</div>
+          <div class="navit"><span class="ico">◑</span>浅色主题</div>
+        </div>
+      </aside>
+
+      <div class="main">
+        <div class="topbar">
+          <span class="crumbs">Workspace / <b>网络 / 测试用例</b></span>
+          <span class="topsearch">🔍 搜索…<span class="kbd">Ctrl K</span></span>
+        </div>
+
+        <div class="page">
+          <div class="page-head">
+            <div>
+              <h2>测试用例 / 基线回归</h2>
+              <p class="desc">对选定环境执行断言回归与 HAR 接口契约比对，验证指纹/网络改动未破坏关键链路。先选环境，再分别维护用例与基线。</p>
+            </div>
+            <div class="acts">
+              <span class="field set">🌐 选择环境：<b>住宅-美西-01</b> <span class="cv">▼</span></span>
+              <button class="btn sm">↻ 刷新</button>
+            </div>
+          </div>
+
+          <div class="cols2">
+            <!-- 左：测试用例 -->
+            <div class="card">
+              <div class="card-head">
+                <h3>测试用例</h3>
+                <span class="badge plain">6 个</span>
+                <div class="acts">
+                  <button class="btn sm">规则集 ▼</button>
+                  <button class="btn sm pri">＋ 新建用例</button>
+                </div>
+              </div>
+              <div class="card-body tight">
+                <div class="case">
+                  <div style="flex:1;min-width:0">
+                    <div class="name">登录链路回归</div>
+                    <div class="tags">
+                      <span class="badge ok">通过</span>
+                      <span class="badge plain">5 断言 · 10s</span>
+                      <span class="badge info">反爬-标准</span>
+                    </div>
+                    <div class="summary">上次 2026-09-17 10:40 · 5/5 通过 · 8.2s</div>
+                  </div>
+                  <div class="acts">
+                    <button class="btn xs pri">运行</button>
+                    <button class="iconbtn" title="矩阵">▦</button>
+                    <button class="iconbtn" title="报告">📈</button>
+                    <button class="iconbtn" title="编辑">✎</button>
+                    <button class="iconbtn danger" title="删除">🗑</button>
+                  </div>
+                </div>
+
+                <div class="case" style="background:var(--primary-a10)">
+                  <div style="flex:1;min-width:0">
+                    <div class="name">下单接口契约</div>
+                    <div class="tags">
+                      <span class="badge err">2 条失败</span>
+                      <span class="badge plain">7 断言 · 10s</span>
+                      <span class="badge info">反爬-标准</span>
+                    </div>
+                    <div class="summary">上次 2026-09-17 10:42 · 5/7 通过 · 9.6s</div>
+                  </div>
+                  <div class="acts">
+                    <button class="btn xs pri">运行</button>
+                    <button class="iconbtn" title="矩阵">▦</button>
+                    <button class="iconbtn" title="报告">📈</button>
+                    <button class="iconbtn" title="编辑">✎</button>
+                    <button class="iconbtn danger" title="删除">🗑</button>
+                  </div>
+                </div>
+                <!-- 选中展开断言结果 -->
+                <div class="assert"><span class="stat pass">✓</span><span class="tag">status == 200</span> 响应状态码等于 200<span style="margin-left:auto" class="badge ok xs">PASS</span></div>
+                <div class="assert"><span class="stat pass">✓</span><span class="tag">no 5xx</span> 全程无 5xx 错误<span style="margin-left:auto" class="badge ok xs">PASS</span></div>
+                <div class="assert"><span class="stat pass">✓</span><span class="tag">contains</span> 响应包含 "order_id"<span style="margin-left:auto" class="badge ok xs">PASS</span></div>
+                <div class="assert"><span class="stat pass">✓</span><span class="tag">contains</span> 响应包含 "paid"<span style="margin-left:auto" class="badge ok xs">PASS</span></div>
+                <div class="assert"><span class="stat pass">✓</span><span class="tag">rt &lt; 5000</span> 最慢接口不超过 5000ms<span style="margin-left:auto" class="badge ok xs">PASS</span></div>
+                <div class="assert"><span class="stat fail">✕</span><span class="tag">schema</span> order.total 字段类型匹配<span style="margin-left:auto" class="badge err xs">FAIL</span></div>
+                <div class="assert"><span class="stat fail">✕</span><span class="tag">contains</span> 响应包含 "invoice_url"<span style="margin-left:auto" class="badge err xs">FAIL</span></div>
+
+                <div class="case">
+                  <div style="flex:1;min-width:0">
+                    <div class="name">验证码通过率</div>
+                    <div class="tags">
+                      <span class="badge ok">通过</span>
+                      <span class="badge plain">3 断言 · 10s</span>
+                      <span class="badge info">反爬-标准</span>
+                    </div>
+                    <div class="summary">上次 2026-09-17 10:35 · 3/3 通过 · 6.1s</div>
+                  </div>
+                  <div class="acts">
+                    <button class="btn xs pri">运行</button>
+                    <button class="iconbtn" title="矩阵">▦</button>
+                    <button class="iconbtn" title="报告">📈</button>
+                    <button class="iconbtn" title="编辑">✎</button>
+                    <button class="iconbtn danger" title="删除">🗑</button>
+                  </div>
+                </div>
+
+                <div class="case">
+                  <div style="flex:1;min-width:0">
+                    <div class="name">代理出口一致性</div>
+                    <div class="tags">
+                      <span class="badge plain">未运行</span>
+                      <span class="badge plain">4 断言 · 10s</span>
+                      <span class="badge pri">默认集</span>
+                    </div>
+                    <div class="summary">尚未运行 · 预计 4 断言</div>
+                  </div>
+                  <div class="acts">
+                    <button class="btn xs pri">运行</button>
+                    <button class="iconbtn" title="矩阵">▦</button>
+                    <button class="iconbtn" title="报告">📈</button>
+                    <button class="iconbtn" title="编辑">✎</button>
+                    <button class="iconbtn danger" title="删除">🗑</button>
+                  </div>
+                </div>
+
+                <div class="case">
+                  <div style="flex:1;min-width:0">
+                    <div class="name">指纹稳定回归</div>
+                    <div class="tags">
+                      <span class="badge ok">通过</span>
+                      <span class="badge plain">6 断言 · 10s</span>
+                      <span class="badge info">反爬-标准</span>
+                    </div>
+                    <div class="summary">上次 2026-09-17 09:58 · 6/6 通过 · 11.3s</div>
+                  </div>
+                  <div class="acts">
+                    <button class="btn xs pri">运行</button>
+                    <button class="iconbtn" title="矩阵">▦</button>
+                    <button class="iconbtn" title="报告">📈</button>
+                    <button class="iconbtn" title="编辑">✎</button>
+                    <button class="iconbtn danger" title="删除">🗑</button>
+                  </div>
+                </div>
+
+                <div class="case">
+                  <div style="flex:1;min-width:0">
+                    <div class="name">弱网下登录容错</div>
+                    <div class="tags">
+                      <span class="badge plain">未运行</span>
+                      <span class="badge plain">5 断言 · 10s</span>
+                      <span class="badge pri">默认集</span>
+                    </div>
+                    <div class="summary">尚未运行 · 需先开启弱网注入</div>
+                  </div>
+                  <div class="acts">
+                    <button class="btn xs pri">运行</button>
+                    <button class="iconbtn" title="矩阵">▦</button>
+                    <button class="iconbtn" title="报告">📈</button>
+                    <button class="iconbtn" title="编辑">✎</button>
+                    <button class="iconbtn danger" title="删除">🗑</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 右：HAR 基线 -->
+            <div>
+              <div class="card">
+                <div class="card-head">
+                  <h3>HAR 基线（接口契约回归）</h3>
+                </div>
+                <div class="card-body">
+                  <div class="kv" style="display:flex;gap:8px;margin-bottom:10px">
+                    <input class="input" style="flex:1" placeholder="基线名，如 美西-0909 基线" />
+                    <button class="btn sm pri">建立</button>
+                  </div>
+                  <div class="baseline">
+                    <div style="flex:1;min-width:0">
+                      <div class="strong">美西-0909 基线</div>
+                      <div class="meta">09-09 14:20 · 38 接口 · 120 样本</div>
+                    </div>
+                    <div class="acts"><button class="btn xs">Diff</button><button class="iconbtn danger">🗑</button></div>
+                  </div>
+                  <div class="baseline">
+                    <div style="flex:1;min-width:0">
+                      <div class="strong"> HK-0905 基线</div>
+                      <div class="meta">09-05 09:10 · 31 接口 · 96 样本</div>
+                    </div>
+                    <div class="acts"><button class="btn xs">Diff</button><button class="iconbtn danger">🗑</button></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h3>Diff 结果</h3>
+                  <span class="badge warn"><span class="d"></span>有差异</span>
+                </div>
+                <div class="card-body">
+                  <div class="summary" style="font-size:11.5px;color:var(--t-sub);margin-bottom:10px">
+                    对比「美西-0909 基线」· 新增 2 · 消失 1 · 变化 3
+                  </div>
+                  <div class="diffgrp">
+                    <h5><span class="badge ok xs">+2 新增接口</span></h5>
+                    <div class="diffitem add"><span class="op">+</span> POST https://api.target.com/v1/invoice</div>
+                    <div class="diffitem add"><span class="op">+</span> GET  https://api.target.com/v1/coupon</div>
+                  </div>
+                  <div class="diffgrp">
+                    <h5><span class="badge err xs">−1 消失接口</span></h5>
+                    <div class="diffitem del"><span class="op">−</span> GET  https://api.target.com/v1/legacy/feed</div>
+                  </div>
+                  <div class="diffgrp">
+                    <h5><span class="badge warn xs">~3 有变化</span></h5>
+                    <div class="diffitem chg"><span class="op">~</span> POST /v1/orders · 响应新增字段 invoice_url</div>
+                    <div class="diffitem chg"><span class="op">~</span> GET  /v1/me · 平均耗时 120ms → 210ms</div>
+                    <div class="diffitem chg"><span class="op">~</span> GET  /v1/config · 状态码 200 → 304</div>
+                  </div>
+                  <pre class="pre">// ~ POST /v1/orders 响应变更（节选）
+- "total": "128.00"        // 旧：字符串
++ "total": 128.00           // 新：数值
++ "invoice_url": "https://…"</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section class="notes">
+    <h3>设计说明 <span class="tagx">test-cases</span></h3>
+    <p class="lead">测试用例页把「断言回归」与「HAR 接口契约比对」并列，本稿用双栏降低跨卡跳转，并显式化结果徽标、断言展开与 Diff 分组。</p>
+    <ol>
+      <li><b>布局结构：</b>环境选择条（Select + 刷新）后接 <span class="code">.cols2</span>（1.5fr / 1fr）：左卡「测试用例」+ 计数 + 主色「新建用例」；右栏叠放「HAR 基线」卡与「Diff 结果」卡。</li>
+      <li><b>用例行设计：</b>每行 = 名称（<span class="code">.name</span>）+ 结果徽标（通过绿 / N 条失败红 / 未运行灰）+「N 断言 · 10s」徽标 + 规则集徽标 + 上次运行摘要行；操作含运行(主色)/矩阵/报告/编辑/删除。</li>
+      <li><b>结果徽标配色：</b>通过 <span class="code">.badge.ok</span>、失败 <span class="code">.badge.err</span>（含失败条数）、未运行 <span class="code">.badge.plain</span>，摘要行用灰字 <span class="code">.summary</span> 显示时间与通过率。</li>
+      <li><b>断言展开：</b>选中用例（高亮 <span class="code">.case</span> 主色底）在下方追加断言结果列表，每条含 PASS/FAIL 方块（<span class="code">.stat</span> 绿/红）+ 等宽标签（断言类型）+ 详情，便于定位失败根因。</li>
+      <li><b>HAR 基线卡：</b>顶部基线名输入 + 主色「建立」；基线列表显示名称 / 时间 · 接口数 · 样本数 + Diff 按钮 + 删除，支持多基线并存与随时比对。</li>
+      <li><b>Diff 结果卡：</b>顶部「无变化/有差异」徽标；分组列出新增接口（<span class="code">.diffitem.add</span> 绿 +）、消失接口（<span class="code">.diffitem.del</span> 红 −）、有变化（<span class="code">.diffitem.chg</span> 黄 ~）并附 <span class="code">.pre</span> 明细 diff。</li>
+      <li><b>新建/编辑用例弹窗：</b>弹 <span class="code">.modal</span>，断言类型下拉含「状态码等于 / 无 5xx / 接口出现 / 响应包含文本 / 最慢不超过」等，可加多条断言并绑定规则集，确定后回写左卡。</li>
+      <li><b>矩阵运行弹窗：</b>「矩阵」弹窗列出多环境复选，按环境 × 用例输出 PASS/FAIL 结果行（绿色对勾/红色叉），用于跨环境一致性验证，结果可导出报告。</li>
+      <li><b>状态与边界：</b>用例「未运行」置灰且提示前置条件（如弱网注入）；运行中断显示 <span class="code">.badge.warn</span>「已中断」；无基线时 Diff 卡显示 <span class="code">.empty</span>「请先建立基线」。</li>
+      <li><b>本稿改进点：</b>把断言回归与 HAR 契约比对从两个页面合并到同页双栏，复用同一环境上下文；结果/失败/未运行三态徽标化，断言失败可就地展开，回归排障效率显著提升。</li>
+    </ol>
+  </section>
+</div>
+</body>
+</html>

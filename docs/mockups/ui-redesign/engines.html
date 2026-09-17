@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Forxy · 浏览器引擎</title>
+<style>
+  /* ============================================================
+     Forxy UI 设计稿共享样式 —— 与 ui-kit/src/styles/tokens.css 浅色主题一致
+     生成各页面设计稿时：整段 <style> 原样复制，只改页面内容和标注。
+     ============================================================ */
+  :root{
+    --primary:#535efd; --primary-a10:rgba(83,94,253,.10); --primary-a24:rgba(83,94,253,.24);
+    --success:#1fc16b; --success-a10:rgba(31,193,107,.10); --success-a24:rgba(31,193,107,.24);
+    --warning:#fa7319; --warning-a10:rgba(250,115,25,.10); --warning-a24:rgba(250,115,25,.24);
+    --error:#fb3748;   --error-a10:rgba(251,55,72,.10);   --error-a24:rgba(251,55,72,.24);
+    --info:#3b82f6;    --info-a10:rgba(59,130,246,.10);   --info-a24:rgba(59,130,246,.24);
+    --bg-white-0:#ffffff; --bg-weak-50:#f7f7f7;
+    --t-strong:#171717; --t-sub:#5c5c5c; --t-soft:#a3a3a3; --t-soft300:#d4d4d4;
+    --stroke:#ebebeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:#eef0f4;color:var(--t-strong);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+
+  /* ===== 画板外壳（设计稿画板，不是产品一部分） ===== */
+  .board{max-width:1500px;margin:0 auto;padding:26px 28px 90px}
+  .board-head h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-.01em}
+  .board-head .sub{margin:6px 0 0;font-size:12.5px;color:#6b7280;max-width:820px;line-height:1.7}
+  .board-head{margin-bottom:18px}
+  .crumb{font-size:11px;color:var(--t-soft);margin-bottom:4px}
+
+  /* ===== 桌面窗口 ===== */
+  .win{background:var(--bg-white-0);border-radius:12px;overflow:hidden;
+    box-shadow:0 0 0 1px rgba(16,24,40,.06),0 14px 36px -14px rgba(16,24,40,.22)}
+  .titlebar{height:34px;display:flex;align-items:center;background:var(--bg-white-0);border-bottom:1px solid var(--stroke);user-select:none}
+  .titlebar .t{flex:1;text-align:center;font-size:11px;color:var(--t-soft)}
+  .wbtn{width:46px;height:34px;display:grid;place-items:center;color:var(--t-sub)}
+  .wbtn.close:hover{background:var(--error);color:#fff}
+  .titlebar .lead{width:92px}
+
+  .win-body{display:grid;grid-template-columns:240px 1fr;background:var(--bg-white-0)}
+  @media(min-width:1700px){.win-body{grid-template-columns:280px 1fr}}
+
+  /* ===== 侧边栏 ===== */
+  .side{border-right:1px solid var(--stroke);padding:10px 10px 12px 20px;display:flex;flex-direction:column;min-height:640px}
+  .side .brand{display:flex;align-items:center;gap:10px;padding:6px 0 14px;font-weight:700;font-size:13px;letter-spacing:-.01em}
+  .side .brand .mark{width:22px;height:22px;border-radius:7px;background:linear-gradient(135deg,#535efd,#8b5cf6);
+    display:grid;place-items:center;color:#fff;font-size:12px;font-weight:800}
+  .side .grp{margin-top:14px;font-size:10px;color:var(--t-soft);padding:0 10px 6px;letter-spacing:.04em}
+  .side .grp:first-of-type{margin-top:2px}
+  .navit{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;font-size:12.5px;color:var(--t-sub);position:relative}
+  .navit .ico{width:18px;display:grid;place-items:center;font-size:13px;color:var(--t-soft)}
+  .navit.on{background:var(--primary-a10);color:var(--primary);font-weight:500}
+  .navit.on .ico{color:var(--primary)}
+  .navit:not(.on):hover{background:var(--bg-weak-50);color:var(--t-strong)}
+  .navit .cnt{margin-left:auto;font-size:10px;color:var(--t-soft);background:var(--bg-weak-50);border-radius:999px;padding:1px 7px}
+  .navit.on .cnt{background:var(--primary-a24);color:var(--primary)}
+  .side .foot{margin-top:auto;border-top:1px solid var(--stroke);padding-top:8px}
+
+  /* ===== 主内容 ===== */
+  .main{min-width:0;background:var(--bg-weak-50);display:flex;flex-direction:column}
+  .topbar{display:flex;align-items:center;gap:12px;padding:12px 28px;background:var(--bg-white-0);border-bottom:1px solid var(--stroke)}
+  .crumbs{font-size:12px;color:var(--t-soft)}
+  .crumbs b{color:var(--t-strong);font-weight:500}
+  .topsearch{margin-left:auto;display:flex;align-items:center;gap:8px;width:240px;height:30px;border-radius:8px;
+    background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;color:var(--t-soft);font-size:12px}
+  .topsearch .kbd{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:var(--t-soft);border:1px solid var(--stroke);
+    border-radius:4px;padding:1px 5px;background:#fff}
+
+  .page{padding:22px 28px 30px;flex:1}
+  .page-head{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+  .page-head h2{margin:0;font-size:19px;font-weight:600;letter-spacing:-.01em}
+  .page-head .desc{margin:5px 0 0;font-size:12px;color:var(--t-sub);max-width:680px;line-height:1.65}
+  .page-head .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .grow{flex:1}
+
+  /* ===== 组件：Metric 卡 ===== */
+  .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+  .metrics.c3{grid-template-columns:repeat(3,1fr)}
+  .metric{background:var(--bg-white-0);border-radius:10px;box-shadow:0 0 0 1px var(--stroke);padding:14px 16px}
+  .metric .lb{font-size:11px;color:var(--t-soft);display:flex;align-items:center;gap:6px}
+  .metric .v{font-size:24px;font-weight:700;margin-top:4px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .metric .v.acc{color:var(--primary)}
+  .metric .v.ok{color:var(--success)}
+  .metric .v.warn{color:var(--warning)}
+  .metric .hint{font-size:10.5px;color:var(--t-soft);margin-top:2px}
+  .pulse{width:8px;height:8px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+  @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
+
+  /* ===== 组件：卡片 ===== */
+  .card{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden}
+  .card + .card{margin-top:14px}
+  .card-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--stroke)}
+  .card-head h3{margin:0;font-size:13.5px;font-weight:600}
+  .card-head .desc{font-size:11.5px;color:var(--t-soft)}
+  .card-head .acts{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .card-body{padding:14px 16px}
+  .card-body.tight{padding:0}
+
+  /* ===== 组件：按钮 ===== */
+  .btn{display:inline-flex;align-items:center;gap:6px;border:0;border-radius:8px;padding:7px 14px;font-family:inherit;
+    font-size:12.5px;font-weight:500;cursor:pointer;background:var(--bg-white-0);color:var(--t-sub);
+    box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .btn:hover{background:var(--bg-weak-50)}
+  .btn.pri{background:var(--primary);color:#fff;box-shadow:none}
+  .btn.pri:hover{opacity:.92;background:var(--primary)}
+  .btn.danger{color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24);background:var(--bg-white-0)}
+  .btn.danger.fill{background:var(--error);color:#fff;box-shadow:none}
+  .btn.ghost{background:transparent;box-shadow:none}
+  .btn.sm{padding:4px 10px;font-size:11.5px;border-radius:7px}
+  .btn.xs{padding:2px 8px;font-size:11px;border-radius:6px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .iconbtn{display:inline-grid;place-items:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;
+    color:var(--t-sub);cursor:pointer;font-size:13px}
+  .iconbtn:hover{background:var(--bg-weak-50)}
+  .iconbtn.danger:hover{background:var(--error-a10);color:var(--error)}
+
+  /* ===== 组件：徽标 / chip ===== */
+  .badge{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2.5px 9px;font-size:11px;font-weight:500;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .badge .d{width:5px;height:5px;border-radius:50%;background:currentColor}
+  .badge.ok{background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .badge.warn{background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)}
+  .badge.err{background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .badge.pri{background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .badge.info{background:var(--info-a10);color:var(--info);box-shadow:inset 0 0 0 1px var(--info-a24)}
+  .badge.plain{background:transparent;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .chip{display:inline-flex;align-items:center;gap:5px;border-radius:6px;font-size:11px;padding:2px 7px;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .code{font-family:var(--mono);font-size:11px;background:var(--bg-weak-50);border-radius:4px;padding:1px 5px;color:var(--t-sub)}
+
+  /* ===== 组件：表格 ===== */
+  .tbl{width:100%}
+  .thead,.trow{display:grid;align-items:center;gap:10px;padding:0 16px}
+  .thead{height:34px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);
+    font-size:10px;letter-spacing:.05em;color:var(--t-soft);font-weight:500}
+  .trow{height:44px;border-bottom:1px solid var(--stroke);font-size:12.5px;background:var(--bg-white-0)}
+  .trow:last-child{border-bottom:0}
+  .trow:hover{background:var(--bg-weak-50)}
+  .trow.sel{background:var(--primary-a10)}
+  .cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cell.mono{font-family:var(--mono);font-size:11.5px}
+  .cell.sub{font-size:11px;color:var(--t-soft)}
+  .cell.strong{font-weight:500;color:var(--t-strong)}
+  .cell.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--t-sub)}
+  .checkbox{width:15px;height:15px;border-radius:4px;box-shadow:inset 0 0 0 1.5px var(--t-soft300);background:#fff;display:inline-block;flex:none}
+  .checkbox.on{background:var(--primary);box-shadow:none;position:relative}
+  .checkbox.on::after{content:"";position:absolute;left:4px;top:1.5px;width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+  .flag{display:inline-block;font-size:13px;line-height:1}
+  .tbl-foot{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--stroke);font-size:11.5px;color:var(--t-soft)}
+  .tbl-foot .acts{margin-left:auto;display:flex;gap:6px}
+
+  /* ===== 组件：工具条 / tabs / 搜索 ===== */
+  .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)}
+  .search{display:flex;align-items:center;gap:8px;border-radius:8px;background:var(--bg-weak-50);
+    box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;height:30px;min-width:200px}
+  .search input{border:0;background:transparent;outline:none;font-family:inherit;font-size:12px;width:100%;color:var(--t-strong)}
+  .search input::placeholder{color:var(--t-soft)}
+  .field{display:flex;align-items:center;gap:7px;border-radius:8px;padding:5px 10px;font-size:12px;color:var(--t-sub);
+    background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);height:30px}
+  .field.set{color:var(--primary);background:var(--primary-a10);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .field .cv{font-size:9px;color:var(--t-soft)}
+  .seg{display:inline-flex;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .seg button{cursor:pointer;border:0;background:var(--bg-white-0);color:var(--t-sub);font-family:inherit;font-size:11.5px;padding:5px 11px}
+  .seg button.on{background:var(--primary-a10);color:var(--primary);font-weight:600}
+  .tabs{display:flex;gap:4px;flex-wrap:wrap}
+  .tabs .tab{border-radius:8px;padding:5px 12px;font-size:12px;color:var(--t-sub);background:transparent;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+  .tabs .tab.on{background:var(--primary);color:#fff;font-weight:500}
+  .tabs .tab:not(.on){box-shadow:inset 0 0 0 1px var(--stroke);background:var(--bg-white-0)}
+  .tabs .tab .n{font-size:10px;border-radius:999px;padding:0 6px;background:rgba(255,255,255,.25)}
+  .tabs .tab:not(.on) .n{background:var(--bg-weak-50);color:var(--t-soft)}
+
+  /* ===== 组件：空状态 ===== */
+  .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:44px 20px;text-align:center}
+  .empty .ico{width:56px;height:56px;border-radius:16px;background:var(--primary-a10);display:grid;place-items:center;font-size:24px;margin-bottom:6px}
+  .empty h4{margin:0;font-size:14px;font-weight:600}
+  .empty p{margin:0;font-size:12px;color:var(--t-sub);max-width:420px;line-height:1.7}
+  .empty .acts{display:flex;gap:8px;margin-top:10px}
+
+  /* ===== 组件：弹窗示意 ===== */
+  .modal-dim{position:absolute;inset:0;background:rgba(23,23,23,.35);border-radius:12px;display:grid;place-items:center;z-index:5}
+  .modal{width:460px;max-width:92%;background:var(--bg-white-0);border-radius:12px;box-shadow:0 24px 60px -12px rgba(16,24,40,.4);overflow:hidden}
+  .modal .mh{padding:14px 18px 0;font-size:14px;font-weight:600}
+  .modal .mb{padding:10px 18px 16px;font-size:12.5px;color:var(--t-sub);line-height:1.7}
+  .modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--stroke);background:var(--bg-weak-50)}
+  .form-row{margin-bottom:10px}
+  .form-row label{display:block;font-size:11.5px;color:var(--t-sub);margin-bottom:4px}
+  .input{width:100%;height:32px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;font-size:12.5px;font-family:inherit;background:var(--bg-white-0);color:var(--t-strong)}
+
+  /* ===== 状态栏（抓包等页面用） ===== */
+  .statusbar{display:flex;align-items:center;gap:12px;padding:7px 16px;border-top:1px solid var(--stroke);
+    background:var(--bg-white-0);font-size:11px;color:var(--t-sub);font-variant-numeric:tabular-nums}
+  .statusbar .dot{width:7px;height:7px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+
+  /* ===== 设计说明标注区 ===== */
+  .notes{margin-top:26px;background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);padding:20px 24px}
+  .notes h3{margin:0 0 4px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .notes h3 .tagx{font-size:10px;font-weight:600;color:var(--primary);background:var(--primary-a10);
+    border-radius:999px;padding:2px 9px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .notes .lead{font-size:12px;color:var(--t-sub);margin:0 0 14px;line-height:1.7}
+  .notes ol{margin:0;padding:0;list-style:none;counter-reset:n;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:900px){.notes ol{grid-template-columns:1fr}}
+  .notes li{counter-increment:n;background:var(--bg-weak-50);border-radius:10px;padding:12px 14px 12px 40px;position:relative;font-size:12px;line-height:1.75;color:var(--t-sub)}
+  .notes li::before{content:counter(n);position:absolute;left:13px;top:12px;width:18px;height:18px;border-radius:6px;
+    background:var(--primary);color:#fff;font-size:10.5px;font-weight:700;display:grid;place-items:center}
+  .notes li b{color:var(--t-strong)}
+  .notes li .code{font-size:10.5px}
+
+  /* ===== page-specific: 引擎管理 ===== */
+  .engine{display:flex;align-items:center;gap:14px;padding:14px 16px;background:var(--bg-weak-50);border-radius:12px;
+    box-shadow:inset 0 0 0 1px var(--stroke);margin-bottom:10px}
+  .engine:last-child{margin-bottom:0}
+  .engine .logo{width:40px;height:40px;border-radius:10px;background:linear-gradient(135deg,#535efd,#8b5cf6);
+    display:grid;place-items:center;color:#fff;font-size:18px;flex:none}
+  .engine .meta{min-width:0;flex:1}
+  .engine .meta .nm{font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:8px}
+  .engine .meta .sb{font-size:11.5px;color:var(--t-sub);margin-top:3px;display:flex;gap:10px;flex-wrap:wrap}
+  .engine .ops{display:flex;gap:6px;align-items:center;flex:none}
+  .progress{height:6px;border-radius:999px;background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);overflow:hidden;width:140px}
+  .progress i{display:block;height:100%;background:var(--primary)}
+  .source{display:flex;align-items:flex-start;gap:12px;padding:12px 16px;background:var(--bg-weak-50);border-radius:12px;
+    box-shadow:inset 0 0 0 1px var(--stroke);margin-bottom:10px}
+  .source:last-child{margin-bottom:0}
+  .source .ic{width:32px;height:32px;border-radius:8px;background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);
+    display:grid;place-items:center;font-size:14px;flex:none}
+  .source .body{flex:1;min-width:0}
+  .source .body .t{font-size:12.5px;font-weight:500}
+  .source .body .u{font-family:var(--mono);font-size:11px;color:var(--t-sub);margin-top:4px;word-break:break-all}
+</style>
+</head>
+<body>
+<div class="board">
+  <div class="board-head">
+    <div class="crumb">Forxy UI 重设计 · 设计稿</div>
+    <h1>浏览器引擎</h1>
+    <p class="sub">管理 Forxy 使用的浏览器内核（Chromium 等），不自动下载，需手动安装/更新/删除，可多引擎并存并指定默认。本稿重点用灰底圆角行（<span class="code">bg-weak-50</span>）重构引擎列表，补全下载进度示意、默认引擎标记与来源卡的可换源说明。</p>
+  </div>
+
+  <div class="win" style="position:relative">
+    <div class="titlebar">
+      <span class="lead"></span>
+      <span class="t">Forxy</span>
+      <span class="lead" style="display:flex">
+        <span class="wbtn">—</span><span class="wbtn">▢</span><span class="wbtn close">✕</span>
+      </span>
+    </div>
+
+    <div class="win-body">
+      <aside class="side">
+        <div class="brand"><span class="mark">F</span><span>Forxy</span></div>
+
+        <div class="grp">环境</div>
+        <div class="navit" id="nav-browsers"><span class="ico">▦</span>浏览器环境</div>
+        <div class="navit" id="nav-runtime"><span class="ico">◔</span>运行中</div>
+        <div class="navit" id="nav-projects"><span class="ico">▤</span>项目</div>
+        <div class="navit" id="nav-sync"><span class="ico">⇄</span>窗口同步</div>
+
+        <div class="grp">账号与操作</div>
+        <div class="navit" id="nav-accounts"><span class="ico">◉</span>账号池</div>
+        <div class="navit" id="nav-sms"><span class="ico">✉</span>接码中心</div>
+
+        <div class="grp">网络</div>
+        <div class="navit" id="nav-proxies"><span class="ico">⛓</span>代理</div>
+        <div class="navit" id="nav-proxy-pool"><span class="ico">≋</span>代理池</div>
+        <div class="navit" id="nav-network-hooks"><span class="ico">♆</span>网络拦截</div>
+        <div class="navit" id="nav-test-cases"><span class="ico">☑</span>测试用例</div>
+        <div class="navit" id="nav-replays"><span class="ico">↻</span>协议重放器</div>
+        <div class="navit" id="nav-packets"><span class="ico">📡</span>抓包面板</div>
+
+        <div class="grp">自动化</div>
+        <div class="navit" id="nav-scripts"><span class="ico">▶</span>自动化脚本</div>
+        <div class="navit" id="nav-ui-replays"><span class="ico">⏺</span>UI 回放</div>
+        <div class="navit" id="nav-schedules"><span class="ico">🕐</span>定时任务</div>
+
+        <div class="grp">指纹资产</div>
+        <div class="navit" id="nav-fingerprints"><span class="ico">✦</span>指纹库</div>
+        <div class="navit" id="nav-fingerprint-templates"><span class="ico">❖</span>指纹模板</div>
+        <div class="navit" id="nav-fingerprint-check"><span class="ico">👁</span>指纹检测</div>
+        <div class="navit" id="nav-extensions"><span class="ico">🧩</span>扩展</div>
+        <div class="navit" id="nav-bookmarks"><span class="ico">★</span>书签</div>
+
+        <div class="grp">系统</div>
+        <div class="navit on" id="nav-engines"><span class="ico">⚙</span>浏览器引擎</div>
+        <div class="navit" id="nav-reports"><span class="ico">📈</span>报告</div>
+        <div class="navit" id="nav-trash"><span class="ico">🗑</span>回收站</div>
+        <div class="navit" id="nav-api"><span class="ico">⌘</span>API</div>
+        <div class="navit" id="nav-settings"><span class="ico">⚒</span>设置</div>
+
+        <div class="foot">
+          <div class="navit"><span class="ico">✦</span>AI 助手</div>
+          <div class="navit"><span class="ico">◑</span>浅色主题</div>
+        </div>
+      </aside>
+
+      <div class="main">
+        <div class="topbar">
+          <span class="crumbs">System / <b>浏览器引擎</b></span>
+          <span class="topsearch">🔍 搜索…<span class="kbd">Ctrl K</span></span>
+        </div>
+
+        <div class="page">
+          <div class="card">
+            <div class="card-head">
+              <h3>引擎管理</h3>
+              <span class="desc">共 3 个引擎 · 1 个是默认</span>
+              <div class="acts"><button class="btn sm">⟳ 刷新</button></div>
+            </div>
+            <div class="card-body">
+              <div class="engine">
+                <div class="logo">C</div>
+                <div class="meta">
+                  <div class="nm">Chromium 128.0.6613.137 <span class="badge ok"><span class="d"></span>已安装</span> <span class="badge pri">默认</span></div>
+                  <div class="sb"><span class="mono">forxy/chromium</span><span>版本 128.0.6613.137</span><span>312 MB</span></div>
+                </div>
+                <div class="ops">
+                  <button class="btn sm">更新</button>
+                  <button class="btn sm danger">删除</button>
+                </div>
+              </div>
+
+              <div class="engine">
+                <div class="logo">C</div>
+                <div class="meta">
+                  <div class="nm">Chromium 130.0.6723.58 <span class="badge ok"><span class="d"></span>已安装</span></div>
+                  <div class="sb"><span class="mono">forxy/chromium-beta</span><span>版本 130.0.6723.58</span><span>318 MB</span></div>
+                </div>
+                <div class="ops">
+                  <button class="btn sm">设为默认引擎</button>
+                  <button class="btn sm">更新</button>
+                  <button class="btn sm danger">删除</button>
+                </div>
+              </div>
+
+              <div class="engine">
+                <div class="logo" style="background:linear-gradient(135deg,#fa7319,#fb3748)">↓</div>
+                <div class="meta">
+                  <div class="nm">Chromium 131.0.6778.85 <span class="badge warn"><span class="d"></span>下载中</span></div>
+                  <div class="sb" style="margin-top:6px">
+                    <div class="progress"><i style="width:62%"></i></div>
+                    <span class="mono">62% · 198 / 320 MB · 1.4 MB/s</span>
+                  </div>
+                </div>
+                <div class="ops">
+                  <button class="btn sm danger">取消</button>
+                </div>
+              </div>
+
+              <div class="engine" style="border-style:dashed">
+                <div class="logo" style="background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);color:var(--t-sub)">＋</div>
+                <div class="meta">
+                  <div class="nm" style="color:var(--t-sub)">手动安装新引擎</div>
+                  <div class="sb">从下方来源选择一个版本清单进行安装</div>
+                </div>
+                <div class="ops"><button class="btn sm pri">下载 / 安装</button></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>引擎从哪里下载</h3>
+              <span class="desc">可切换下载源</span>
+              <div class="acts"><button class="btn sm">⇄ 换源</button></div>
+            </div>
+            <div class="card-body">
+              <div class="source">
+                <div class="ic">📋</div>
+                <div class="body">
+                  <div class="t">版本清单 remote-manifest.json</div>
+                  <div class="u">https://releases.forxy.com/chromium/manifest.json</div>
+                </div>
+                <span class="badge ok"><span class="d"></span>可用</span>
+              </div>
+              <div class="source">
+                <div class="ic">☁</div>
+                <div class="body">
+                  <div class="t">安装包 CDN（R2 存储）</div>
+                  <div class="u">https://cdn.forxy-r2.com/chromium/{version}/chromium-{version}-win64.zip</div>
+                </div>
+                <span class="badge ok"><span class="d"></span>可用</span>
+              </div>
+              <p class="lead" style="margin:12px 0 0">换源提示：若官方 CDN 访问缓慢，可在「换源」中选择社区镜像或自建 R2 桶，需保证清单与安装包校验值（SHA256）一致。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section class="notes">
+    <h3>设计说明 <span class="tagx">engines</span></h3>
+    <p class="lead">浏览器引擎为系统级资源，页面强调「不自动下载、手动管理、可并存」。下方说明布局、关键组件、交互与状态、改进点。</p>
+    <ol>
+      <li><b>整体结构：</b>两叠卡片——「引擎管理」+「引擎从哪里下载（来源卡）」，沿用 <span class="code">.card</span> / <span class="code">.card-head</span> / <span class="code">.card-body</span>，标题区右侧放「刷新」「换源」等操作。</li>
+      <li><b>引擎行设计：</b>每个引擎为灰底圆角行 <span class="code">.engine</span>（<span class="code">background:var(--bg-weak-50)</span>），左 logo + 名称/版本/状态徽标 + 大小，右侧操作组；信息密度高但边界清晰。</li>
+      <li><b>状态与徽标：</b>已安装用 <span class="code">.badge.ok</span>，默认引擎额外加 <span class="code">.badge.pri</span>（默认），下载中用 <span class="code">.badge.warn</span>；状态一目了然，避免误删默认引擎。</li>
+      <li><b>下载进度：</b>下载中行内嵌 <span class="code">.progress</span> 进度条（示例 62%），旁附「198 / 320 MB · 1.4 MB/s」，取消按钮为危险态；演示手动安装入口为虚线描边占位行。</li>
+      <li><b>操作分组：</b>已安装引擎提供「更新 / 设为默认引擎 / 删除」；删除为 <span class="code">.btn.danger</span>，默认引擎默认不提供重复「设为默认」以免误操作。</li>
+      <li><b>来源卡：</b>两张灰底来源行 <span class="code">.source</span>，用 <span class="code">.code</span> 等宽展示 manifest URL 与 R2 安装包地址，附「可用」徽标与「换源」入口。</li>
+      <li><b>换源说明：</b>来源卡底部用 <span class="code">.lead</span> 提示镜像/自建桶的校验一致性要求，降低用户踩坑概率。</li>
+      <li><b>交互与反馈：</b>「刷新」重新拉取清单；按钮 hover 浅底；危险操作（删除/取消）用红色描边，确认弹窗见设计边界（未在此稿展开）。</li>
+      <li><b>状态与边界：</b>空态示例「未安装任何引擎，点击下方下载」；多引擎并存时列表可滚动；下载失败行转为 <span class="code">.badge.err</span> 并显示重试。</li>
+      <li><b>本稿改进点：</b>原版引擎列表为纯表格、进度不直观；本稿改为卡片化灰底行、内置进度条与默认标记，并把下载源独立成卡，可发现性与可维护性更好。</li>
+    </ol>
+  </section>
+</div>
+</body>
+</html>

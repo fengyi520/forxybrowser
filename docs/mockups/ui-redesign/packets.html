@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Forxy · 抓包面板</title>
+<style>
+  /* ============================================================
+     Forxy UI 设计稿共享样式 —— 与 ui-kit/src/styles/tokens.css 浅色主题一致
+     生成各页面设计稿时：整段 <style> 原样复制，只改页面内容和标注。
+     ============================================================ */
+  :root{
+    --primary:#535efd; --primary-a10:rgba(83,94,253,.10); --primary-a24:rgba(83,94,253,.24);
+    --success:#1fc16b; --success-a10:rgba(31,193,107,.10); --success-a24:rgba(31,193,107,.24);
+    --warning:#fa7319; --warning-a10:rgba(250,115,25,.10); --warning-a24:rgba(250,115,25,.24);
+    --error:#fb3748;   --error-a10:rgba(251,55,72,.10);   --error-a24:rgba(251,55,72,.24);
+    --info:#3b82f6;    --info-a10:rgba(59,130,246,.10);   --info-a24:rgba(59,130,246,.24);
+    --bg-white-0:#ffffff; --bg-weak-50:#f7f7f7;
+    --t-strong:#171717; --t-sub:#5c5c5c; --t-soft:#a3a3a3; --t-soft300:#d4d4d4;
+    --stroke:#ebebeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:#eef0f4;color:var(--t-strong);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+
+  /* ===== 画板外壳（设计稿画板，不是产品一部分） ===== */
+  .board{max-width:1500px;margin:0 auto;padding:26px 28px 90px}
+  .board-head h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-.01em}
+  .board-head .sub{margin:6px 0 0;font-size:12.5px;color:#6b7280;max-width:820px;line-height:1.7}
+  .board-head{margin-bottom:18px}
+  .crumb{font-size:11px;color:var(--t-soft);margin-bottom:4px}
+
+  /* ===== 桌面窗口 ===== */
+  .win{background:var(--bg-white-0);border-radius:12px;overflow:hidden;
+    box-shadow:0 0 0 1px rgba(16,24,40,.06),0 14px 36px -14px rgba(16,24,40,.22)}
+  .titlebar{height:34px;display:flex;align-items:center;background:var(--bg-white-0);border-bottom:1px solid var(--stroke);user-select:none}
+  .titlebar .t{flex:1;text-align:center;font-size:11px;color:var(--t-soft)}
+  .wbtn{width:46px;height:34px;display:grid;place-items:center;color:var(--t-sub)}
+  .wbtn.close:hover{background:var(--error);color:#fff}
+  .titlebar .lead{width:92px}
+
+  .win-body{display:grid;grid-template-columns:240px 1fr;background:var(--bg-white-0)}
+  @media(min-width:1700px){.win-body{grid-template-columns:280px 1fr}}
+
+  /* ===== 侧边栏 ===== */
+  .side{border-right:1px solid var(--stroke);padding:10px 10px 12px 20px;display:flex;flex-direction:column;min-height:640px}
+  .side .brand{display:flex;align-items:center;gap:10px;padding:6px 0 14px;font-weight:700;font-size:13px;letter-spacing:-.01em}
+  .side .brand .mark{width:22px;height:22px;border-radius:7px;background:linear-gradient(135deg,#535efd,#8b5cf6);
+    display:grid;place-items:center;color:#fff;font-size:12px;font-weight:800}
+  .side .grp{margin-top:14px;font-size:10px;color:var(--t-soft);padding:0 10px 6px;letter-spacing:.04em}
+  .side .grp:first-of-type{margin-top:2px}
+  .navit{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;font-size:12.5px;color:var(--t-sub);position:relative}
+  .navit .ico{width:18px;display:grid;place-items:center;font-size:13px;color:var(--t-soft)}
+  .navit.on{background:var(--primary-a10);color:var(--primary);font-weight:500}
+  .navit.on .ico{color:var(--primary)}
+  .navit:not(.on):hover{background:var(--bg-weak-50);color:var(--t-strong)}
+  .navit .cnt{margin-left:auto;font-size:10px;color:var(--t-soft);background:var(--bg-weak-50);border-radius:999px;padding:1px 7px}
+  .navit.on .cnt{background:var(--primary-a24);color:var(--primary)}
+  .side .foot{margin-top:auto;border-top:1px solid var(--stroke);padding-top:8px}
+
+  /* ===== 主内容 ===== */
+  .main{min-width:0;background:var(--bg-weak-50);display:flex;flex-direction:column}
+  .topbar{display:flex;align-items:center;gap:12px;padding:12px 28px;background:var(--bg-white-0);border-bottom:1px solid var(--stroke)}
+  .crumbs{font-size:12px;color:var(--t-soft)}
+  .crumbs b{color:var(--t-strong);font-weight:500}
+  .topsearch{margin-left:auto;display:flex;align-items:center;gap:8px;width:240px;height:30px;border-radius:8px;
+    background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;color:var(--t-soft);font-size:12px}
+  .topsearch .kbd{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:var(--t-soft);border:1px solid var(--stroke);
+    border-radius:4px;padding:1px 5px;background:#fff}
+
+  .page{padding:22px 28px 30px;flex:1}
+  .page-head{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+  .page-head h2{margin:0;font-size:19px;font-weight:600;letter-spacing:-.01em}
+  .page-head .desc{margin:5px 0 0;font-size:12px;color:var(--t-sub);max-width:680px;line-height:1.65}
+  .page-head .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .grow{flex:1}
+
+  /* ===== 组件：Metric 卡 ===== */
+  .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+  .metrics.c3{grid-template-columns:repeat(3,1fr)}
+  .metric{background:var(--bg-white-0);border-radius:10px;box-shadow:0 0 0 1px var(--stroke);padding:14px 16px}
+  .metric .lb{font-size:11px;color:var(--t-soft);display:flex;align-items:center;gap:6px}
+  .metric .v{font-size:24px;font-weight:700;margin-top:4px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .metric .v.acc{color:var(--primary)}
+  .metric .v.ok{color:var(--success)}
+  .metric .v.warn{color:var(--warning)}
+  .metric .hint{font-size:10.5px;color:var(--t-soft);margin-top:2px}
+  .pulse{width:8px;height:8px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+  @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
+
+  /* ===== 组件：卡片 ===== */
+  .card{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden}
+  .card + .card{margin-top:14px}
+  .card-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--stroke)}
+  .card-head h3{margin:0;font-size:13.5px;font-weight:600}
+  .card-head .desc{font-size:11.5px;color:var(--t-soft)}
+  .card-head .acts{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .card-body{padding:14px 16px}
+  .card-body.tight{padding:0}
+
+  /* ===== 组件：按钮 ===== */
+  .btn{display:inline-flex;align-items:center;gap:6px;border:0;border-radius:8px;padding:7px 14px;font-family:inherit;
+    font-size:12.5px;font-weight:500;cursor:pointer;background:var(--bg-white-0);color:var(--t-sub);
+    box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .btn:hover{background:var(--bg-weak-50)}
+  .btn.pri{background:var(--primary);color:#fff;box-shadow:none}
+  .btn.pri:hover{opacity:.92;background:var(--primary)}
+  .btn.danger{color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24);background:var(--bg-white-0)}
+  .btn.danger.fill{background:var(--error);color:#fff;box-shadow:none}
+  .btn.ghost{background:transparent;box-shadow:none}
+  .btn.sm{padding:4px 10px;font-size:11.5px;border-radius:7px}
+  .btn.xs{padding:2px 8px;font-size:11px;border-radius:6px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .iconbtn{display:inline-grid;place-items:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;
+    color:var(--t-sub);cursor:pointer;font-size:13px}
+  .iconbtn:hover{background:var(--bg-weak-50)}
+  .iconbtn.danger:hover{background:var(--error-a10);color:var(--error)}
+
+  /* ===== 组件：徽标 / chip ===== */
+  .badge{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2.5px 9px;font-size:11px;font-weight:500;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .badge .d{width:5px;height:5px;border-radius:50%;background:currentColor}
+  .badge.ok{background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .badge.warn{background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)}
+  .badge.err{background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .badge.pri{background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .badge.info{background:var(--info-a10);color:var(--info);box-shadow:inset 0 0 0 1px var(--info-a24)}
+  .badge.plain{background:transparent;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .chip{display:inline-flex;align-items:center;gap:5px;border-radius:6px;font-size:11px;padding:2px 7px;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .code{font-family:var(--mono);font-size:11px;background:var(--bg-weak-50);border-radius:4px;padding:1px 5px;color:var(--t-sub)}
+
+  /* ===== 组件：表格 ===== */
+  .tbl{width:100%}
+  .thead,.trow{display:grid;align-items:center;gap:10px;padding:0 16px}
+  .thead{height:34px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);
+    font-size:10px;letter-spacing:.05em;color:var(--t-soft);font-weight:500}
+  .trow{height:44px;border-bottom:1px solid var(--stroke);font-size:12.5px;background:var(--bg-white-0)}
+  .trow:last-child{border-bottom:0}
+  .trow:hover{background:var(--bg-weak-50)}
+  .trow.sel{background:var(--primary-a10)}
+  .cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cell.mono{font-family:var(--mono);font-size:11.5px}
+  .cell.sub{font-size:11px;color:var(--t-soft)}
+  .cell.strong{font-weight:500;color:var(--t-strong)}
+  .cell.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--t-sub)}
+  .checkbox{width:15px;height:15px;border-radius:4px;box-shadow:inset 0 0 0 1.5px var(--t-soft300);background:#fff;display:inline-block;flex:none}
+  .checkbox.on{background:var(--primary);box-shadow:none;position:relative}
+  .checkbox.on::after{content:"";position:absolute;left:4px;top:1.5px;width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+  .flag{display:inline-block;font-size:13px;line-height:1}
+  .tbl-foot{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--stroke);font-size:11.5px;color:var(--t-soft)}
+  .tbl-foot .acts{margin-left:auto;display:flex;gap:6px}
+
+  /* ===== 组件：工具条 / tabs / 搜索 ===== */
+  .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)}
+  .search{display:flex;align-items:center;gap:8px;border-radius:8px;background:var(--bg-weak-50);
+    box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;height:30px;min-width:200px}
+  .search input{border:0;background:transparent;outline:none;font-family:inherit;font-size:12px;width:100%;color:var(--t-strong)}
+  .search input::placeholder{color:var(--t-soft)}
+  .field{display:flex;align-items:center;gap:7px;border-radius:8px;padding:5px 10px;font-size:12px;color:var(--t-sub);
+    background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);height:30px}
+  .field.set{color:var(--primary);background:var(--primary-a10);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .field .cv{font-size:9px;color:var(--t-soft)}
+  .seg{display:inline-flex;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .seg button{cursor:pointer;border:0;background:var(--bg-white-0);color:var(--t-sub);font-family:inherit;font-size:11.5px;padding:5px 11px}
+  .seg button.on{background:var(--primary-a10);color:var(--primary);font-weight:600}
+  .tabs{display:flex;gap:4px;flex-wrap:wrap}
+  .tabs .tab{border-radius:8px;padding:5px 12px;font-size:12px;color:var(--t-sub);background:transparent;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+  .tabs .tab.on{background:var(--primary);color:#fff;font-weight:500}
+  .tabs .tab:not(.on){box-shadow:inset 0 0 0 1px var(--stroke);background:var(--bg-white-0)}
+  .tabs .tab .n{font-size:10px;border-radius:999px;padding:0 6px;background:rgba(255,255,255,.25)}
+  .tabs .tab:not(.on) .n{background:var(--bg-weak-50);color:var(--t-soft)}
+
+  /* ===== 组件：空状态 ===== */
+  .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:44px 20px;text-align:center}
+  .empty .ico{width:56px;height:56px;border-radius:16px;background:var(--primary-a10);display:grid;place-items:center;font-size:24px;margin-bottom:6px}
+  .empty h4{margin:0;font-size:14px;font-weight:600}
+  .empty p{margin:0;font-size:12px;color:var(--t-sub);max-width:420px;line-height:1.7}
+  .empty .acts{display:flex;gap:8px;margin-top:10px}
+
+  /* ===== 组件：弹窗示意 ===== */
+  .modal-dim{position:absolute;inset:0;background:rgba(23,23,23,.35);border-radius:12px;display:grid;place-items:center;z-index:5}
+  .modal{width:460px;max-width:92%;background:var(--bg-white-0);border-radius:12px;box-shadow:0 24px 60px -12px rgba(16,24,40,.4);overflow:hidden}
+  .modal .mh{padding:14px 18px 0;font-size:14px;font-weight:600}
+  .modal .mb{padding:10px 18px 16px;font-size:12.5px;color:var(--t-sub);line-height:1.7}
+  .modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--stroke);background:var(--bg-weak-50)}
+  .form-row{margin-bottom:10px}
+  .form-row label{display:block;font-size:11.5px;color:var(--t-sub);margin-bottom:4px}
+  .input{width:100%;height:32px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;font-size:12.5px;font-family:inherit;background:var(--bg-white-0);color:var(--t-strong)}
+
+  /* ===== 状态栏（抓包等页面用） ===== */
+  .statusbar{display:flex;align-items:center;gap:12px;padding:7px 16px;border-top:1px solid var(--stroke);
+    background:var(--bg-white-0);font-size:11px;color:var(--t-sub);font-variant-numeric:tabular-nums}
+  .statusbar .dot{width:7px;height:7px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+
+  /* ===== 设计说明标注区 ===== */
+  .notes{margin-top:26px;background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);padding:20px 24px}
+  .notes h3{margin:0 0 4px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .notes h3 .tagx{font-size:10px;font-weight:600;color:var(--primary);background:var(--primary-a10);
+    border-radius:999px;padding:2px 9px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .notes .lead{font-size:12px;color:var(--t-sub);margin:0 0 14px;line-height:1.7}
+  .notes ol{margin:0;padding:0;list-style:none;counter-reset:n;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:900px){.notes ol{grid-template-columns:1fr}}
+  .notes li{counter-increment:n;background:var(--bg-weak-50);border-radius:10px;padding:12px 14px 12px 40px;position:relative;font-size:12px;line-height:1.75;color:var(--t-sub)}
+  .notes li::before{content:counter(n);position:absolute;left:13px;top:12px;width:18px;height:18px;border-radius:6px;
+    background:var(--primary);color:#fff;font-size:10.5px;font-weight:700;display:grid;place-items:center}
+  .notes li b{color:var(--t-strong)}
+  .notes li .code{font-size:10.5px}
+
+  /* ===== page-specific: 抓包面板布局 ===== */
+  .capture{display:grid;grid-template-columns:1fr 340px;gap:14px;align-items:start}
+  .capt{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden;display:flex;flex-direction:column;max-height:660px}
+  .capt-detail{position:sticky;top:0}
+  .filter-chips{display:flex;gap:6px;flex-wrap:wrap;padding:8px 16px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50)}
+  .filter-chips .chip{box-shadow:inset 0 0 0 1px var(--primary-a24);color:var(--primary);background:var(--primary-a10)}
+  .filter-chips .chip .x{cursor:pointer;opacity:.7}
+  .col{display:grid;align-items:center;gap:10px;padding:0 16px}
+  .pw{display:grid;grid-template-columns:minmax(0,1fr) 58px 62px 92px 210px 78px 78px}
+  .pw.thead{height:34px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);font-size:10px;letter-spacing:.05em;color:var(--t-soft);font-weight:500}
+  .pw.trow{height:42px;border-bottom:1px solid var(--stroke);font-size:12px;background:var(--bg-white-0)}
+  .pw.trow:last-child{border-bottom:0}
+  .pw.trow:hover{background:var(--bg-weak-50)}
+  .pw.trow.sel{background:var(--primary-a10)}
+  .rows-scroll{max-height:520px;overflow:auto}
+  .wf{display:flex;height:9px;border-radius:3px;overflow:hidden;background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .wf i{display:block;height:100%}
+  .wf i.dns{background:var(--info)}
+  .wf i.tcp{background:#8b5cf6}
+  .wf i.tls{background:#06b6d4}
+  .wf i.wait{background:var(--warning)}
+  .wf i.recv{background:var(--success)}
+  .m-dots{display:inline-flex;gap:3px}
+  .m-dot{width:7px;height:7px;border-radius:50%}
+  .detail-tabs{display:flex;flex-wrap:wrap;gap:4px;padding:10px 14px;border-bottom:1px solid var(--stroke)}
+  .detail-tabs .dt{border-radius:7px;padding:4px 10px;font-size:11.5px;color:var(--t-sub);background:transparent;cursor:pointer;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .detail-tabs .dt.on{background:var(--primary);color:#fff;box-shadow:none;font-weight:500}
+  .kv{display:grid;grid-template-columns:96px 1fr;gap:8px 10px;padding:14px;font-size:12px}
+  .kv .k{color:var(--t-soft)}
+  .kv .v{color:var(--t-strong);font-family:var(--mono);font-size:11.5px;word-break:break-all}
+  .seg-chips{display:inline-flex;gap:4px}
+  .seg-chips .sc{border-radius:7px;padding:4px 10px;font-size:11.5px;color:var(--t-sub);cursor:pointer;box-shadow:inset 0 0 0 1px var(--stroke);background:var(--bg-white-0)}
+  .seg-chips .sc.on{background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24);font-weight:600}
+</style>
+</head>
+<body>
+<div class="board">
+  <div class="board-head">
+    <div class="crumb">Forxy UI 重设计 · 设计稿</div>
+    <h1>抓包面板</h1>
+    <p class="sub">主窗口内嵌的网络抓包工作台，实时采集浏览器环境内所有请求。本稿重点重构了工具栏（环境/语法搜索/类型过滤/视图切换）、列表彩色瀑布图与右侧 340px 停靠详情，并补齐底部采集状态栏与采集设置、断点、请求构造器、AI 分析四类弹窗。</p>
+  </div>
+
+  <div class="win" style="position:relative">
+    <div class="titlebar">
+      <span class="lead"></span>
+      <span class="t">Forxy</span>
+      <span class="lead" style="display:flex">
+        <span class="wbtn">—</span><span class="wbtn">▢</span><span class="wbtn close">✕</span>
+      </span>
+    </div>
+
+    <div class="win-body">
+      <aside class="side">
+        <div class="brand"><span class="mark">F</span><span>Forxy</span></div>
+
+        <div class="grp">环境</div>
+        <div class="navit" id="nav-browsers"><span class="ico">▦</span>浏览器环境</div>
+        <div class="navit" id="nav-runtime"><span class="ico">◔</span>运行中</div>
+        <div class="navit" id="nav-projects"><span class="ico">▤</span>项目</div>
+        <div class="navit" id="nav-sync"><span class="ico">⇄</span>窗口同步</div>
+
+        <div class="grp">账号与操作</div>
+        <div class="navit" id="nav-accounts"><span class="ico">◉</span>账号池</div>
+        <div class="navit" id="nav-sms"><span class="ico">✉</span>接码中心</div>
+
+        <div class="grp">网络</div>
+        <div class="navit" id="nav-proxies"><span class="ico">⛓</span>代理</div>
+        <div class="navit" id="nav-proxy-pool"><span class="ico">≋</span>代理池</div>
+        <div class="navit" id="nav-network-hooks"><span class="ico">♆</span>网络拦截</div>
+        <div class="navit" id="nav-test-cases"><span class="ico">☑</span>测试用例</div>
+        <div class="navit" id="nav-replays"><span class="ico">↻</span>协议重放器</div>
+        <div class="navit on" id="nav-packets"><span class="ico">📡</span>抓包面板</div>
+
+        <div class="grp">自动化</div>
+        <div class="navit" id="nav-scripts"><span class="ico">▶</span>自动化脚本</div>
+        <div class="navit" id="nav-ui-replays"><span class="ico">⏺</span>UI 回放</div>
+        <div class="navit" id="nav-schedules"><span class="ico">🕐</span>定时任务</div>
+
+        <div class="grp">指纹资产</div>
+        <div class="navit" id="nav-fingerprints"><span class="ico">✦</span>指纹库</div>
+        <div class="navit" id="nav-fingerprint-templates"><span class="ico">❖</span>指纹模板</div>
+        <div class="navit" id="nav-fingerprint-check"><span class="ico">👁</span>指纹检测</div>
+        <div class="navit" id="nav-extensions"><span class="ico">🧩</span>扩展</div>
+        <div class="navit" id="nav-bookmarks"><span class="ico">★</span>书签</div>
+
+        <div class="grp">系统</div>
+        <div class="navit" id="nav-engines"><span class="ico">⚙</span>浏览器引擎</div>
+        <div class="navit" id="nav-reports"><span class="ico">📈</span>报告</div>
+        <div class="navit" id="nav-trash"><span class="ico">🗑</span>回收站</div>
+        <div class="navit" id="nav-api"><span class="ico">⌘</span>API</div>
+        <div class="navit" id="nav-settings"><span class="ico">⚒</span>设置</div>
+
+        <div class="foot">
+          <div class="navit"><span class="ico">✦</span>AI 助手</div>
+          <div class="navit"><span class="ico">◑</span>浅色主题</div>
+        </div>
+      </aside>
+
+      <div class="main">
+        <div class="topbar">
+          <span class="crumbs">Workspace / <b>抓包面板</b></span>
+          <span class="topsearch">🔍 搜索…<span class="kbd">Ctrl K</span></span>
+        </div>
+
+        <div class="page">
+          <div class="capture">
+            <!-- 左侧：列表 -->
+            <div class="capt">
+              <div class="toolbar">
+                <span class="field set">📁 生产环境-A<button class="x" style="border:0;background:transparent;color:var(--primary);cursor:pointer">▾</button></span>
+                <div class="search" style="min-width:260px">🔍
+                  <input value="status:>=400 domain:api body:签名" />
+                  <span class="chip" style="background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)">⏸ 实时追加已暂停</span>
+                </div>
+                <span class="field">方法 ▾</span>
+                <span class="field">类型 ▾</span>
+                <div class="seg-chips">
+                  <span class="sc on">全部</span><span class="sc">成功</span><span class="sc">重定向</span><span class="sc">错误</span>
+                </div>
+                <span class="btn sm">🌊 瀑布</span>
+                <span class="btn sm">⟳ 刷新</span>
+                <span class="btn sm">⚙ 设置</span>
+                <span class="btn sm">⏯ 断点</span>
+                <span class="btn sm">⇩ 导入/归档</span>
+                <div class="seg">
+                  <button class="on">列表</button><button>域名</button><button>时间轴</button>
+                </div>
+                <button class="btn pri sm">✦ AI 分析</button>
+              </div>
+
+              <div class="filter-chips">
+                <span class="chip">status:&gt;=400 <span class="x">✕</span></span>
+                <span class="chip">domain:api <span class="x">✕</span></span>
+                <span class="chip">body:签名 <span class="x">✕</span></span>
+              </div>
+
+              <div class="pw thead">
+                <div>名称 / URL</div><div>方法</div><div>状态</div><div>类型</div><div>瀑布</div><div class="cell num">大小</div><div class="cell num">耗时</div>
+              </div>
+
+              <div class="rows-scroll">
+                <div class="pw trow sel">
+                  <div class="cell"><span class="cell strong">/v1/order/submit</span><div class="cell sub">https://api.shop.com/v1/order/submit</div></div>
+                  <div class="cell mono">POST</div>
+                  <div><span class="badge err"><span class="d"></span>403</span></div>
+                  <div><span class="badge plain">XHR</span></div>
+                  <div><div class="wf"><i class="dns" style="width:6%"></i><i class="tcp" style="width:5%"></i><i class="tls" style="width:7%"></i><i class="wait" style="width:60%"></i><i class="recv" style="width:22%"></i></div></div>
+                  <div class="cell num">12.4 KB</div>
+                  <div class="cell num">842 ms</div>
+                </div>
+                <div class="pw trow">
+                  <div class="cell"><span class="cell strong">/auth/login</span><div class="cell sub">https://api.shop.com/auth/login</div></div>
+                  <div class="cell mono">POST</div>
+                  <div><span class="badge ok"><span class="d"></span>200</span></div>
+                  <div><span class="badge plain">Fetch</span></div>
+                  <div><div class="wf"><i class="dns" style="width:9%"></i><i class="tcp" style="width:7%"></i><i class="tls" style="width:10%"></i><i class="wait" style="width:48%"></i><i class="recv" style="width:26%"></i></div></div>
+                  <div class="cell num">3.1 KB</div>
+                  <div class="cell num">318 ms</div>
+                </div>
+                <div class="pw trow">
+                  <div class="cell"><span class="cell strong">/index.html</span><div class="cell sub">https://www.shop.com/index.html</div></div>
+                  <div class="cell mono">GET</div>
+                  <div><span class="badge ok"><span class="d"></span>200</span></div>
+                  <div><span class="badge plain">Document</span></div>
+                  <div><div class="wf"><i class="dns" style="width:14%"></i><i class="tcp" style="width:11%"></i><i class="tls" style="width:13%"></i><i class="wait" style="width:39%"></i><i class="recv" style="width:23%"></i></div></div>
+                  <div class="cell num">48.7 KB</div>
+                  <div class="cell num">521 ms</div>
+                </div>
+                <div class="pw trow">
+                  <div class="cell"><span class="cell strong">/api/user/profile</span><div class="cell sub">https://api.shop.com/api/user/profile</div></div>
+                  <div class="cell mono">GET</div>
+                  <div><span class="badge warn"><span class="d"></span>302</span></div>
+                  <div><span class="badge plain">XHR</span></div>
+                  <div><div class="wf"><i class="dns" style="width:8%"></i><i class="tcp" style="width:6%"></i><i class="tls" style="width:9%"></i><i class="wait" style="width:55%"></i><i class="recv" style="width:22%"></i></div></div>
+                  <div class="cell num">1.8 KB</div>
+                  <div class="cell num">402 ms</div>
+                </div>
+                <div class="pw trow">
+                  <div class="cell"><span class="cell strong">/static/logo.png</span><div class="cell sub">https://cdn.shop.com/static/logo.png</div></div>
+                  <div class="cell mono">GET</div>
+                  <div><span class="badge ok"><span class="d"></span>200</span></div>
+                  <div><span class="badge plain">Image</span></div>
+                  <div><div class="wf"><i class="dns" style="width:20%"></i><i class="tcp" style="width:15%"></i><i class="tls" style="width:18%"></i><i class="wait" style="width:25%"></i><i class="recv" style="width:22%"></i></div></div>
+                  <div class="cell num">22.0 KB</div>
+                  <div class="cell num">690 ms</div>
+                </div>
+                <div class="pw trow">
+                  <div class="cell"><span class="cell strong">wss://push.shop.com/stream</span><div class="cell sub">wss://push.shop.com/stream</div></div>
+                  <div class="cell mono">WS</div>
+                  <div><span class="badge ok"><span class="d"></span>101</span></div>
+                  <div><span class="badge plain">WebSocket</span></div>
+                  <div><div class="wf"><i class="dns" style="width:10%"></i><i class="tcp" style="width:8%"></i><i class="tls" style="width:12%"></i><i class="wait" style="width:50%"></i><i class="recv" style="width:20%"></i></div></div>
+                  <div class="cell num">—</div>
+                  <div class="cell num">—</div>
+                </div>
+                <div class="pw trow">
+                  <div class="cell"><span class="cell strong">/main.js</span><div class="cell sub">https://www.shop.com/assets/main.js</div></div>
+                  <div class="cell mono">GET</div>
+                  <div><span class="badge err"><span class="d"></span>500</span></div>
+                  <div><span class="badge plain">Script</span></div>
+                  <div><div class="wf"><i class="dns" style="width:12%"></i><i class="tcp" style="width:9%"></i><i class="tls" style="width:11%"></i><i class="wait" style="width:44%"></i><i class="recv" style="width:24%"></i></div></div>
+                  <div class="cell num">6.3 KB</div>
+                  <div class="cell num">503 ms</div>
+                </div>
+              </div>
+
+              <div class="tbl-foot">
+                <span>共 1,284 条，已按筛选显示 7 条</span>
+                <span class="acts"><button class="btn sm">加载更早的 300 条</button></span>
+              </div>
+
+              <div class="statusbar">
+                <span class="dot"></span><span>采集中</span>
+                <span>·</span><span>实时流: 开</span>
+                <span>·</span><span>请求 1,284</span>
+                <span>·</span><span style="color:var(--error)">错误 36</span>
+                <span>·</span><span>6.4 MB</span>
+                <span>·</span><span>平均 412ms / 最慢 2.1s</span>
+                <span>·</span><span>逐出 0 / 丢弃 4</span>
+                <span>·</span><span>已过滤 1,277</span>
+              </div>
+            </div>
+
+            <!-- 右侧：停靠详情 -->
+            <div class="capt capt-detail">
+              <div class="card-head">
+                <h3>请求详情</h3>
+                <div class="acts">
+                  <button class="btn xs">📐 存为协议模板</button>
+                  <button class="btn xs pri">⚡ 构造请求</button>
+                </div>
+              </div>
+              <div class="detail-tabs">
+                <span class="dt on">概览</span>
+                <span class="dt">请求</span>
+                <span class="dt">响应</span>
+                <span class="dt">时序</span>
+                <span class="dt">帧</span>
+                <span class="dt">AI 分析</span>
+              </div>
+              <div class="kv">
+                <div class="k">状态</div>
+                <div class="v"><span class="badge err"><span class="d"></span>403 Forbidden</span></div>
+                <div class="k">方法 / URL</div>
+                <div class="v">POST https://api.shop.com/v1/order/submit</div>
+                <div class="k">大小</div>
+                <div class="v">12.4 KB（请求 0.8KB / 响应 11.6KB）</div>
+                <div class="k">耗时</div>
+                <div class="v">842 ms</div>
+                <div class="k">类型</div>
+                <div class="v">XHR · application/json</div>
+                <div class="k">发起方</div>
+                <div class="v">/assets/checkout.js:142</div>
+              </div>
+              <div style="padding:0 14px 14px">
+                <div class="cell sub" style="margin-bottom:6px">时序（DNS / TCP / TLS / 等待 / 接收）</div>
+                <div class="wf" style="height:14px"><i class="dns" style="width:6%"></i><i class="tcp" style="width:5%"></i><i class="tls" style="width:7%"></i><i class="wait" style="width:60%"></i><i class="recv" style="width:22%"></i></div>
+                <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:10px;font-size:10.5px;color:var(--t-soft)">
+                  <span><span class="m-dot" style="background:var(--info);display:inline-block;width:8px;height:8px;border-radius:2px"></span> DNS 50ms</span>
+                  <span><span class="m-dot" style="background:#8b5cf6;display:inline-block;width:8px;height:8px;border-radius:2px"></span> TCP 42ms</span>
+                  <span><span class="m-dot" style="background:#06b6d4;display:inline-block;width:8px;height:8px;border-radius:2px"></span> TLS 58ms</span>
+                  <span><span class="m-dot" style="background:var(--warning);display:inline-block;width:8px;height:8px;border-radius:2px"></span> 等待 505ms</span>
+                  <span><span class="m-dot" style="background:var(--success);display:inline-block;width:8px;height:8px;border-radius:2px"></span> 接收 187ms</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 弹窗示意：采集设置 -->
+          <div class="modal-dim">
+            <div class="modal">
+              <div class="mh">采集设置</div>
+              <div class="mb">
+                <div class="form-row"><label>抓包开关</label>
+                  <div style="display:flex;align-items:center;gap:10px">
+                    <span class="checkbox on"></span><span class="code">enabled = true</span>
+                  </div>
+                </div>
+                <div class="form-row"><label>缓冲上限</label>
+                  <div class="seg-chips"><span class="sc">500</span><span class="sc on">2000</span><span class="sc">10000</span><span class="sc">不限</span></div>
+                </div>
+                <div class="form-row"><label>捕获响应体</label><span class="checkbox on"></span></div>
+                <div class="form-row"><label>落盘 JSONL</label><span class="checkbox on"></span></div>
+                <div class="form-row"><label>敏感头脱敏（Authorization / Cookie / Set-Cookie）</label><span class="checkbox on"></span></div>
+                <div class="form-row"><label>导出</label>
+                  <div style="display:flex;gap:8px"><button class="btn sm">导出 HAR</button><button class="btn sm danger">清空</button></div>
+                </div>
+              </div>
+              <div class="mf"><button class="btn">取消</button><button class="btn pri">保存</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section class="notes">
+    <h3>设计说明 <span class="tagx">packets</span></h3>
+    <p class="lead">本页为内嵌于主窗口的抓包工作台，核心是把「实时流 + 结构化列表 + 瀑布 + 停靠详情」整合在一屏内，并保证采集/过滤/暂停等状态始终可见。下方按布局、组件、交互、状态与边界、改进点分类说明。</p>
+    <ol>
+      <li><b>整体布局：</b>采用 <span class="code">.capture</span> 两栏栅格 <span class="code">1fr 340px</span>，左侧为列表主区（<span class="code">.capt</span> 圆角卡 + <span class="code">max-height:660px</span> 内部滚动），右侧 <span class="code">.capt-detail</span> 用 <span class="code">position:sticky</span> 停靠，滚动列表时不丢失详情。</li>
+      <li><b>工具栏（一行）：</b>环境下拉（<span class="code">.field.set</span> 主色高亮）+ 语法搜索框 + 方法/类型下拉 + 状态分段（全部/成功/重定向/错误，<span class="code">.seg-chips</span>）+ 瀑布/刷新/设置/断点/导入归档 + 视图分段（列表/域名/时间轴）+ <span class="code">.btn.pri</span>「AI 分析」（需先选中请求才可用）。</li>
+      <li><b>语法搜索与过滤 chip：</b>搜索框支持 <span class="code">status:&gt;=400 domain:api body:签名</span>，激活时在列表上方渲染 <span class="code">.filter-chips</span>（主色 chip + ✕ 可移除），并显示「⏸ 实时追加已暂停」提示，避免新增请求打乱比对。</li>
+      <li><b>列表与瀑布图：</b>列 = 名称/URL、方法、状态、类型、瀑布、大小、耗时（<span class="code">.pw</span> 网格）。瀑布用 <span class="code">.wf</span> 彩色分段条模拟 DNS(蓝)/TCP(紫)/TLS(青)/等待(橙)/接收(绿)，右侧数字为总耗时，便于一眼定位瓶颈阶段。</li>
+      <li><b>右侧详情面板：</b>Tab 概览/请求/响应/时序/帧/AI 分析；顶部「存为协议模板」「构造请求」（主色）。概览区用 <span class="code">.kv</span> 网格展示状态徽标 + URL + 大小/耗时/类型/发起方；时序 Tab 复刻彩色分段条并附图例。</li>
+      <li><b>底部状态栏：</b><span class="code">.statusbar</span> 含采集状态点（<span class="code">.dot</span> 绿脉冲）+ 实时流 + 条数 + 错误数(<span class="code">var(--error)</span>) + 字节 + 平均/最慢耗时 + 逐出/丢弃 + 已过滤条数，全程 tabular-nums 对齐。</li>
+      <li><b>四类弹窗：</b>采集设置（开关、缓冲上限 500/2000/10000/不限、响应体、落盘 JSONL、敏感头脱敏、导出 HAR、清空）、断点、请求构造器、AI 分析，均以 <span class="code">.modal-dim</span> 居中 <span class="code">.modal</span> 呈现，示例中展示采集设置。</li>
+      <li><b>交互与反馈：</b>列表行 <span class="code">.trow:hover</span> 浅底、选中态 <span class="code">.sel</span> 主色底；状态徽标用 ok/warn/err 三色；WebSocket(101) 与错误请求(403/500) 视觉突出；视图分段与状态分段即时切换。</li>
+      <li><b>状态与边界：</b>空态显示「暂无抓包数据，点击「开始采集」」；加载更早 300 条用 <span class="code">.tbl-foot</span> 游标分页；缓冲达上限触发「逐出/丢弃」计数；暂停态强制提示避免误判实时性。</li>
+      <li><b>本稿改进点：</b>原版工具栏拥挤、详情需弹窗；本稿把状态过滤做成内联分段、瀑布进列表行、详情改为 340px 常驻停靠，并把采集状态浓缩进底部状态栏，信息密度与可读性同时提升。</li>
+    </ol>
+  </section>
+</div>
+</body>
+</html>

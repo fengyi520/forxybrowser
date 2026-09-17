@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Forxy · 项目</title>
+<style>
+  /* ============================================================
+     Forxy UI 设计稿共享样式 —— 与 ui-kit/src/styles/tokens.css 浅色主题一致
+     生成各页面设计稿时：整段 <style> 原样复制，只改页面内容和标注。
+     ============================================================ */
+  :root{
+    --primary:#535efd; --primary-a10:rgba(83,94,253,.10); --primary-a24:rgba(83,94,253,.24);
+    --success:#1fc16b; --success-a10:rgba(31,193,107,.10); --success-a24:rgba(31,193,107,.24);
+    --warning:#fa7319; --warning-a10:rgba(250,115,25,.10); --warning-a24:rgba(250,115,25,.24);
+    --error:#fb3748;   --error-a10:rgba(251,55,72,.10);   --error-a24:rgba(251,55,72,.24);
+    --info:#3b82f6;    --info-a10:rgba(59,130,246,.10);   --info-a24:rgba(59,130,246,.24);
+    --bg-white-0:#ffffff; --bg-weak-50:#f7f7f7;
+    --t-strong:#171717; --t-sub:#5c5c5c; --t-soft:#a3a3a3; --t-soft300:#d4d4d4;
+    --stroke:#ebebeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:#eef0f4;color:var(--t-strong);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+
+  /* ===== 画板外壳（设计稿画板，不是产品一部分） ===== */
+  .board{max-width:1500px;margin:0 auto;padding:26px 28px 90px}
+  .board-head h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-.01em}
+  .board-head .sub{margin:6px 0 0;font-size:12.5px;color:#6b7280;max-width:820px;line-height:1.7}
+  .board-head{margin-bottom:18px}
+  .crumb{font-size:11px;color:var(--t-soft);margin-bottom:4px}
+
+  /* ===== 桌面窗口 ===== */
+  .win{background:var(--bg-white-0);border-radius:12px;overflow:hidden;
+    box-shadow:0 0 0 1px rgba(16,24,40,.06),0 14px 36px -14px rgba(16,24,40,.22)}
+  .titlebar{height:34px;display:flex;align-items:center;background:var(--bg-white-0);border-bottom:1px solid var(--stroke);user-select:none}
+  .titlebar .t{flex:1;text-align:center;font-size:11px;color:var(--t-soft)}
+  .wbtn{width:46px;height:34px;display:grid;place-items:center;color:var(--t-sub)}
+  .wbtn.close:hover{background:var(--error);color:#fff}
+  .titlebar .lead{width:92px}
+
+  .win-body{display:grid;grid-template-columns:240px 1fr;background:var(--bg-white-0)}
+  @media(min-width:1700px){.win-body{grid-template-columns:280px 1fr}}
+
+  /* ===== 侧边栏 ===== */
+  .side{border-right:1px solid var(--stroke);padding:10px 10px 12px 20px;display:flex;flex-direction:column;min-height:640px}
+  .side .brand{display:flex;align-items:center;gap:10px;padding:6px 0 14px;font-weight:700;font-size:13px;letter-spacing:-.01em}
+  .side .brand .mark{width:22px;height:22px;border-radius:7px;background:linear-gradient(135deg,#535efd,#8b5cf6);
+    display:grid;place-items:center;color:#fff;font-size:12px;font-weight:800}
+  .side .grp{margin-top:14px;font-size:10px;color:var(--t-soft);padding:0 10px 6px;letter-spacing:.04em}
+  .side .grp:first-of-type{margin-top:2px}
+  .navit{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;font-size:12.5px;color:var(--t-sub);position:relative}
+  .navit .ico{width:18px;display:grid;place-items:center;font-size:13px;color:var(--t-soft)}
+  .navit.on{background:var(--primary-a10);color:var(--primary);font-weight:500}
+  .navit.on .ico{color:var(--primary)}
+  .navit:not(.on):hover{background:var(--bg-weak-50);color:var(--t-strong)}
+  .navit .cnt{margin-left:auto;font-size:10px;color:var(--t-soft);background:var(--bg-weak-50);border-radius:999px;padding:1px 7px}
+  .navit.on .cnt{background:var(--primary-a24);color:var(--primary)}
+  .side .foot{margin-top:auto;border-top:1px solid var(--stroke);padding-top:8px}
+
+  /* ===== 主内容 ===== */
+  .main{min-width:0;background:var(--bg-weak-50);display:flex;flex-direction:column}
+  .topbar{display:flex;align-items:center;gap:12px;padding:12px 28px;background:var(--bg-white-0);border-bottom:1px solid var(--stroke)}
+  .crumbs{font-size:12px;color:var(--t-soft)}
+  .crumbs b{color:var(--t-strong);font-weight:500}
+  .topsearch{margin-left:auto;display:flex;align-items:center;gap:8px;width:240px;height:30px;border-radius:8px;
+    background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;color:var(--t-soft);font-size:12px}
+  .topsearch .kbd{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:var(--t-soft);border:1px solid var(--stroke);
+    border-radius:4px;padding:1px 5px;background:#fff}
+
+  .page{padding:22px 28px 30px;flex:1}
+  .page-head{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+  .page-head h2{margin:0;font-size:19px;font-weight:600;letter-spacing:-.01em}
+  .page-head .desc{margin:5px 0 0;font-size:12px;color:var(--t-sub);max-width:680px;line-height:1.65}
+  .page-head .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .grow{flex:1}
+
+  /* ===== 组件：Metric 卡 ===== */
+  .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+  .metrics.c3{grid-template-columns:repeat(3,1fr)}
+  .metric{background:var(--bg-white-0);border-radius:10px;box-shadow:0 0 0 1px var(--stroke);padding:14px 16px}
+  .metric .lb{font-size:11px;color:var(--t-soft);display:flex;align-items:center;gap:6px}
+  .metric .v{font-size:24px;font-weight:700;margin-top:4px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .metric .v.acc{color:var(--primary)}
+  .metric .v.ok{color:var(--success)}
+  .metric .v.warn{color:var(--warning)}
+  .metric .hint{font-size:10.5px;color:var(--t-soft);margin-top:2px}
+  .pulse{width:8px;height:8px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+  @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
+
+  /* ===== 组件：卡片 ===== */
+  .card{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden}
+  .card + .card{margin-top:14px}
+  .card-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--stroke)}
+  .card-head h3{margin:0;font-size:13.5px;font-weight:600}
+  .card-head .desc{font-size:11.5px;color:var(--t-soft)}
+  .card-head .acts{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .card-body{padding:14px 16px}
+  .card-body.tight{padding:0}
+
+  /* ===== 组件：按钮 ===== */
+  .btn{display:inline-flex;align-items:center;gap:6px;border:0;border-radius:8px;padding:7px 14px;font-family:inherit;
+    font-size:12.5px;font-weight:500;cursor:pointer;background:var(--bg-white-0);color:var(--t-sub);
+    box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .btn:hover{background:var(--bg-weak-50)}
+  .btn.pri{background:var(--primary);color:#fff;box-shadow:none}
+  .btn.pri:hover{opacity:.92;background:var(--primary)}
+  .btn.danger{color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24);background:var(--bg-white-0)}
+  .btn.danger.fill{background:var(--error);color:#fff;box-shadow:none}
+  .btn.ghost{background:transparent;box-shadow:none}
+  .btn.sm{padding:4px 10px;font-size:11.5px;border-radius:7px}
+  .btn.xs{padding:2px 8px;font-size:11px;border-radius:6px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .iconbtn{display:inline-grid;place-items:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;
+    color:var(--t-sub);cursor:pointer;font-size:13px}
+  .iconbtn:hover{background:var(--bg-weak-50)}
+  .iconbtn.danger:hover{background:var(--error-a10);color:var(--error)}
+
+  /* ===== 组件：徽标 / chip ===== */
+  .badge{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2.5px 9px;font-size:11px;font-weight:500;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .badge .d{width:5px;height:5px;border-radius:50%;background:currentColor}
+  .badge.ok{background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .badge.warn{background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)}
+  .badge.err{background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .badge.pri{background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .badge.info{background:var(--info-a10);color:var(--info);box-shadow:inset 0 0 0 1px var(--info-a24)}
+  .badge.plain{background:transparent;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .chip{display:inline-flex;align-items:center;gap:5px;border-radius:6px;font-size:11px;padding:2px 7px;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .code{font-family:var(--mono);font-size:11px;background:var(--bg-weak-50);border-radius:4px;padding:1px 5px;color:var(--t-sub)}
+
+  /* ===== 组件：表格 ===== */
+  .tbl{width:100%}
+  .thead,.trow{display:grid;align-items:center;gap:10px;padding:0 16px}
+  .thead{height:34px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);
+    font-size:10px;letter-spacing:.05em;color:var(--t-soft);font-weight:500}
+  .trow{height:44px;border-bottom:1px solid var(--stroke);font-size:12.5px;background:var(--bg-white-0)}
+  .trow:last-child{border-bottom:0}
+  .trow:hover{background:var(--bg-weak-50)}
+  .trow.sel{background:var(--primary-a10)}
+  .cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cell.mono{font-family:var(--mono);font-size:11.5px}
+  .cell.sub{font-size:11px;color:var(--t-soft)}
+  .cell.strong{font-weight:500;color:var(--t-strong)}
+  .cell.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--t-sub)}
+  .checkbox{width:15px;height:15px;border-radius:4px;box-shadow:inset 0 0 0 1.5px var(--t-soft300);background:#fff;display:inline-block;flex:none}
+  .checkbox.on{background:var(--primary);box-shadow:none;position:relative}
+  .checkbox.on::after{content:"";position:absolute;left:4px;top:1.5px;width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+  .flag{display:inline-block;font-size:13px;line-height:1}
+  .tbl-foot{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--stroke);font-size:11.5px;color:var(--t-soft)}
+  .tbl-foot .acts{margin-left:auto;display:flex;gap:6px}
+
+  /* ===== 组件：工具条 / tabs / 搜索 ===== */
+  .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)}
+  .search{display:flex;align-items:center;gap:8px;border-radius:8px;background:var(--bg-weak-50);
+    box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;height:30px;min-width:200px}
+  .search input{border:0;background:transparent;outline:none;font-family:inherit;font-size:12px;width:100%;color:var(--t-strong)}
+  .search input::placeholder{color:var(--t-soft)}
+  .field{display:flex;align-items:center;gap:7px;border-radius:8px;padding:5px 10px;font-size:12px;color:var(--t-sub);
+    background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);height:30px}
+  .field.set{color:var(--primary);background:var(--primary-a10);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .field .cv{font-size:9px;color:var(--t-soft)}
+  .seg{display:inline-flex;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .seg button{cursor:pointer;border:0;background:var(--bg-white-0);color:var(--t-sub);font-family:inherit;font-size:11.5px;padding:5px 11px}
+  .seg button.on{background:var(--primary-a10);color:var(--primary);font-weight:600}
+  .tabs{display:flex;gap:4px;flex-wrap:wrap}
+  .tabs .tab{border-radius:8px;padding:5px 12px;font-size:12px;color:var(--t-sub);background:transparent;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+  .tabs .tab.on{background:var(--primary);color:#fff;font-weight:500}
+  .tabs .tab:not(.on){box-shadow:inset 0 0 0 1px var(--stroke);background:var(--bg-white-0)}
+  .tabs .tab .n{font-size:10px;border-radius:999px;padding:0 6px;background:rgba(255,255,255,.25)}
+  .tabs .tab:not(.on) .n{background:var(--bg-weak-50);color:var(--t-soft)}
+
+  /* ===== 组件：空状态 ===== */
+  .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:44px 20px;text-align:center}
+  .empty .ico{width:56px;height:56px;border-radius:16px;background:var(--primary-a10);display:grid;place-items:center;font-size:24px;margin-bottom:6px}
+  .empty h4{margin:0;font-size:14px;font-weight:600}
+  .empty p{margin:0;font-size:12px;color:var(--t-sub);max-width:420px;line-height:1.7}
+  .empty .acts{display:flex;gap:8px;margin-top:10px}
+
+  /* ===== 组件：弹窗示意 ===== */
+  .modal-dim{position:absolute;inset:0;background:rgba(23,23,23,.35);border-radius:12px;display:grid;place-items:center;z-index:5}
+  .modal{width:460px;max-width:92%;background:var(--bg-white-0);border-radius:12px;box-shadow:0 24px 60px -12px rgba(16,24,40,.4);overflow:hidden}
+  .modal .mh{padding:14px 18px 0;font-size:14px;font-weight:600}
+  .modal .mb{padding:10px 18px 16px;font-size:12.5px;color:var(--t-sub);line-height:1.7}
+  .modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--stroke);background:var(--bg-weak-50)}
+  .form-row{margin-bottom:10px}
+  .form-row label{display:block;font-size:11.5px;color:var(--t-sub);margin-bottom:4px}
+  .input{width:100%;height:32px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;font-size:12.5px;font-family:inherit;background:var(--bg-white-0);color:var(--t-strong)}
+
+  /* ===== 状态栏（抓包等页面用） ===== */
+  .statusbar{display:flex;align-items:center;gap:12px;padding:7px 16px;border-top:1px solid var(--stroke);
+    background:var(--bg-white-0);font-size:11px;color:var(--t-soft);font-variant-numeric:tabular-nums}
+  .statusbar .dot{width:7px;height:7px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+
+  /* ===== 设计说明标注区 ===== */
+  .notes{margin-top:26px;background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);padding:20px 24px}
+  .notes h3{margin:0 0 4px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .notes h3 .tagx{font-size:10px;font-weight:600;color:var(--primary);background:var(--primary-a10);
+    border-radius:999px;padding:2px 9px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .notes .lead{font-size:12px;color:var(--t-sub);margin:0 0 14px;line-height:1.7}
+  .notes ol{margin:0;padding:0;list-style:none;counter-reset:n;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:900px){.notes ol{grid-template-columns:1fr}}
+  .notes li{counter-increment:n;background:var(--bg-weak-50);border-radius:10px;padding:12px 14px 12px 40px;position:relative;font-size:12px;line-height:1.75;color:var(--t-sub)}
+  .notes li::before{content:counter(n);position:absolute;left:13px;top:12px;width:18px;height:18px;border-radius:6px;
+    background:var(--primary);color:#fff;font-size:10.5px;font-weight:700;display:grid;place-items:center}
+  .notes li b{color:var(--t-strong)}
+  .notes li .code{font-size:10.5px}
+
+  /* page-specific */
+  .stat5{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:14px}
+  .stat5 .sg{background:var(--bg-weak-50);border-radius:9px;padding:11px 13px}
+  .stat5 .sg .l{font-size:10.5px;color:var(--t-soft)}
+  .stat5 .sg .v{font-size:19px;font-weight:700;margin-top:3px;font-variant-numeric:tabular-nums}
+  .stat5 .sg .v.ok{color:var(--success)}
+  .stat5 .sg .v.acc{color:var(--primary)}
+  .brk{display:grid;grid-template-columns:1.4fr .9fr 1fr .9fr 1.5fr;gap:0;font-size:12px;margin-top:4px}
+  .brk .bh,.brk .bc{padding:9px 12px;border-bottom:1px solid var(--stroke)}
+  .brk .bh{background:var(--bg-weak-50);font-size:10px;letter-spacing:.04em;color:var(--t-soft);font-weight:500}
+  .brk .bc{display:flex;align-items:center}
+  .meter{height:6px;border-radius:999px;background:var(--t-soft300);overflow:hidden;flex:1;margin-right:8px}
+  .meter > i{display:block;height:100%;background:var(--success);border-radius:999px}
+  .projgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px}
+  .projcard{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden;display:flex;flex-direction:column}
+  .projcard .ph{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--stroke)}
+  .projcard .ph .nm{font-weight:600;font-size:13.5px}
+  .projcard .ph .acts{margin-left:auto;display:flex;gap:3px}
+  .mini{width:26px;height:26px;border:0;border-radius:7px;background:transparent;color:var(--t-sub);cursor:pointer;font-size:12px;display:grid;place-items:center}
+  .mini:hover{background:var(--bg-weak-50)}
+  .mini.danger:hover{background:var(--error-a10);color:var(--error)}
+  .hchip{font-size:10.5px;font-weight:700;border-radius:999px;padding:2px 8px}
+  .hchip.g{background:var(--success-a10);color:var(--success)}
+  .hchip.y{background:var(--warning-a10);color:var(--warning)}
+  .hchip.r{background:var(--error-a10);color:var(--error)}
+  .projcard .badges{display:flex;flex-wrap:wrap;gap:6px;padding:10px 14px 0}
+  .projcard .pstats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:10px 14px}
+  .projcard .pstats .ps{background:var(--bg-weak-50);border-radius:8px;padding:8px 10px}
+  .projcard .pstats .ps .l{font-size:10px;color:var(--t-soft)}
+  .projcard .pstats .ps .v{font-size:14px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+  .projcard .pstats .ps .v.ok{color:var(--success)}
+  .pf{display:flex;align-items:center;gap:8px;padding:10px 14px;border-top:1px solid var(--stroke);font-size:11px;color:var(--t-soft)}
+  .pf .btn{margin-left:auto}
+</style>
+</head>
+<body>
+<div class="board">
+  <div class="board-head">
+    <div class="crumb">Forxy UI 重设计 · 设计稿</div>
+    <h1>项目</h1>
+    <p class="sub">把多个浏览器环境聚合为「项目」，统一复用指纹模板、Saver 缓存与自动清理策略。本稿重点：新增全局公共 HTTP 缓存卡（含按项目分解），并用自适应卡片网格承载项目健康分、策略 Badge 与 2×4 统计格。</p>
+  </div>
+
+  <div class="win" style="position:relative">
+    <!-- 标题栏：居中 Forxy，右侧 Windows 窗口按钮 -->
+    <div class="titlebar">
+      <span class="lead"></span>
+      <span class="t">Forxy</span>
+      <span class="lead" style="display:flex">
+        <span class="wbtn">—</span><span class="wbtn">▢</span><span class="wbtn close">✕</span>
+      </span>
+    </div>
+
+    <div class="win-body">
+      <!-- 侧边栏：按当前页面把对应 .navit 加 .on；右上 cnt 徽标可选 -->
+      <aside class="side">
+        <div class="brand"><span class="mark">F</span><span>Forxy</span></div>
+
+        <div class="grp">环境</div>
+        <div class="navit" id="nav-browsers"><span class="ico">▦</span>浏览器环境</div>
+        <div class="navit" id="nav-runtime"><span class="ico">◔</span>运行中</div>
+        <div class="navit on" id="nav-projects"><span class="ico">▤</span>项目 <span class="cnt">4</span></div>
+        <div class="navit" id="nav-sync"><span class="ico">⇄</span>窗口同步</div>
+
+        <div class="grp">账号与操作</div>
+        <div class="navit" id="nav-accounts"><span class="ico">◉</span>账号池</div>
+        <div class="navit" id="nav-sms"><span class="ico">✉</span>接码中心</div>
+
+        <div class="grp">网络</div>
+        <div class="navit" id="nav-proxies"><span class="ico">⛓</span>代理</div>
+        <div class="navit" id="nav-proxy-pool"><span class="ico">≋</span>代理池</div>
+        <div class="navit" id="nav-network-hooks"><span class="ico">♆</span>网络拦截</div>
+        <div class="navit" id="nav-test-cases"><span class="ico">☑</span>测试用例</div>
+        <div class="navit" id="nav-replays"><span class="ico">↻</span>协议重放器</div>
+        <div class="navit" id="nav-packets"><span class="ico">📡</span>抓包面板</div>
+
+        <div class="grp">自动化</div>
+        <div class="navit" id="nav-scripts"><span class="ico">▶</span>自动化脚本</div>
+        <div class="navit" id="nav-ui-replays"><span class="ico">⏺</span>UI 回放</div>
+        <div class="navit" id="nav-schedules"><span class="ico">🕐</span>定时任务</div>
+
+        <div class="grp">指纹资产</div>
+        <div class="navit" id="nav-fingerprints"><span class="ico">✦</span>指纹库</div>
+        <div class="navit" id="nav-fingerprint-templates"><span class="ico">❖</span>指纹模板</div>
+        <div class="navit" id="nav-fingerprint-check"><span class="ico">👁</span>指纹检测</div>
+        <div class="navit" id="nav-extensions"><span class="ico">🧩</span>扩展</div>
+        <div class="navit" id="nav-bookmarks"><span class="ico">★</span>书签</div>
+
+        <div class="grp">系统</div>
+        <div class="navit" id="nav-engines"><span class="ico">⚙</span>浏览器引擎</div>
+        <div class="navit" id="nav-reports"><span class="ico">📈</span>报告</div>
+        <div class="navit" id="nav-trash"><span class="ico">🗑</span>回收站</div>
+        <div class="navit" id="nav-api"><span class="ico">⌘</span>API</div>
+        <div class="navit" id="nav-settings"><span class="ico">⚒</span>设置</div>
+
+        <div class="foot">
+          <div class="navit"><span class="ico">✦</span>AI 助手</div>
+          <div class="navit"><span class="ico">◑</span>浅色主题</div>
+        </div>
+      </aside>
+
+      <!-- 主内容区 -->
+      <div class="main">
+        <div class="topbar">
+          <span class="crumbs">Workspace / <b>项目</b></span>
+          <span class="topsearch">🔍 搜索…<span class="kbd">Ctrl K</span></span>
+        </div>
+
+        <div class="page">
+          <!-- 标题行 -->
+          <div class="page-head">
+            <div>
+              <h2>项目</h2>
+              <p class="desc">所有项目共享同一份全局 HTTP 缓存：命中的静态资源（JS / CSS / 图片）只下载一次，后续环境直接复用，省流量也更像真实用户。</p>
+            </div>
+            <div class="acts">
+              <button class="btn pri">＋ 新建项目</button>
+            </div>
+          </div>
+
+          <!-- 全局公共缓存卡 -->
+          <div class="card">
+            <div class="card-head">
+              <h3>全局公共 HTTP 缓存</h3>
+              <span class="desc">跨项目共享，本会话累计</span>
+              <div class="acts">
+                <button class="btn xs">查看条目</button>
+                <button class="btn xs danger">清空</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="stat5">
+                <div class="sg"><div class="l">本次会话命中数</div><div class="v">1,284</div></div>
+                <div class="sg"><div class="l">命中率</div><div class="v acc">73%</div></div>
+                <div class="sg"><div class="l">本次节省流量</div><div class="v ok">412.6 MB</div></div>
+                <div class="sg"><div class="l">已存资源</div><div class="v">5,932</div></div>
+                <div class="sg"><div class="l">缓存大小</div><div class="v">1.84 GB</div></div>
+              </div>
+
+              <div class="brk">
+                <div class="bh">项目</div>
+                <div class="bh" style="text-align:right">命中 / 未命中</div>
+                <div class="bh" style="text-align:right">节省流量</div>
+                <div class="bh" style="text-align:right">已存</div>
+                <div class="bh">未命中原因</div>
+
+                <div class="bc strong">TikTok 矩阵</div>
+                <div class="bc" style="justify-content:flex-end"><span class="meter"><i style="width:88%"></i></span>88%</div>
+                <div class="bc" style="justify-content:flex-end;color:var(--success);font-weight:600">186.2 MB</div>
+                <div class="bc" style="justify-content:flex-end">2,610</div>
+                <div class="bc sub">首次访问 / 动态接口</div>
+
+                <div class="bc strong">Amazon 自养号</div>
+                <div class="bc" style="justify-content:flex-end"><span class="meter"><i style="width:71%"></i></span>71%</div>
+                <div class="bc" style="justify-content:flex-end;color:var(--success);font-weight:600">121.4 MB</div>
+                <div class="bc" style="justify-content:flex-end">1,783</div>
+                <div class="bc sub">登录态 / 个性化</div>
+
+                <div class="bc strong">Shopee 店群</div>
+                <div class="bc" style="justify-content:flex-end"><span class="meter"><i style="width:64%"></i></span>64%</div>
+                <div class="bc" style="justify-content:flex-end;color:var(--success);font-weight:600">74.8 MB</div>
+                <div class="bc" style="justify-content:flex-end">982</div>
+                <div class="bc sub">地域差异 / 时间戳</div>
+
+                <div class="bc strong">测试项目</div>
+                <div class="bc" style="justify-content:flex-end"><span class="meter"><i style="width:39%;background:var(--warning)"></i></span>39%</div>
+                <div class="bc" style="justify-content:flex-end;color:var(--success);font-weight:600">30.2 MB</div>
+                <div class="bc" style="justify-content:flex-end">557</div>
+                <div class="bc sub">脚本频繁换 UA</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 项目卡片网格 -->
+          <div class="projgrid" style="margin-top:14px">
+            <!-- 卡片 1 -->
+            <div class="projcard">
+              <div class="ph">
+                <span class="hchip g">96</span>
+                <span class="nm">TikTok 矩阵</span>
+                <div class="acts">
+                  <button class="mini" title="查看缓存">🗄</button>
+                  <button class="mini" title="编辑">✎</button>
+                  <button class="mini" title="克隆">⧉</button>
+                  <button class="mini danger" title="删除">🗑</button>
+                </div>
+              </div>
+              <div class="badges">
+                <span class="badge pri">已绑定模板</span>
+                <span class="badge">Saver</span>
+                <span class="badge ok">永久保存</span>
+                <span class="badge plain">18 环境</span>
+              </div>
+              <div class="pstats">
+                <div class="ps"><div class="l">Shards</div><div class="v">18</div></div>
+                <div class="ps"><div class="l">单分片</div><div class="v">1</div></div>
+                <div class="ps"><div class="l">已用缓存</div><div class="v">612 MB</div></div>
+                <div class="ps"><div class="l">Running</div><div class="v ok">3</div></div>
+                <div class="ps"><div class="l">缓存命中率</div><div class="v">88%</div></div>
+                <div class="ps"><div class="l">命中 / 未命中</div><div class="v">88/12</div></div>
+                <div class="ps"><div class="l">本次流量</div><div class="v">213 MB</div></div>
+                <div class="ps"><div class="l">累计节省</div><div class="v ok">186 MB</div></div>
+              </div>
+              <div class="pf">创建于 2026-08-12 · 更新 2026-09-17 09:40<button class="btn pri xs">创建环境</button></div>
+            </div>
+
+            <!-- 卡片 2 -->
+            <div class="projcard">
+              <div class="ph">
+                <span class="hchip y">84</span>
+                <span class="nm">Amazon 自养号</span>
+                <div class="acts">
+                  <button class="mini" title="查看缓存">🗄</button>
+                  <button class="mini" title="编辑">✎</button>
+                  <button class="mini" title="克隆">⧉</button>
+                  <button class="mini danger" title="删除">🗑</button>
+                </div>
+              </div>
+              <div class="badges">
+                <span class="badge pri">已绑定模板</span>
+                <span class="badge">自动删除 30 分钟</span>
+                <span class="badge plain">12 环境</span>
+              </div>
+              <div class="pstats">
+                <div class="ps"><div class="l">Shards</div><div class="v">12</div></div>
+                <div class="ps"><div class="l">单分片</div><div class="v">1</div></div>
+                <div class="ps"><div class="l">已用缓存</div><div class="v">388 MB</div></div>
+                <div class="ps"><div class="l">Running</div><div class="v ok">1</div></div>
+                <div class="ps"><div class="l">缓存命中率</div><div class="v">71%</div></div>
+                <div class="ps"><div class="l">命中 / 未命中</div><div class="v">71/29</div></div>
+                <div class="ps"><div class="l">本次流量</div><div class="v">168 MB</div></div>
+                <div class="ps"><div class="l">累计节省</div><div class="v ok">121 MB</div></div>
+              </div>
+              <div class="pf">创建于 2026-07-30 · 更新 2026-09-17 08:30<button class="btn pri xs">创建环境</button></div>
+            </div>
+
+            <!-- 卡片 3 -->
+            <div class="projcard">
+              <div class="ph">
+                <span class="hchip y">71</span>
+                <span class="nm">Shopee 店群</span>
+                <div class="acts">
+                  <button class="mini" title="查看缓存">🗄</button>
+                  <button class="mini" title="编辑">✎</button>
+                  <button class="mini" title="克隆">⧉</button>
+                  <button class="mini danger" title="删除">🗑</button>
+                </div>
+              </div>
+              <div class="badges">
+                <span class="badge">Saver</span>
+                <span class="badge">自动删除 15 分钟</span>
+                <span class="badge plain">9 环境</span>
+              </div>
+              <div class="pstats">
+                <div class="ps"><div class="l">Shards</div><div class="v">9</div></div>
+                <div class="ps"><div class="l">单分片</div><div class="v">1</div></div>
+                <div class="ps"><div class="l">已用缓存</div><div class="v">204 MB</div></div>
+                <div class="ps"><div class="l">Running</div><div class="v ok">1</div></div>
+                <div class="ps"><div class="l">缓存命中率</div><div class="v">64%</div></div>
+                <div class="ps"><div class="l">命中 / 未命中</div><div class="v">64/36</div></div>
+                <div class="ps"><div class="l">本次流量</div><div class="v">117 MB</div></div>
+                <div class="ps"><div class="l">累计节省</div><div class="v ok">74 MB</div></div>
+              </div>
+              <div class="pf">创建于 2026-09-02 · 更新 2026-09-17 09:12<button class="btn pri xs">创建环境</button></div>
+            </div>
+
+            <!-- 卡片 4 -->
+            <div class="projcard">
+              <div class="ph">
+                <span class="hchip r">52</span>
+                <span class="nm">测试项目</span>
+                <div class="acts">
+                  <button class="mini" title="查看缓存">🗄</button>
+                  <button class="mini" title="编辑">✎</button>
+                  <button class="mini" title="克隆">⧉</button>
+                  <button class="mini danger" title="删除">🗑</button>
+                </div>
+              </div>
+              <div class="badges">
+                <span class="badge warn">健康分偏低</span>
+                <span class="badge">自动删除 5 分钟</span>
+                <span class="badge plain">5 环境</span>
+              </div>
+              <div class="pstats">
+                <div class="ps"><div class="l">Shards</div><div class="v">5</div></div>
+                <div class="ps"><div class="l">单分片</div><div class="v">1</div></div>
+                <div class="ps"><div class="l">已用缓存</div><div class="v">86 MB</div></div>
+                <div class="ps"><div class="l">Running</div><div class="v ok">1</div></div>
+                <div class="ps"><div class="l">缓存命中率</div><div class="v">39%</div></div>
+                <div class="ps"><div class="l">命中 / 未命中</div><div class="v">39/61</div></div>
+                <div class="ps"><div class="l">本次流量</div><div class="v">78 MB</div></div>
+                <div class="ps"><div class="l">累计节省</div><div class="v ok">30 MB</div></div>
+              </div>
+              <div class="pf">创建于 2026-09-15 · 更新 2026-09-17 09:38<button class="btn pri xs">创建环境</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 设计说明：6~10 条，覆盖布局 / 关键组件 / 交互 / 状态与边界 -->
+  <section class="notes">
+    <h3>设计说明 <span class="tagx">projects</span></h3>
+    <p class="lead">项目页是「环境之上」的聚合层，核心是把缓存与策略共享可视化，并用卡片快速纵览健康度。以下为设计取舍。</p>
+    <ol>
+      <li><b>全局缓存卡置顶。</b>把共享 HTTP 缓存提到页面顶部：5 个 <span class="code">.stat5</span> 统计格（命中数 / 命中率 / 节省流量 / 已存 / 大小），其中「本次节省流量」用 <span class="code">--success</span> 绿色高亮，直观传递收益。</li>
+      <li><b>按项目分解。</b>缓存卡下方 <span class="code">.brk</span> 网格列出每个项目的命中率（带 <span class="code">.meter</span> 进度条）、节省流量、已存与未命中原因，方便定位「谁在拖低命中率」。</li>
+      <li><b>健康分 chip 三档。</b>卡片右上 <span class="code">.hchip</span> 按阈值着色：≥90 绿（g）／≥70 黄（y）／&lt;70 红（r），一眼区分项目状态，红档同步在 Badge 行提示「健康分偏低」。</li>
+      <li><b>卡片五行结构。</b>每张 <span class="code">.projcard</span> ＝标题行（健康分+名+4 图标按钮）/ Badge 行 / 2×4 统计格 / 底部日期+「创建环境」/，信息层级与 browsers 表对齐，降低跨页认知成本。</li>
+      <li><b>2×4 统计格。</b>项目统计用 8 格覆盖 Shards、单分片、已用缓存、Running（绿底 <span class="code">.v.ok</span>）、命中率、命中/未命中、本次流量、累计节省，把原分散在多处的数据收口到一张卡。</li>
+      <li><b>图标按钮组。</b>标题行 5 个 <span class="code">.mini</span>：查看缓存 / 编辑 / 克隆 / 删除；删除用 <span class="code">.mini.danger</span> 悬停变红，其余中性，避免操作区过重。</li>
+      <li><b>自适应网格。</b><span class="code">.projgrid</span> 用 <span class="code">repeat(auto-fill,minmax(330px,1fr))</span> 随宽度折行，从 1 列到多列自适应，避免固定列数在窄屏溢出。</li>
+      <li><b>策略 Badge 语义。</b>Badge 行明确标注「已绑定模板 / Saver / 自动删除 X 分钟或永久保存 / 环境数」，策略差异一眼可辨；自动删除时间用中性 <span class="code">.badge</span>，永久保存用 <span class="code">.badge.ok</span> 绿色肯定。</li>
+      <li><b>空状态。</b>当无任何项目时显示 <span class="code">.empty</span>「还没有项目」+ 说明「项目可聚合多个环境共享指纹与缓存」+ 主按钮「新建项目」；全局缓存卡同步折叠为「暂无缓存数据」提示。</li>
+      <li><b>相对现版改进。</b>旧版缓存是隐藏在设置里的数字；本稿把它抬到页面级并支持按项目下钻，配合健康分与策略 Badge，让「项目健康度」从不可见变为可运营指标。</li>
+    </ol>
+  </section>
+</div>
+</body>
+</html>

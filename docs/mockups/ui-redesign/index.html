@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Forxy · UI 重设计总览</title>
+<style>
+  :root{
+    --primary:#535efd; --primary-a10:rgba(83,94,253,.10); --primary-a24:rgba(83,94,253,.24);
+    --success:#1fc16b; --warning:#fa7319; --error:#fb3748;
+    --bg-white-0:#ffffff; --bg-weak-50:#f7f7f7;
+    --t-strong:#171717; --t-sub:#5c5c5c; --t-soft:#a3a3a3; --stroke:#ebebeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:#eef0f4;color:var(--t-strong);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+  .board{max-width:1500px;margin:0 auto;padding:34px 32px 90px}
+  .head h1{margin:0;font-size:26px;font-weight:800;letter-spacing:-.02em;display:flex;align-items:center;gap:12px}
+  .head .mark{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#535efd,#8b5cf6);
+    display:grid;place-items:center;color:#fff;font-size:17px;font-weight:800}
+  .head p{margin:10px 0 0;font-size:13px;color:var(--t-sub);max-width:860px;line-height:1.8}
+
+  /* 设计规范速览 */
+  .tokens{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin:22px 0 8px}
+  .tok{background:var(--bg-white-0);border-radius:10px;box-shadow:0 0 0 1px var(--stroke);padding:10px 12px}
+  .tok .sw{height:26px;border-radius:6px;margin-bottom:7px;box-shadow:inset 0 0 0 1px rgba(0,0,0,.06)}
+  .tok .nm{font-family:var(--mono);font-size:10px;color:var(--t-soft)}
+  .tok .v{font-size:12px;font-weight:600}
+
+  .sec{margin-top:34px}
+  .sec > h2{font-size:15px;font-weight:700;margin:0 0 4px;display:flex;align-items:center;gap:10px}
+  .sec > h2 .n{font-size:10px;color:var(--primary);background:var(--primary-a10);border-radius:999px;
+    padding:2px 10px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .sec > .d{font-size:12px;color:var(--t-soft);margin:0 0 14px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}
+  .pcard{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden;
+    display:flex;flex-direction:column;text-decoration:none;color:inherit;transition:box-shadow .15s, transform .15s}
+  .pcard:hover{box-shadow:0 0 0 1px var(--primary-a24),0 14px 30px -14px rgba(83,94,253,.35);transform:translateY(-2px)}
+  .pcard .thumb{height:190px;background:var(--bg-weak-50);border-bottom:1px solid var(--stroke);overflow:hidden;position:relative}
+  .pcard .thumb iframe{width:1440px;height:960px;border:0;transform:scale(.333);transform-origin:0 0;pointer-events:none}
+  .pcard .meta{padding:12px 14px 14px}
+  .pcard .meta h3{margin:0;font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:8px}
+  .pcard .meta h3 .file{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:var(--t-soft);font-weight:400}
+  .pcard .meta p{margin:5px 0 0;font-size:11.5px;color:var(--t-sub);line-height:1.65;display:-webkit-box;
+    -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .foot{margin-top:40px;font-size:11.5px;color:var(--t-soft);text-align:center}
+</style>
+</head>
+<body>
+<div class="board">
+  <div class="head">
+    <h1><span class="mark">F</span>Forxy · UI 重设计总览</h1>
+    <p>按现有主题体系（ui-kit 浅色 token）为全部 <b>26 个页面</b>重画的界面设计稿。每张稿子都是自包含静态 HTML：上半部分是可交互预览的完整界面，底部附「设计说明」（布局 / 组件 / 交互 / 边界状态逐条标注）。点击卡片进入单页大图。</p>
+    <div class="tokens">
+      <div class="tok"><div class="sw" style="background:#535efd"></div><div class="v">Primary</div><div class="nm">#535efd</div></div>
+      <div class="tok"><div class="sw" style="background:#1fc16b"></div><div class="v">Success</div><div class="nm">#1fc16b</div></div>
+      <div class="tok"><div class="sw" style="background:#fa7319"></div><div class="v">Warning</div><div class="nm">#fa7319</div></div>
+      <div class="tok"><div class="sw" style="background:#fb3748"></div><div class="v">Error</div><div class="nm">#fb3748</div></div>
+      <div class="tok"><div class="sw" style="background:#3b82f6"></div><div class="v">Info</div><div class="nm">#3b82f6</div></div>
+      <div class="tok"><div class="sw" style="background:#ffffff"></div><div class="v">Surface</div><div class="nm">#ffffff</div></div>
+      <div class="tok"><div class="sw" style="background:#f7f7f7"></div><div class="v">Bg weak</div><div class="nm">#f7f7f7</div></div>
+      <div class="tok"><div class="sw" style="background:#171717"></div><div class="v">Text strong</div><div class="nm">#171717</div></div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h2>环境 <span class="n">4 页</span></h2>
+    <p class="d">浏览器环境管理、运行中窗口、项目（共享缓存）、窗口同步</p>
+    <div class="grid">
+      <a class="pcard" href="browsers.html"><div class="thumb"><iframe src="browsers.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>浏览器环境 <span class="file">browsers.html</span></h3><p>环境总表：Metric 概览 + 网络链路卡 + 文件夹标签 + 批量操作 + 代理/状态/快捷码列。</p></div></a>
+      <a class="pcard" href="runtime.html"><div class="thumb"><iframe src="runtime.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>运行中 <span class="file">runtime.html</span></h3><p>实时运行窗口监控：PID、CDP 端口、运行时长，3 秒轮询，支持单停与全部停止。</p></div></a>
+      <a class="pcard" href="projects.html"><div class="thumb"><iframe src="projects.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>项目 <span class="file">projects.html</span></h3><p>项目卡片网格 + 全局共享 HTTP 缓存统计（命中率 / 节省流量 / 按项目分解）。</p></div></a>
+      <a class="pcard" href="sync.html"><div class="thumb"><iframe src="sync.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>窗口同步 <span class="file">sync.html</span></h3><p>同步组控制卡（布局 / 标签页同步 / 成员管理）+ 环境选择表，勾选 ≥2 即可同步启动。</p></div></a>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h2>账号与操作 <span class="n">2 页</span></h2>
+    <p class="d">账号池、接码中心</p>
+    <div class="grid">
+      <a class="pcard" href="accounts.html"><div class="thumb"><iframe src="accounts.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>账号池 <span class="file">accounts.html</span></h3><p>状态分布彩条（可点筛选）+ 平台分布 + 风险速览三栏仪表盘，账号表带 Cookie 健康徽标。</p></div></a>
+      <a class="pcard" href="sms.html"><div class="thumb"><iframe src="sms.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>接码中心 <span class="file">sms.html</span></h3><p>5sim 租号工作台：余额 / 等待 / 已提取三卡 + 运营商价格网格 + 订单记录（验证码一键复制）。</p></div></a>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h2>网络 <span class="n">6 页</span></h2>
+    <p class="d">代理、代理池、网络拦截、测试用例、协议重放器、抓包面板</p>
+    <div class="grid">
+      <a class="pcard" href="proxies.html"><div class="thumb"><iframe src="proxies.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>代理 <span class="file">proxies.html</span></h3><p>代理总表：类型徽标、国旗、关联环境数、测速快照（延迟 / 出口 IP），批量导入与分发。</p></div></a>
+      <a class="pcard" href="proxy-pool.html"><div class="thumb"><iframe src="proxy-pool.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>代理池 <span class="file">proxy-pool.html</span></h3><p>池化调度：Round robin / Random / Country 策略徽标、失败轮换开关、下一个出口 IP 预览。</p></div></a>
+      <a class="pcard" href="network-hooks.html"><div class="thumb"><iframe src="network-hooks.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>网络拦截 <span class="file">network-hooks.html</span></h3><p>规则列表（Block/Mock/改写/故障注入能力标签）+ 引擎级脚本 + 弱网注入 + 可复用规则集。</p></div></a>
+      <a class="pcard" href="test-cases.html"><div class="thumb"><iframe src="test-cases.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>测试用例 <span class="file">test-cases.html</span></h3><p>断言式回归：用例列表（PASS/FAIL 展开）+ HAR 基线契约 Diff（新增/消失/变更三分组）。</p></div></a>
+      <a class="pcard" href="replays.html"><div class="thumb"><iframe src="replays.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>协议重放器 <span class="file">replays.html</span></h3><p>请求模板重放：方法配色徽标、验证码管线、批量重放矩阵、导出 curl / Python。</p></div></a>
+      <a class="pcard" href="packets.html"><div class="thumb"><iframe src="packets.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>抓包面板 <span class="file">packets.html</span></h3><p>只读 Network 域控制台：过滤语法 + 三视图 + 请求瀑布 + 六 Tab 详情 + 底部采集状态栏。</p></div></a>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h2>自动化 <span class="n">3 页</span></h2>
+    <p class="d">自动化脚本、UI 回放、定时任务</p>
+    <div class="grid">
+      <a class="pcard" href="scripts.html"><div class="thumb"><iframe src="scripts.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>自动化脚本 <span class="file">scripts.html</span></h3><p>录制 / 编排 / 回放脚本：步骤数徽标、运行中态（运行→停止切换）、失败红色标记。</p></div></a>
+      <a class="pcard" href="ui-replays.html"><div class="thumb"><iframe src="ui-replays.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>UI 回放 <span class="file">ui-replays.html</span></h3><p>录制中态可视化（实时步骤 + Live preview）+ 流程表带行内目标环境选择 + 项目批量回放。</p></div></a>
+      <a class="pcard" href="schedules.html"><div class="thumb"><iframe src="schedules.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>定时任务 <span class="file">schedules.html</span></h3><p>定时养号 / 脚本执行：触发描述 + 下一轮倒计时 + 固定环境 / 账号池两种目标模式。</p></div></a>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h2>指纹资产 <span class="n">5 页</span></h2>
+    <p class="d">指纹库、指纹模板、指纹检测、扩展、书签</p>
+    <div class="grid">
+      <a class="pcard" href="fingerprints.html"><div class="thumb"><iframe src="fingerprints.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>指纹库 <span class="file">fingerprints.html</span></h3><p>按平台分组的快照卡片网格（UA / GPU / Canvas·WebGL 哈希），供环境编辑器 GPU 下拉取用。</p></div></a>
+      <a class="pcard" href="fingerprint-templates.html"><div class="thumb"><iframe src="fingerprint-templates.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>指纹模板 <span class="file">fingerprint-templates.html</span></h3><p>可复用指纹预设：平台 / Chrome 版本 / 时区徽标，从环境保存、一键应用到新环境。</p></div></a>
+      <a class="pcard" href="fingerprint-check.html"><div class="thumb"><iframe src="fingerprint-check.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>指纹检测 <span class="file">fingerprint-check.html</span></h3><p>一致性体检：coherence 分数 + 期望 vs 实际问题列表 + 七张深度检测结果卡。</p></div></a>
+      <a class="pcard" href="extensions.html"><div class="thumb"><iframe src="extensions.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>扩展 <span class="file">extensions.html</span></h3><p>扩展管理三入口（Unpacked / 链接 / .crx·.zip）+ 卡片网格（图标 / 版本 / 大小 / 移除）。</p></div></a>
+      <a class="pcard" href="bookmarks.html"><div class="thumb"><iframe src="bookmarks.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>书签 <span class="file">bookmarks.html</span></h3><p>书签同步到环境书签栏：文件夹筛选 chip 行 + 标题 / URL / 归属范围表。</p></div></a>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h2>系统 <span class="n">6 页</span></h2>
+    <p class="d">浏览器引擎、报告、回收站、API、设置，外加全局 AI 助手</p>
+    <div class="grid">
+      <a class="pcard" href="engines.html"><div class="thumb"><iframe src="engines.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>浏览器引擎 <span class="file">engines.html</span></h3><p>多引擎并存管理：手动安装 / 更新 / 设默认 / 删除，带下载进度条与来源清单。</p></div></a>
+      <a class="pcard" href="reports.html"><div class="thumb"><iframe src="reports.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>报告 <span class="file">reports.html</span></h3><p>周报生成 + 健康扫描（账号 / 代理告警）+ Webhook 已推送告警流（事件徽标 + JSON 详情）。</p></div></a>
+      <a class="pcard" href="trash.html"><div class="thumb"><iframe src="trash.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>回收站 <span class="file">trash.html</span></h3><p>删除环境保留 7 天：剩余天数徽标（临近到期红色）、恢复 / 彻底删除、清空回收站。</p></div></a>
+      <a class="pcard" href="api.html"><div class="thumb"><iframe src="api.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>本地 API <span class="file">api.html</span></h3><p>REST / MCP 对外能力：服务开关与端口、Bearer token、API 密钥管理、MCP 安装与配置复制。</p></div></a>
+      <a class="pcard" href="settings.html"><div class="thumb"><iframe src="settings.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>设置 <span class="file">settings.html</span></h3><p>左分类导航 + 右设置卡堆叠（本稿展示 AI 助手分类），全页自动保存并给出保存状态。</p></div></a>
+      <a class="pcard" href="agent.html"><div class="thumb"><iframe src="agent.html" loading="lazy" scrolling="no"></iframe></div>
+        <div class="meta"><h3>AI 助手 <span class="file">agent.html</span></h3><p>会话工作台：左会话栏（scope 徽标）+ 工具调用卡片流 + 建议提问空状态；dock / 浮窗同构。</p></div></a>
+    </div>
+  </div>
+
+  <div class="foot">Forxy UI 重设计 · 设计稿仅作评审用，不改动工程代码 · 主题与 <span style="font-family:var(--mono)">ui-kit/src/styles/tokens.css</span> 保持一致</div>
+</div>
+</body>
+</html>

@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Forxy · 网络拦截</title>
+<style>
+  /* ============================================================
+     Forxy UI 设计稿共享样式 —— 与 ui-kit/src/styles/tokens.css 浅色主题一致
+     生成各页面设计稿时：整段 <style> 原样复制，只改页面内容和标注。
+     ============================================================ */
+  :root{
+    --primary:#535efd; --primary-a10:rgba(83,94,253,.10); --primary-a24:rgba(83,94,253,.24);
+    --success:#1fc16b; --success-a10:rgba(31,193,107,.10); --success-a24:rgba(31,193,107,.24);
+    --warning:#fa7319; --warning-a10:rgba(250,115,25,.10); --warning-a24:rgba(250,115,25,.24);
+    --error:#fb3748;   --error-a10:rgba(251,55,72,.10);   --error-a24:rgba(251,55,72,.24);
+    --info:#3b82f6;    --info-a10:rgba(59,130,246,.10);   --info-a24:rgba(59,130,246,.24);
+    --bg-white-0:#ffffff; --bg-weak-50:#f7f7f7;
+    --t-strong:#171717; --t-sub:#5c5c5c; --t-soft:#a3a3a3; --t-soft300:#d4d4d4;
+    --stroke:#ebebeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:#eef0f4;color:var(--t-strong);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+
+  /* ===== 画板外壳（设计稿画板，不是产品一部分） ===== */
+  .board{max-width:1500px;margin:0 auto;padding:26px 28px 90px}
+  .board-head h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-.01em}
+  .board-head .sub{margin:6px 0 0;font-size:12.5px;color:#6b7280;max-width:820px;line-height:1.7}
+  .board-head{margin-bottom:18px}
+  .crumb{font-size:11px;color:var(--t-soft);margin-bottom:4px}
+
+  /* ===== 桌面窗口 ===== */
+  .win{background:var(--bg-white-0);border-radius:12px;overflow:hidden;
+    box-shadow:0 0 0 1px rgba(16,24,40,.06),0 14px 36px -14px rgba(16,24,40,.22)}
+  .titlebar{height:34px;display:flex;align-items:center;background:var(--bg-white-0);border-bottom:1px solid var(--stroke);user-select:none}
+  .titlebar .t{flex:1;text-align:center;font-size:11px;color:var(--t-soft)}
+  .wbtn{width:46px;height:34px;display:grid;place-items:center;color:var(--t-sub)}
+  .wbtn.close:hover{background:var(--error);color:#fff}
+  .titlebar .lead{width:92px}
+
+  .win-body{display:grid;grid-template-columns:240px 1fr;background:var(--bg-white-0)}
+  @media(min-width:1700px){.win-body{grid-template-columns:280px 1fr}}
+
+  /* ===== 侧边栏 ===== */
+  .side{border-right:1px solid var(--stroke);padding:10px 10px 12px 20px;display:flex;flex-direction:column;min-height:640px}
+  .side .brand{display:flex;align-items:center;gap:10px;padding:6px 0 14px;font-weight:700;font-size:13px;letter-spacing:-.01em}
+  .side .brand .mark{width:22px;height:22px;border-radius:7px;background:linear-gradient(135deg,#535efd,#8b5cf6);
+    display:grid;place-items:center;color:#fff;font-size:12px;font-weight:800}
+  .side .grp{margin-top:14px;font-size:10px;color:var(--t-soft);padding:0 10px 6px;letter-spacing:.04em}
+  .side .grp:first-of-type{margin-top:2px}
+  .navit{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;font-size:12.5px;color:var(--t-sub);position:relative}
+  .navit .ico{width:18px;display:grid;place-items:center;font-size:13px;color:var(--t-soft)}
+  .navit.on{background:var(--primary-a10);color:var(--primary);font-weight:500}
+  .navit.on .ico{color:var(--primary)}
+  .navit:not(.on):hover{background:var(--bg-weak-50);color:var(--t-strong)}
+  .navit .cnt{margin-left:auto;font-size:10px;color:var(--t-soft);background:var(--bg-weak-50);border-radius:999px;padding:1px 7px}
+  .navit.on .cnt{background:var(--primary-a24);color:var(--primary)}
+  .side .foot{margin-top:auto;border-top:1px solid var(--stroke);padding-top:8px}
+
+  /* ===== 主内容 ===== */
+  .main{min-width:0;background:var(--bg-weak-50);display:flex;flex-direction:column}
+  .topbar{display:flex;align-items:center;gap:12px;padding:12px 28px;background:var(--bg-white-0);border-bottom:1px solid var(--stroke)}
+  .crumbs{font-size:12px;color:var(--t-soft)}
+  .crumbs b{color:var(--t-strong);font-weight:500}
+  .topsearch{margin-left:auto;display:flex;align-items:center;gap:8px;width:240px;height:30px;border-radius:8px;
+    background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;color:var(--t-soft);font-size:12px}
+  .topsearch .kbd{margin-left:auto;font-family:var(--mono);font-size:9.5px;color:var(--t-soft);border:1px solid var(--stroke);
+    border-radius:4px;padding:1px 5px;background:#fff}
+
+  .page{padding:22px 28px 30px;flex:1}
+  .page-head{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+  .page-head h2{margin:0;font-size:19px;font-weight:600;letter-spacing:-.01em}
+  .page-head .desc{margin:5px 0 0;font-size:12px;color:var(--t-sub);max-width:680px;line-height:1.65}
+  .page-head .acts{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .grow{flex:1}
+
+  /* ===== 组件：Metric 卡 ===== */
+  .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+  .metrics.c3{grid-template-columns:repeat(3,1fr)}
+  .metric{background:var(--bg-white-0);border-radius:10px;box-shadow:0 0 0 1px var(--stroke);padding:14px 16px}
+  .metric .lb{font-size:11px;color:var(--t-soft);display:flex;align-items:center;gap:6px}
+  .metric .v{font-size:24px;font-weight:700;margin-top:4px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+  .metric .v.acc{color:var(--primary)}
+  .metric .v.ok{color:var(--success)}
+  .metric .v.warn{color:var(--warning)}
+  .metric .hint{font-size:10.5px;color:var(--t-soft);margin-top:2px}
+  .pulse{width:8px;height:8px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+  @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
+
+  /* ===== 组件：卡片 ===== */
+  .card{background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);overflow:hidden}
+  .card + .card{margin-top:14px}
+  .card-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--stroke)}
+  .card-head h3{margin:0;font-size:13.5px;font-weight:600}
+  .card-head .desc{font-size:11.5px;color:var(--t-soft)}
+  .card-head .acts{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .card-body{padding:14px 16px}
+  .card-body.tight{padding:0}
+
+  /* ===== 组件：按钮 ===== */
+  .btn{display:inline-flex;align-items:center;gap:6px;border:0;border-radius:8px;padding:7px 14px;font-family:inherit;
+    font-size:12.5px;font-weight:500;cursor:pointer;background:var(--bg-white-0);color:var(--t-sub);
+    box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .btn:hover{background:var(--bg-weak-50)}
+  .btn.pri{background:var(--primary);color:#fff;box-shadow:none}
+  .btn.pri:hover{opacity:.92;background:var(--primary)}
+  .btn.danger{color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24);background:var(--bg-white-0)}
+  .btn.danger.fill{background:var(--error);color:#fff;box-shadow:none}
+  .btn.ghost{background:transparent;box-shadow:none}
+  .btn.sm{padding:4px 10px;font-size:11.5px;border-radius:7px}
+  .btn.xs{padding:2px 8px;font-size:11px;border-radius:6px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .iconbtn{display:inline-grid;place-items:center;width:28px;height:28px;border:0;border-radius:8px;background:transparent;
+    color:var(--t-sub);cursor:pointer;font-size:13px}
+  .iconbtn:hover{background:var(--bg-weak-50)}
+  .iconbtn.danger:hover{background:var(--error-a10);color:var(--error)}
+
+  /* ===== 组件：徽标 / chip ===== */
+  .badge{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2.5px 9px;font-size:11px;font-weight:500;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke);white-space:nowrap}
+  .badge .d{width:5px;height:5px;border-radius:50%;background:currentColor}
+  .badge.ok{background:var(--success-a10);color:var(--success);box-shadow:inset 0 0 0 1px var(--success-a24)}
+  .badge.warn{background:var(--warning-a10);color:var(--warning);box-shadow:inset 0 0 0 1px var(--warning-a24)}
+  .badge.err{background:var(--error-a10);color:var(--error);box-shadow:inset 0 0 0 1px var(--error-a24)}
+  .badge.pri{background:var(--primary-a10);color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .badge.info{background:var(--info-a10);color:var(--info);box-shadow:inset 0 0 0 1px var(--info-a24)}
+  .badge.plain{background:transparent;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .chip{display:inline-flex;align-items:center;gap:5px;border-radius:6px;font-size:11px;padding:2px 7px;
+    background:var(--bg-weak-50);color:var(--t-sub);box-shadow:inset 0 0 0 1px var(--stroke)}
+  .code{font-family:var(--mono);font-size:11px;background:var(--bg-weak-50);border-radius:4px;padding:1px 5px;color:var(--t-sub)}
+
+  /* ===== 组件：表格 ===== */
+  .tbl{width:100%}
+  .thead,.trow{display:grid;align-items:center;gap:10px;padding:0 16px}
+  .thead{height:34px;border-bottom:1px solid var(--stroke);background:var(--bg-weak-50);
+    font-size:10px;letter-spacing:.05em;color:var(--t-soft);font-weight:500}
+  .trow{height:44px;border-bottom:1px solid var(--stroke);font-size:12.5px;background:var(--bg-white-0)}
+  .trow:last-child{border-bottom:0}
+  .trow:hover{background:var(--bg-weak-50)}
+  .trow.sel{background:var(--primary-a10)}
+  .cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cell.mono{font-family:var(--mono);font-size:11.5px}
+  .cell.sub{font-size:11px;color:var(--t-soft)}
+  .cell.strong{font-weight:500;color:var(--t-strong)}
+  .cell.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--t-sub)}
+  .checkbox{width:15px;height:15px;border-radius:4px;box-shadow:inset 0 0 0 1.5px var(--t-soft300);background:#fff;display:inline-block;flex:none}
+  .checkbox.on{background:var(--primary);box-shadow:none;position:relative}
+  .checkbox.on::after{content:"";position:absolute;left:4px;top:1.5px;width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+  .flag{display:inline-block;font-size:13px;line-height:1}
+  .tbl-foot{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--stroke);font-size:11.5px;color:var(--t-soft)}
+  .tbl-foot .acts{margin-left:auto;display:flex;gap:6px}
+
+  /* ===== 组件：工具条 / tabs / 搜索 ===== */
+  .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--stroke);background:var(--bg-white-0)}
+  .search{display:flex;align-items:center;gap:8px;border-radius:8px;background:var(--bg-weak-50);
+    box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;height:30px;min-width:200px}
+  .search input{border:0;background:transparent;outline:none;font-family:inherit;font-size:12px;width:100%;color:var(--t-strong)}
+  .search input::placeholder{color:var(--t-soft)}
+  .field{display:flex;align-items:center;gap:7px;border-radius:8px;padding:5px 10px;font-size:12px;color:var(--t-sub);
+    background:var(--bg-white-0);box-shadow:inset 0 0 0 1px var(--stroke);height:30px}
+  .field.set{color:var(--primary);background:var(--primary-a10);box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .field .cv{font-size:9px;color:var(--t-soft)}
+  .seg{display:inline-flex;border-radius:8px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--stroke)}
+  .seg button{cursor:pointer;border:0;background:var(--bg-white-0);color:var(--t-sub);font-family:inherit;font-size:11.5px;padding:5px 11px}
+  .seg button.on{background:var(--primary-a10);color:var(--primary);font-weight:600}
+  .tabs{display:flex;gap:4px;flex-wrap:wrap}
+  .tabs .tab{border-radius:8px;padding:5px 12px;font-size:12px;color:var(--t-sub);background:transparent;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+  .tabs .tab.on{background:var(--primary);color:#fff;font-weight:500}
+  .tabs .tab:not(.on){box-shadow:inset 0 0 0 1px var(--stroke);background:var(--bg-white-0)}
+  .tabs .tab .n{font-size:10px;border-radius:999px;padding:0 6px;background:rgba(255,255,255,.25)}
+  .tabs .tab:not(.on) .n{background:var(--bg-weak-50);color:var(--t-soft)}
+
+  /* ===== 组件：空状态 ===== */
+  .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:44px 20px;text-align:center}
+  .empty .ico{width:56px;height:56px;border-radius:16px;background:var(--primary-a10);display:grid;place-items:center;font-size:24px;margin-bottom:6px}
+  .empty h4{margin:0;font-size:14px;font-weight:600}
+  .empty p{margin:0;font-size:12px;color:var(--t-sub);max-width:420px;line-height:1.7}
+  .empty .acts{display:flex;gap:8px;margin-top:10px}
+
+  /* ===== 组件：弹窗示意 ===== */
+  .modal-dim{position:absolute;inset:0;background:rgba(23,23,23,.35);border-radius:12px;display:grid;place-items:center;z-index:5}
+  .modal{width:460px;max-width:92%;background:var(--bg-white-0);border-radius:12px;box-shadow:0 24px 60px -12px rgba(16,24,40,.4);overflow:hidden}
+  .modal .mh{padding:14px 18px 0;font-size:14px;font-weight:600}
+  .modal .mb{padding:10px 18px 16px;font-size:12.5px;color:var(--t-sub);line-height:1.7}
+  .modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--stroke);background:var(--bg-weak-50)}
+  .form-row{margin-bottom:10px}
+  .form-row label{display:block;font-size:11.5px;color:var(--t-sub);margin-bottom:4px}
+  .input{width:100%;height:32px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--stroke);padding:0 10px;font-size:12.5px;font-family:inherit;background:var(--bg-white-0);color:var(--t-strong)}
+
+  /* ===== 状态栏（抓包等页面用） ===== */
+  .statusbar{display:flex;align-items:center;gap:12px;padding:7px 16px;border-top:1px solid var(--stroke);
+    background:var(--bg-white-0);font-size:11px;color:var(--t-soft);font-variant-numeric:tabular-nums}
+  .statusbar .dot{width:7px;height:7px;border-radius:50%;background:var(--success);animation:blink 1.4s infinite}
+
+  /* ===== 设计说明标注区 ===== */
+  .notes{margin-top:26px;background:var(--bg-white-0);border-radius:12px;box-shadow:0 0 0 1px var(--stroke);padding:20px 24px}
+  .notes h3{margin:0 0 4px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .notes h3 .tagx{font-size:10px;font-weight:600;color:var(--primary);background:var(--primary-a10);
+    border-radius:999px;padding:2px 9px;box-shadow:inset 0 0 0 1px var(--primary-a24)}
+  .notes .lead{font-size:12px;color:var(--t-sub);margin:0 0 14px;line-height:1.7}
+  .notes ol{margin:0;padding:0;list-style:none;counter-reset:n;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:900px){.notes ol{grid-template-columns:1fr}}
+  .notes li{counter-increment:n;background:var(--bg-weak-50);border-radius:10px;padding:12px 14px 12px 40px;position:relative;font-size:12px;line-height:1.75;color:var(--t-sub)}
+  .notes li::before{content:counter(n);position:absolute;left:13px;top:12px;width:18px;height:18px;border-radius:6px;
+    background:var(--primary);color:#fff;font-size:10.5px;font-weight:700;display:grid;place-items:center}
+  .notes li b{color:var(--t-strong)}
+  .notes li .code{font-size:10.5px}
+
+  /* page-specific */
+  .hpick{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+  .hpick .field.set{min-width:260px}
+  .cols2{display:grid;grid-template-columns:1.5fr 1fr;gap:14px;align-items:start}
+  @media(max-width:1100px){.cols2{grid-template-columns:1fr}}
+  .rule{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--stroke);font-size:12px}
+  .rule:last-child{border-bottom:0}
+  .rule:hover{background:var(--bg-weak-50)}
+  .rule .u{font-family:var(--mono);font-size:11px;color:var(--t-sub);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rule .tags{display:flex;gap:5px;flex-wrap:wrap}
+  .rule .rid{font-size:10px;color:var(--t-soft)}
+  .rule .acts{display:flex;gap:4px;margin-left:auto}
+  .method{font-family:var(--mono);font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px;background:var(--bg-weak-50);box-shadow:inset 0 0 0 1px var(--stroke);color:var(--t-sub)}
+  .mGET{color:var(--success)}.mPOST{color:var(--info)}.mPUT{color:var(--warning)}.mDEL{color:var(--error)}
+  .script-row{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--stroke);font-size:12px}
+  .script-row:last-child{border-bottom:0}
+  .script-row .meta{font-size:10.5px;color:var(--t-soft)}
+  .pre{background:#0f1222;color:#cdd3ff;border-radius:8px;padding:10px 12px;font-family:var(--mono);font-size:10.5px;line-height:1.6;overflow:auto;max-height:150px}
+  .switch{width:38px;height:22px;border-radius:999px;background:var(--t-soft300);position:relative;flex:none;cursor:pointer}
+  .switch.on{background:var(--error)}
+  .switch::after{content:"";position:absolute;width:18px;height:18px;border-radius:50%;background:#fff;top:2px;left:2px;transition:.15s}
+  .switch.on::after{left:18px}
+  .kv{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+  .kv label{font-size:11.5px;color:var(--t-sub)}
+  .kv .input{width:140px}
+  .form-row textarea{width:100%;min-height:78px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--stroke);padding:8px 10px;
+    font-family:var(--mono);font-size:11.5px;background:var(--bg-white-0);color:var(--t-strong);resize:vertical}
+</style>
+</head>
+<body>
+<div class="board">
+  <div class="board-head">
+    <div class="crumb">Forxy UI 重设计 · 设计稿</div>
+    <h1>网络拦截 / 引擎级注入</h1>
+    <p class="sub">在协议层改写请求与响应、注入故障，或在引擎层注入脚本。本稿采用双栏布局：左侧协议级规则（方案 B），右侧引擎级脚本 / 弱网注入 / 可复用规则集（方案 A）。</p>
+  </div>
+
+  <div class="win" style="position:relative">
+    <div class="titlebar">
+      <span class="lead"></span>
+      <span class="t">Forxy</span>
+      <span class="lead" style="display:flex">
+        <span class="wbtn">—</span><span class="wbtn">▢</span><span class="wbtn close">✕</span>
+      </span>
+    </div>
+
+    <div class="win-body">
+      <aside class="side">
+        <div class="brand"><span class="mark">F</span><span>Forxy</span></div>
+
+        <div class="grp">环境</div>
+        <div class="navit" id="nav-browsers"><span class="ico">▦</span>浏览器环境</div>
+        <div class="navit" id="nav-runtime"><span class="ico">◔</span>运行中</div>
+        <div class="navit" id="nav-projects"><span class="ico">▤</span>项目</div>
+        <div class="navit" id="nav-sync"><span class="ico">⇄</span>窗口同步</div>
+
+        <div class="grp">账号与操作</div>
+        <div class="navit" id="nav-accounts"><span class="ico">◉</span>账号池</div>
+        <div class="navit" id="nav-sms"><span class="ico">✉</span>接码中心</div>
+
+        <div class="grp">网络</div>
+        <div class="navit" id="nav-proxies"><span class="ico">⛓</span>代理</div>
+        <div class="navit" id="nav-proxy-pool"><span class="ico">≋</span>代理池</div>
+        <div class="navit on" id="nav-network-hooks"><span class="ico">♆</span>网络拦截</div>
+        <div class="navit" id="nav-test-cases"><span class="ico">☑</span>测试用例</div>
+        <div class="navit" id="nav-replays"><span class="ico">↻</span>协议重放器</div>
+        <div class="navit" id="nav-packets"><span class="ico">📡</span>抓包面板</div>
+
+        <div class="grp">自动化</div>
+        <div class="navit" id="nav-scripts"><span class="ico">▶</span>自动化脚本</div>
+        <div class="navit" id="nav-ui-replays"><span class="ico">⏺</span>UI 回放</div>
+        <div class="navit" id="nav-schedules"><span class="ico">🕐</span>定时任务</div>
+
+        <div class="grp">指纹资产</div>
+        <div class="navit" id="nav-fingerprints"><span class="ico">✦</span>指纹库</div>
+        <div class="navit" id="nav-fingerprint-templates"><span class="ico">❖</span>指纹模板</div>
+        <div class="navit" id="nav-fingerprint-check"><span class="ico">👁</span>指纹检测</div>
+        <div class="navit" id="nav-extensions"><span class="ico">🧩</span>扩展</div>
+        <div class="navit" id="nav-bookmarks"><span class="ico">★</span>书签</div>
+
+        <div class="grp">系统</div>
+        <div class="navit" id="nav-engines"><span class="ico">⚙</span>浏览器引擎</div>
+        <div class="navit" id="nav-reports"><span class="ico">📈</span>报告</div>
+        <div class="navit" id="nav-trash"><span class="ico">🗑</span>回收站</div>
+        <div class="navit" id="nav-api"><span class="ico">⌘</span>API</div>
+        <div class="navit" id="nav-settings"><span class="ico">⚒</span>设置</div>
+
+        <div class="foot">
+          <div class="navit"><span class="ico">✦</span>AI 助手</div>
+          <div class="navit"><span class="ico">◑</span>浅色主题</div>
+        </div>
+      </aside>
+
+      <div class="main">
+        <div class="topbar">
+          <span class="crumbs">Workspace / <b>网络 / 网络拦截</b></span>
+          <span class="topsearch">🔍 搜索…<span class="kbd">Ctrl K</span></span>
+        </div>
+
+        <div class="page">
+          <div class="page-head">
+            <div>
+              <h2>网络拦截 / 引擎级注入</h2>
+              <p class="desc">方案 B：协议级改写请求/响应、注入故障；方案 A：引擎级脚本注入。先选目标环境，再分别配置拦截规则与注入脚本。</p>
+            </div>
+          </div>
+
+          <div class="hpick">
+            <span class="field set">🌐 选择环境：<b>住宅-美西-01</b> <span class="cv">▼</span></span>
+            <button class="btn sm">↻ 刷新</button>
+            <span class="badge ok"><span class="d"></span>引擎已连接</span>
+          </div>
+
+          <div class="cols2">
+            <!-- 左：协议级规则 -->
+            <div class="card">
+              <div class="card-head">
+                <h3>网络拦截规则（协议级）</h3>
+                <span class="badge plain">8 条</span>
+                <div class="acts">
+                  <button class="btn sm danger">清空</button>
+                  <button class="btn sm pri">＋ 新建规则</button>
+                </div>
+              </div>
+              <div class="card-body tight">
+                <div class="rule">
+                  <span class="method mGET">GET</span>
+                  <span class="u">https://api.target.com/v1/me</span>
+                  <span class="tags"><span class="badge err">Block</span></span>
+                  <span class="rid">#r1</span>
+                  <span class="acts"><button class="iconbtn">✎</button><button class="iconbtn danger">🗑</button></span>
+                </div>
+                <div class="rule">
+                  <span class="method mPOST">POST</span>
+                  <span class="u">https://api.target.com/v1/orders</span>
+                  <span class="tags"><span class="badge info">Mock</span></span>
+                  <span class="rid">#r2</span>
+                  <span class="acts"><button class="iconbtn">✎</button><button class="iconbtn danger">🗑</button></span>
+                </div>
+                <div class="rule">
+                  <span class="method mGET">GET</span>
+                  <span class="u">https://cdn.target.com/config.json</span>
+                  <span class="tags"><span class="badge pri">请求改写</span><span class="badge info">响应改写</span></span>
+                  <span class="rid">#r3</span>
+                  <span class="acts"><button class="iconbtn">✎</button><button class="iconbtn danger">🗑</button></span>
+                </div>
+                <div class="rule">
+                  <span class="method mPUT">PUT</span>
+                  <span class="u">https://api.target.com/v1/profile</span>
+                  <span class="tags"><span class="badge info">替换 body</span></span>
+                  <span class="rid">#r4</span>
+                  <span class="acts"><button class="iconbtn">✎</button><button class="iconbtn danger">🗑</button></span>
+                </div>
+                <div class="rule">
+                  <span class="method mGET">GET</span>
+                  <span class="u">https://track.target.com/collect</span>
+                  <span class="tags"><span class="badge warn">注入 +3000ms 30%失败</span></span>
+                  <span class="rid">#r5</span>
+                  <span class="acts"><button class="iconbtn">✎</button><button class="iconbtn danger">🗑</button></span>
+                </div>
+                <div class="rule">
+                  <span class="method mPOST">POST</span>
+                  <span class="u">https://api.target.com/v1/login</span>
+                  <span class="tags"><span class="badge err">Block</span><span class="badge info">响应改写</span></span>
+                  <span class="rid">#r6</span>
+                  <span class="acts"><button class="iconbtn">✎</button><button class="iconbtn danger">🗑</button></span>
+                </div>
+                <div class="rule">
+                  <span class="method mGET">GET</span>
+                  <span class="u">https://api.target.com/v1/feed</span>
+                  <span class="tags"><span class="badge pri">请求改写</span></span>
+                  <span class="rid">#r7</span>
+                  <span class="acts"><button class="iconbtn">✎</button><button class="iconbtn danger">🗑</button></span>
+                </div>
+                <div class="rule">
+                  <span class="method mDEL">DEL</span>
+                  <span class="u">https://api.target.com/v1/session</span>
+                  <span class="tags"><span class="badge warn">注入 +1200ms 10%失败</span></span>
+                  <span class="rid">#r8</span>
+                  <span class="acts"><button class="iconbtn">✎</button><button class="iconbtn danger">🗑</button></span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 右：三卡 -->
+            <div>
+              <div class="card">
+                <div class="card-head">
+                  <h3>引擎级注入脚本</h3>
+                  <div class="acts"><button class="btn sm">＋</button></div>
+                </div>
+                <div class="card-body tight">
+                  <div class="script-row">
+                    <span class="code">#1</span>
+                    <div style="flex:1;min-width:0">
+                      <div class="strong">spoof-canvas.js</div>
+                      <div class="meta">1,284 字符 · 已注入</div>
+                    </div>
+                    <button class="iconbtn danger">🗑</button>
+                  </div>
+                  <div class="script-row">
+                    <span class="code">#2</span>
+                    <div style="flex:1;min-width:0">
+                      <div class="strong">patch-ua.js</div>
+                      <div class="meta">642 字符 · 已注入</div>
+                    </div>
+                    <button class="iconbtn danger">🗑</button>
+                  </div>
+                  <div class="script-row">
+                    <span class="code">#3</span>
+                    <div style="flex:1;min-width:0">
+                      <div class="strong">hook-fetch.js</div>
+                      <div class="meta">2,011 字符 · 已注入</div>
+                    </div>
+                    <button class="iconbtn danger">🗑</button>
+                  </div>
+                </div>
+                <div class="card-body" style="border-top:1px solid var(--stroke)">
+                  <pre class="pre">// patch-ua.js —— 引擎级注入示例
+(function(){
+  const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+           + "AppleWebKit/537.36 (KHTML, like Gecko) "
+           + "Chrome/124.0.0.0 Safari/537.36";
+  Object.defineProperty(navigator, "userAgent",
+    { get: () => ua });
+})();</pre>
+                  <div class="form-row" style="margin-top:10px">
+                    <textarea placeholder="// 在此粘贴 JS，将注入到所选环境（方案 A 引擎级）"></textarea>
+                  </div>
+                  <div style="display:flex;justify-content:flex-end">
+                    <button class="btn pri sm">⚡ 注入到 住宅-美西-01</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h3>弱网注入（限速 / 离线）</h3>
+                  <span class="badge warn"><span class="d"></span>生效中</span>
+                </div>
+                <div class="card-body">
+                  <div class="kv"><label>延迟 (ms)</label><input class="input" value="800" /></div>
+                  <div class="kv"><label>下载 (KB/s)</label><input class="input" value="120" /></div>
+                  <div class="kv"><label>上传 (KB/s)</label><input class="input" value="40" /></div>
+                  <div class="kv">
+                    <label>离线（完全断网）</label>
+                    <span class="switch"></span>
+                  </div>
+                  <div style="display:flex;gap:8px;margin-top:4px">
+                    <button class="btn sm pri">应用</button>
+                    <button class="btn sm">清除</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h3>规则集（可复用）</h3>
+                </div>
+                <div class="card-body">
+                  <div class="kv" style="margin-bottom:8px">
+                    <input class="input" style="width:100%" placeholder="保存当前规则为…" />
+                  </div>
+                  <button class="btn sm" style="margin-bottom:10px">💾 保存为规则集</button>
+                  <div class="kv">
+                    <span class="field" style="flex:1">套用规则集：<b>反爬-标准</b> <span class="cv">▼</span></span>
+                  </div>
+                  <div style="display:flex;gap:8px">
+                    <button class="btn sm pri">套用</button>
+                    <button class="btn sm danger">删除</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section class="notes">
+    <h3>设计说明 <span class="tagx">network-hooks</span></h3>
+    <p class="lead">网络拦截汇聚「协议级改写（方案 B）」与「引擎级注入（方案 A）」两类能力，本稿用双栏把规则与注入脚本分置，并补齐故障注入与弱网控制。</p>
+    <ol>
+      <li><b>布局结构：</b>顶部环境选择条（可搜索 Select + 刷新 + 引擎状态）；主区 <span class="code">.cols2</span>（1.5fr / 1fr）左卡为协议级规则，右栏纵向叠放「引擎级脚本 / 弱网注入 / 规则集」三卡。</li>
+      <li><b>关键组件 — 规则行：</b>每行 = 方法小标签（<span class="code">.method</span> GET 绿/POST 蓝/PUT 黄/DEL 红）+ 等宽 URL（<span class="code">.u</span>）+ 能力标签 + 规则 id（<span class="code">#r1</span>）+ hover 编辑/删除，信息密度高但不换行。</li>
+      <li><b>能力标签配色：</b>Block 红 <span class="code">.badge.err</span>、Mock 蓝 <span class="code">.badge.info</span>、请求改写/替换 body 主色、响应改写蓝、故障注入（延迟+失败率）黄 <span class="code">.badge.warn</span>，一眼区分拦截行为类型。</li>
+      <li><b>引擎级脚本卡：</b>列表展示 <span class="code">#index · 字符数 · 已注入</span> 状态，附 <span class="code">.pre</span> 代码块预览与删除；底部 JS <span class="code">textarea</span> + 主色「注入到 {环境名}」按钮，脚本即写即注入。</li>
+      <li><b>弱网注入卡：</b>黄色「生效中」徽标提示当前有弱网策略；延迟/下载/上传三输入 + 「离线（完全断网）」开关（<span class="code">.switch</span> 红色态），提供应用/清除，用于验证前端容错。</li>
+      <li><b>规则集卡：</b>支持把当前规则「保存为规则集」复用，并通过 Select 套用/删除，避免重复配置，跨环境一键迁移拦截策略。</li>
+      <li><b>新建/编辑网络规则大表单：</b>弹 <span class="code">.modal</span>，含 URL 匹配、方法过滤、拦截行为（Block/Mock/改写）、请求改写区、响应改写区、故障注入区（延迟/失败率/错误类型），覆盖方案 B 全部能力。</li>
+      <li><b>交互与反馈：</b>「清空」为红色危险操作需确认；规则保存后即时出现在左卡并计入「N 条」徽标；注入脚本后列表追加条目并更新「已注入」状态。</li>
+      <li><b>状态与边界：</b>无规则时左卡显示 <span class="code">.empty</span>（「还没有拦截规则，点击新建」）；弱网离线开关打开时整卡变红边框警示；脚本注入失败显示 <span class="code">.badge.err</span> 并提示语法错误行号。</li>
+      <li><b>本稿改进点：</b>将原本分散的「拦截规则 / 脚本注入 / 弱网」三块合并为同页双栏，复用同一环境上下文，省去页面间跳转，并把故障注入作为一等公民显式呈现。</li>
+    </ol>
+  </section>
+</div>
+</body>
+</html>
