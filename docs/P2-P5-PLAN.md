@@ -1,9 +1,20 @@
 # P2-P5-PLAN — Connection 领域模型 / 解析器注册表 / 聚合下沉 / 可观测性
 
-> 状态：**已拍板，按批实施**（2026-09-17）
+> 状态：**已全部落地**（2026-09-17，B1-B5 五批全部提交，提交号见文末）。
 > 前置：P0（存储+索引）与 P1（CDP 连接层 + seq 游标）已落地。
 > 硬约束：现有字段只增不改；REST 路由、Tauri 命令名、MCP 工具名不变（只新增）；
 > 每批独立可编译 + 过四项验证（cargo check --all-targets / coherence / tsc / vitest）。
+
+## 落地记录（2026-09-17，与计划的差异见 §7）
+
+| 批 | 提交 | 内容 |
+|---|---|---|
+| B1 | `82e077c` | `ws_id` 贯通：`PacketRecord`/`PacketSummary` 增 `ws_id`，`PacketFramesPanel` 优先按连接精确归属 |
+| B2 | `f5335f3` | 重定向链：每跳一条记录（`{key}#r{n}` + `redirect_of` 回链），HAR 加 `_redirectOf`；顺手修 `har_timings` 两个存量 bug |
+| B3 | `acb7c97` | 解码器注册表 `packet_decode.rs`（sse/json/msgpack/grpc/base64-text），REST `/:pid/decoded` + Tauri `packet_decode` + MCP `decode_packet`；WS text 分片重组（`FrameStore::append_continuation`） |
+| B4 | `1fab490` | 聚合下沉 `packet_capture::aggregate`（host/method/type/status 四维），REST `?by=` + Tauri `packet_aggregate` + MCP `aggregate_packets` + CLI `aggregate` |
+| B5 | `8d9209d` | 可观测性：store `inserted()` 计数 + per-profile `PACKET_STATS`（bus_dropped/sink_errors）+ `status_json.stats` 段（含 CDP ConnStats 快照）+ 前端状态条红色告示 |
+| 收尾 | 本提交 | 文档 |
 
 ## 现状取证（写方案前逐点核实过）
 
@@ -84,3 +95,14 @@
 2. HAR 的 WS 帧导出**不在本批**（HAR 1.2 无标准字段，Chrome 的 `_webSocketMessages` 是私有扩展）→ 留给归档格式（已有 frames JSONL）。
 3. 前端分组树**不吃后端聚合**（需要组内明细 + 只看已加载页），后端聚合面向 CLI/MCP。
 4. `rmp` 是本轮唯一新增依赖。
+
+## §7 实施时发现的计划偏差（全部已按实际语义落地）
+
+1. **msgpack 用 `rmpv` 而不是 `rmp`**：`rmp` 0.8 只有底层编解码原语，带类型的 `Value` 枚举和 `read_value` 在伴生 crate `rmpv` 里。`rmpv::decode::read_value` + 剩余字节检查给出"全量消费单一值"的严格语义 —— 这是 sse→json→msgpack→grpc 兜底链不被误吞的关键。
+2. **B2 顺手修了 `har_timings` 两个存量 bug**：(a) `wait` 找 `receiveHeadersStart`，但 CDP `ResourceTiming` 只有 `receiveHeadersEnd` → wait 恒为 -1；(b) `ms()` 把 CDP 毫秒字段再 ×1000 → 所有阶段被放大 1000 倍。存量测试从未断言过 timings，所以一直没暴露。
+3. **`bus_dropped` 计数挂在 websocket 接收端**（`api.rs` 泵的 `RecvError::Lagged(n)` 分支），不是计划里写的"push_record 的 bus send 返回 Lagged" —— tokio broadcast 的发送端 `send` 只在无接收者时报错（不算丢），Lagged 是接收端语义。没有消费者的 profile 恒为 0。
+4. **store 计数器用普通 `u64`**（与既有 `evicted` 字段一致，访问都在 STATE 锁内），不是计划里的 AtomicU64；只有跨锁的 `PACKET_STATS`（bus_dropped/sink_errors）才是 atomic。
+5. **`avg_ms` 的分母是有 duration 的记录数**（`timed`），error/未完成记录不稀释平均值 —— 计划没写这个口径，实施时定下的。
+6. **sink 失败保留"下次 append 重开句柄"的恢复行为**，只加计数，不改成 fail-fast —— 落盘是尽力而为的日志，主存储在内存，fail-fast 反而伤采集。
+7. **B5 的 `stats.cdp`** 通过 `WorkerHandle.cdp_stats`（`Arc<Mutex<Option<Arc<ConnStats>>>>`）共享 worker 独占连接的计数器，重连时覆盖 —— 计划只说"worker 的 ConnStats 快照"，机制是实施时定的。
+8. **WS 分片重组的落盘口径**：persist 行保持分片原样（事件日志），重组只是内存读时语义；归档装载回的分片也不再拼 —— `push_frame` 只在实时路径做重组（`FrameStore::insert` 本身不做，否则 `replace_all` 装载归档时会误拼）。
