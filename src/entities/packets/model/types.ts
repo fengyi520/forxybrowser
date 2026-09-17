@@ -118,3 +118,43 @@ export type PacketAnalysisResult = {
 
 /** Partial config patch accepted by packet_configure / capture endpoint. */
 export type PacketCapturePatch = Partial<PacketCaptureConfig>;
+
+/** 全量聚合的分桶维度（Rust packet_capture::aggregate 接受的 by）。 */
+export type PacketAggregateBy = "host" | "method" | "type" | "status";
+
+/** 一个聚合桶。`avg_ms` 的分母是「有 duration 的记录数」，不是桶内全部条数。 */
+export type PacketAggregateBucket = {
+  key: string;
+  count: number;
+  /** CDP 层面的网络失败（net::ERR_*），即 Rust 侧的 `error` 非空。 */
+  errors: number;
+  /** 界面上那个「N 个错误」 = `error` 非空 **或** status >= 400，与列表页口径一致。 */
+  problems: number;
+  bytes: number;
+  total_ms: number;
+  avg_ms: number;
+  max_ms: number;
+};
+
+/** 不分桶的全量合计 —— 会话条用它，跟列表页「当前已加载一页」的 stats 不同源。 */
+export type PacketAggregateTotals = {
+  count: number;
+  errors: number;
+  problems: number;
+  bytes: number;
+  total_ms: number;
+  avg_ms: number;
+  max_ms: number;
+  /** 有 duration 的记录数（avg_ms 的分母）。 */
+  timed: number;
+};
+
+export type PacketAggregateResult = {
+  profile_id: string;
+  by: PacketAggregateBy;
+  /** = sum(buckets.count)，与 totals.count 相同。 */
+  total: number;
+  bucket_count: number;
+  totals: PacketAggregateTotals;
+  buckets: PacketAggregateBucket[];
+};
