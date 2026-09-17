@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
-import { DownloadIcon } from "../../shared/icons";
+import { ChevronDownIcon, CopyIcon, DownloadIcon } from "../../shared/icons";
+import { toast } from "../../shared/lib/toast";
 import type { PacketRecord } from "../../entities/packets";
 import { packetDecode, type PacketDecodeResult } from "../../entities/packets";
 import { fmtBytes, fmtMs, fmtTime, headersText, methodColor, prettyBody, statusColor, typeColor } from "./format";
@@ -59,6 +60,29 @@ const DECODER_LABELS: Record<string, string> = {
   "base64-text": "文本",
 };
 
+/// 剪贴板。WebView 里 `navigator.clipboard` 在非安全上下文下可能是 undefined，
+/// 所以带一层降级；失败就明确报错，不要静默吞掉（用户会以为复制成功了）。
+async function copyText(text: string): Promise<void> {
+  if (!text) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.top = "-1000px";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    toast.ok(`已复制 ${text.length} 字符`);
+  } catch (e) {
+    toast.err(`复制失败: ${String(e)}`);
+  }
+}
+
 /** P3：响应体的本地结构化解码。点击才解码（不是每条记录都值得跑），纯本地
  *  不联网；解码器选择与字段映射都在 Rust 侧（packet_decode），这里只渲染。 */
 function DecodeBlock({ profileId, packetId }: { profileId: string; packetId: string }) {
@@ -89,11 +113,23 @@ function DecodeBlock({ profileId, packetId }: { profileId: string; packetId: str
     <div>
       <div className="flex items-center justify-between gap-3">
         <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">结构化解析</div>
-        {result?.decoder && (
-          <span className="rounded-[4px] bg-primary-alpha-10 px-1.5 py-px text-[10.5px] font-medium text-primary-base ring-1 ring-inset ring-primary-alpha-24">
-            {DECODER_LABELS[result.decoder] ?? result.decoder}
-          </span>
-        )}
+        <div className="flex items-center gap-1.5">
+          {result?.decoder && (
+            <span className="rounded-[4px] bg-primary-alpha-10 px-1.5 py-px text-[10.5px] font-medium text-primary-base ring-1 ring-inset ring-primary-alpha-24">
+              {DECODER_LABELS[result.decoder] ?? result.decoder}
+            </span>
+          )}
+          {text && (
+            <button
+              type="button"
+              onClick={() => void copyText(text)}
+              title="复制解析结果"
+              className="grid size-5 cursor-pointer place-items-center rounded-lg border-0 bg-transparent text-text-sub-600 transition-colors hover:bg-bg-weak-50"
+            >
+              <CopyIcon className="size-3.5" />
+            </button>
+          )}
+        </div>
       </div>
       {result ? (
         result.decoded ? (
@@ -165,6 +201,106 @@ function TimingPanel({ record }: { record: PacketRecord }) {
   );
 }
 
+/// 响应体的三种看法，刻意分开而不是自动猜：
+///   原始   —— 服务端回来的字节，一字不改（排查编码/签名问题时唯一可信的）
+///   美化   —— JSON 缩进（不是 JSON 就原样显示，并说明「没变」）
+///   结构化 —— 走 Rust 的 packet_decode（SSE 事件 / MessagePack / gRPC 帧…）
+type BodyMode = "raw" | "pretty" | "decoded";
+
+const BODY_MODES: { id: BodyMode; label: string; hint: string }[] = [
+  { id: "raw", label: "原始", hint: "服务端返回的原文，不做任何加工" },
+  { id: "pretty", label: "美化", hint: "JSON 按缩进展开；不是 JSON 就原样显示" },
+  { id: "decoded", label: "结构化", hint: "本地解码成结构化形式（SSE / MessagePack / gRPC…），数据不出机器" },
+];
+
+function ResponseBody({ profileId, record }: { profileId: string; record: PacketRecord }) {
+  const [mode, setMode] = useState<BodyMode>("pretty");
+
+  const raw = record.body_text ?? "";
+  const b64 = record.response_body_b64 ?? "";
+  const hasText = raw.length > 0;
+  const pretty = hasText ? prettyBody(raw, record.mime_type) : "";
+  const shown = mode === "raw" ? raw : pretty;
+  const unchanged = hasText && pretty === raw;
+  const active = BODY_MODES.find((m) => m.id === mode) ?? BODY_MODES[0];
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">Response body</div>
+        <div className="flex shrink-0 items-center gap-1 rounded-lg bg-bg-weak-50 p-0.5">
+          {BODY_MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => setMode(m.id)}
+              title={m.hint}
+              className={`shrink-0 cursor-pointer rounded-[6px] border-0 px-1.5 py-0.5 text-[10.5px] transition-colors ${
+                mode === m.id
+                  ? "bg-bg-white-0 text-text-strong-950 shadow-xs"
+                  : "bg-transparent text-text-soft-400 hover:text-text-sub-600"
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+        {record.body_truncated && (
+          <span className="rounded-[4px] bg-warning-alpha-10 px-1.5 py-px text-[10.5px] text-warning-base ring-1 ring-inset ring-warning-alpha-24">
+            已截断
+          </span>
+        )}
+        <span className="flex-1" />
+        {(hasText || b64) && mode !== "decoded" && (
+          <button
+            type="button"
+            onClick={() => void copyText(shown)}
+            title="复制当前显示的内容"
+            className="grid size-5 cursor-pointer place-items-center rounded-lg border-0 bg-transparent text-text-sub-600 transition-colors hover:bg-bg-weak-50"
+          >
+            <CopyIcon className="size-3.5" />
+          </button>
+        )}
+      </div>
+
+      {mode === "decoded" ? (
+        <DecodeBlock profileId={profileId} packetId={record.id} />
+      ) : hasText ? (
+        <>
+          <pre className="m-0 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
+            {shown}
+          </pre>
+          {mode === "pretty" && unchanged && (
+            <p className="m-0 text-[10.5px] text-text-soft-400">
+              内容不是 JSON（MIME {record.mime_type ?? "未知"}），「美化」视图与「原始」一致。
+            </p>
+          )}
+          {mode === "raw" && shown !== pretty && (
+            <p className="m-0 text-[10.5px] text-text-soft-400">
+              这是未格式化的原文（{fmtBytes(raw.length)}）。切「美化」可看 JSON 缩进。
+            </p>
+          )}
+        </>
+      ) : b64 ? (
+        <>
+          <pre className="m-0 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
+            {b64}
+          </pre>
+          <p className="m-0 text-[10.5px] text-text-soft-400">
+            二进制响应体，存的是 base64（{fmtBytes(b64.length)}）。切「结构化」看能否解出格式。
+          </p>
+        </>
+      ) : (
+        <p className="m-0 rounded-lg bg-bg-weak-50 p-2.5 text-paragraph-xs text-text-soft-400">
+          未抓取响应体（body 开关关闭，或该请求无响应体）。
+        </p>
+      )}
+
+      <p className="m-0 text-[10.5px] text-text-soft-400">当前视图：{active.hint}</p>
+    </div>
+  );
+}
+
 export type PacketDetailPanelProps = {
   profileId: string;
   record: PacketRecord | null;
@@ -175,6 +311,10 @@ export type PacketDetailPanelProps = {
   savingTemplate: boolean;
   onCompose: () => void;
   aiSlot: React.ReactNode;
+  /// 在当前**已加载**的列表里前后翻。只覆盖内存里那一页，不跨页取 ——
+  /// 跨页翻会触发一次网络查询，看起来像卡住。
+  onPrev?: () => void;
+  onNext?: () => void;
 };
 
 /// Right-hand (or bottom, in the floating window) detail pane. Kept as a
@@ -190,6 +330,8 @@ export function PacketDetailPanel({
   savingTemplate,
   onCompose,
   aiSlot,
+  onPrev,
+  onNext,
 }: PacketDetailPanelProps) {
   if (!record) {
     return (
@@ -218,6 +360,26 @@ export function PacketDetailPanel({
               {t.label}
             </button>
           ))}
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            disabled={!onPrev}
+            onClick={() => onPrev?.()}
+            title="上一条（↑ / K）"
+            className="grid size-6 cursor-pointer place-items-center rounded-lg border-0 bg-transparent text-text-sub-600 transition-colors hover:bg-bg-weak-50 disabled:cursor-not-allowed disabled:opacity-30"
+          >
+            <ChevronDownIcon className="size-3.5 rotate-180" />
+          </button>
+          <button
+            type="button"
+            disabled={!onNext}
+            onClick={() => onNext?.()}
+            title="下一条（↓ / J）"
+            className="grid size-6 cursor-pointer place-items-center rounded-lg border-0 bg-transparent text-text-sub-600 transition-colors hover:bg-bg-weak-50 disabled:cursor-not-allowed disabled:opacity-30"
+          >
+            <ChevronDownIcon className="size-3.5" />
+          </button>
         </div>
         <button
           onClick={onClose}
@@ -316,30 +478,7 @@ export function PacketDetailPanel({
         {tab === "response" && (
           <div className="flex flex-col gap-3">
             <Block label="Response headers" text={headersText(record.response_headers)} empty="没有响应头。" />
-            <div>
-              <div className="flex items-center justify-between gap-3">
-                <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">Response body</div>
-                {record.body_truncated && (
-                  <span className="rounded-[4px] bg-warning-alpha-10 px-1.5 py-px text-[10.5px] text-warning-base ring-1 ring-inset ring-warning-alpha-24">
-                    已截断
-                  </span>
-                )}
-              </div>
-              {record.body_text ? (
-                <pre className="m-0 mt-1 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
-                  {prettyBody(record.body_text, record.mime_type)}
-                </pre>
-              ) : record.response_body_b64 ? (
-                <pre className="m-0 mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
-                  {record.response_body_b64}
-                </pre>
-              ) : (
-                <p className="m-0 mt-1 rounded-lg bg-bg-weak-50 p-2.5 text-paragraph-xs text-text-soft-400">
-                  未抓取响应体（body 开关关闭，或该请求无响应体）。
-                </p>
-              )}
-            </div>
-            <DecodeBlock profileId={profileId} packetId={record.id} />
+            <ResponseBody profileId={profileId} record={record} />
           </div>
         )}
 

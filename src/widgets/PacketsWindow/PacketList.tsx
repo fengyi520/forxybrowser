@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import type { PacketSummary } from "../../entities/packets";
-import { fmtBytes, fmtMs, methodColor, statusColor, typeBarColor, typeColor } from "./format";
+import { fmtBytes, fmtMs, hostOf, methodColor, statusColor, typeBarColor, typeColor } from "./format";
 
 const ROW_H = 32;
 
-/// Column template shared by the header row and every data row, so the two
-/// always line up. The URL column is the flexible one.
-const COLS = "grid grid-cols-[44px_34px_42px_minmax(0,1fr)_92px_56px_60px] items-center gap-2.5 px-4";
+/// 列模板在 `src/app/styles/app.css` 的 `.pkt-cols` 里（表头与数据行共用一份，
+/// 窄屏时由媒体查询砍掉「域」列，这里不能写死 grid-cols，否则两边对不上）。
+const COLS = "pkt-cols";
 
 function WaterfallBar({
   start,
@@ -91,6 +91,7 @@ export function PacketList({
         <span>方法</span>
         <span>状态</span>
         <span>类型</span>
+        <span className="head-host">域</span>
         <span>URL</span>
         <span className={showWaterfall ? "" : "invisible"}>瀑布</span>
         <span className="text-right">大小</span>
@@ -128,6 +129,9 @@ export function PacketList({
                   className={`truncate rounded-[4px] px-1 py-px text-center text-[10.5px] font-medium ring-1 ring-inset ${typeColor(p.type)}`}
                 >
                   {p.type.slice(0, 3)}
+                </span>
+                <span className="cell-host truncate text-[11px] text-text-sub-600" title={hostOf(p.url)}>
+                  {hostOf(p.url)}
                 </span>
                 <span className="truncate font-mono text-[11px] text-text-strong-950" title={p.url}>
                   {p.url}

@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Button, DialogModal, Input, Select, Switch } from "@proxyshard/shardx-ui-kit";
-import { DeleteIcon, DownloadIcon, RefreshIcon } from "../../shared/icons";
+import { Alert, Button, DialogModal, Select, Switch } from "@proxyshard/shardx-ui-kit";
+import { DeleteIcon, DownloadIcon } from "../../shared/icons";
 import { toast } from "../../shared/lib/toast";
-import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { openPath } from "@tauri-apps/plugin-opener";
 import { profileList } from "../../entities/profile/model/api";
 import {
+  breakpointContinueAll,
+  breakpointGet,
+  packetAggregate,
   packetClear,
   packetConfigure,
-  packetExportHarToFile,
   packetGet,
   packetList,
   packetStatus,
   packetTargets,
+  type PacketAggregateBy,
+  type PacketAggregateResult,
 } from "../../entities/packets";
 import { replayImportFromPacket } from "../../entities/replays";
 import { connectPacketStream, STREAM_KEEP, type PacketStreamStatus } from "../../entities/packets/model/stream";
@@ -22,29 +24,22 @@ import { PacketList } from "./PacketList";
 import { PacketDetailPanel, type DetailTab } from "./PacketDetailPanel";
 import { PacketAiPanel } from "./PacketAiPanel";
 import { PacketComposer } from "./PacketComposer";
-import { ArchiveDialog, BreakpointsDialog } from "./PacketConsoleDialogs";
+import { ArchiveDialog } from "./PacketConsoleDialogs";
+import { PacketBreakpointsScreen } from "./PacketBreakpointsScreen";
+import { PacketExportScreen } from "./PacketExportScreen";
 import { PacketGroupedList, PacketTimeline } from "./PacketViews";
+import { PacketStatsDrawer } from "./PacketStatsDrawer";
+import {
+  CaptureEmptyState,
+  FilterBar,
+  FilterPausedBar,
+  HoldBanner,
+  SessionBar,
+  type PacketViewMode,
+  type StatusKind,
+} from "./PacketsToolbar";
 import { fmtBytes, fmtMs } from "./format";
 import { parseSearch } from "./search";
-import { FolderIcon, PauseIcon } from "../../shared/icons";
-
-type StatusKind = "all" | "success" | "redirect" | "error";
-
-const STATUS_CHIPS: { id: StatusKind; label: string }[] = [
-  { id: "all", label: "全部" },
-  { id: "success", label: "成功" },
-  { id: "redirect", label: "重定向" },
-  { id: "error", label: "错误" },
-];
-
-const METHOD_OPTIONS = ["", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].map((m) => ({
-  label: m === "" ? "全部方法" : m,
-  value: m,
-}));
-
-const TYPE_OPTIONS = ["", "Document", "XHR", "Fetch", "Script", "Stylesheet", "Image", "Media", "WebSocket"].map(
-  (t) => ({ label: t === "" ? "全部类型" : t, value: t }),
-);
 
 const BUFFER_OPTIONS = [
   { label: "不限制", value: "0" },
@@ -66,6 +61,10 @@ const KIND_STATUS: Record<StatusKind, string | undefined> = {
   error: "error",
 };
 
+/// 全量聚合的刷新节奏。列表有实时流推送，聚合没有 —— 缓冲区可能很大，逐秒
+/// 全扫不值当；5 秒足够让「全量统计」跟上，也不会把 UI 拖住。
+const AGG_INTERVAL_MS = 5000;
+
 // ---- the console itself ----
 //
 // Lives in `widgets` rather than `pages` because it has two hosts: the Packets
@@ -73,10 +72,9 @@ const KIND_STATUS: Record<StatusKind, string | undefined> = {
 // render this one component, so there is a single implementation to keep
 // working — the page is a shell around it.
 //
-// Layout: toolbar / list + docked detail / status bar. The old version put
-// every capture toggle in one strip and opened details in a modal; the toggles
-// moved into the settings dialog and details became a docked pane so several
-// packets can be read in a row.
+// Layout: 会话条 / 检索条 / 待决断点提示 / 列表 + 详情(或统计抽屉) / 本页状态条。
+// 旧版把 12 个控件平铺在一行，最常按的「开始抓包」反而藏在设置弹窗里；现在
+// 按「采不采、看哪些」两层拆开，两个数字口径（全量 / 本页）也各自标明。
 
 /// `embedded` renders the console as the whole content of a floating window:
 /// no page heading (the OS window title already says what it is) and the detail
@@ -101,10 +99,13 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [showSettings, setShowSettings] = useState(false);
   const [composing, setComposing] = useState(false);
-  const [showBreakpoints, setShowBreakpoints] = useState(false);
   const [showArchive, setShowArchive] = useState(false);
+  /// 断点与导出各占一整屏（`console` = 原来的列表 + 详情）。它们要做的事
+  /// 塞不进弹窗：断点要同时管规则表 + 待决队列 + 试匹配，导出要摆三种范围
+  /// 和四个开关 —— 硬塞的结果就是以前那个「一个开关 + 一个 URL 框」的版本。
+  const [screen, setScreen] = useState<"console" | "breakpoints" | "export">("console");
   /// List is the default; group/timeline are read-only views over the same rows.
-  const [viewMode, setViewMode] = useState<"list" | "group" | "timeline">("list");
+  const [viewMode, setViewMode] = useState<PacketViewMode>("list");
   const [streamStatus, setStreamStatus] = useState<PacketStreamStatus>("off");
   /// 分页（P1-γ）：首屏一页，更早的用游标翻。`olderCursor` 就是"当前加载窗口
   /// 最旧那条的 seq"，`olderStale` = 那条已经被后端内存预算逐出。
@@ -112,9 +113,30 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   const [olderCursor, setOlderCursor] = useState<number | null>(null);
   const [olderStale, setOlderStale] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+
+  /// 全量聚合（P4 后端早就有，前端此前没接）。会话条的「全量」数字和统计抽屉
+  /// 共用这一份结果；`totals` 与分桶维度无关，所以切维度不会让会话条跳数。
+  const [agg, setAgg] = useState<PacketAggregateResult | null>(null);
+  const [aggBy, setAggBy] = useState<PacketAggregateBy>("host");
+  const [aggBusy, setAggBusy] = useState(false);
+  const [aggError, setAggError] = useState("");
+  const [statsOpen, setStatsOpen] = useState(false);
+
+  /// 被断点拦下的请求数。常驻轮询：断点拦住的是**页面本身**的请求，页面会一直
+  /// 转圈，用户必须马上知道 —— 旧版要先点开弹窗才看得见。
+  const [holdCount, setHoldCount] = useState(0);
+  const [releasingAll, setReleasingAll] = useState(false);
+
   const timerRef = useRef<number | null>(null);
 
+  /// 详情面板宽度。左边界 280 是「URL 不被折成三行」的下限，右边界 720 是
+  /// 「列表还看得见」的上限；双击分隔条复位。浮窗里详情是横向铺满的，不参与。
+  const [detailWidth, setDetailWidth] = useState(360);
+  const dragRef = useRef<{ startX: number; startW: number } | null>(null);
+
   const cfg = status?.config ?? null;
+  const captureOn = cfg?.enabled ?? false;
+  const workerAlive = status?.worker_alive ?? false;
 
   // Search box → structured server-side query. Any active condition pauses
   // live WS appends: a pushed packet cannot be re-checked against server-side
@@ -122,6 +144,10 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   const parsed = useMemo(() => parseSearch(query), [query]);
   const parsedRef = useRef(parsed);
   parsedRef.current = parsed;
+
+  /// 「实时追加已暂停」是两层的：搜索框里的结构化条件，和下面三个下拉/胶囊。
+  const filtering = parsed.active || statusKind !== "all" || !!methodFilter || !!typeFilter;
+
   const activeQueryRef = useRef<PacketQuery>({});
   // Composed query: search box + status chip + method/type selects, all
   // evaluated server-side by list_query.
@@ -164,6 +190,32 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     }
   }, []);
 
+  /// 全量聚合。`by` 只影响分桶，`totals` 与维度无关 —— 会话条和抽屉吃同一份。
+  const loadAgg = useCallback(async (pid: string, by: PacketAggregateBy) => {
+    setAggBusy(true);
+    try {
+      const r = await packetAggregate(pid, by);
+      setAgg(r);
+      setAggError("");
+      return r;
+    } catch (e) {
+      setAggError(String(e));
+      return null;
+    } finally {
+      setAggBusy(false);
+    }
+  }, []);
+
+  const refreshHolds = useCallback(async (pid: string) => {
+    try {
+      const r = await breakpointGet(pid);
+      setHoldCount(r.count ?? 0);
+    } catch {
+      // 断点命令不可用（旧后端）—— 当作没有待决请求，不影响抓包本身。
+      setHoldCount(0);
+    }
+  }, []);
+
   /// 「加载更早」：拿当前窗口最旧那条的 seq 当游标，只取下一页。
   const loadOlder = useCallback(async () => {
     if (!profileId || olderCursor == null || loadingOlder) return;
@@ -192,8 +244,10 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     async (pid: string) => {
       const s = await refreshStatus(pid);
       if (s?.config.enabled) await refreshList(pid, activeQueryRef.current);
+      await loadAgg(pid, aggBy);
+      void refreshHolds(pid);
     },
-    [refreshStatus, refreshList],
+    [refreshStatus, refreshList, loadAgg, aggBy, refreshHolds],
   );
 
   // initial profile list + capture targets. Capture targets add API-created
@@ -221,6 +275,16 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     })();
   }, [refreshStatus]);
 
+  // 环境变化：列表 + 全量聚合都重新取一次。
+  useEffect(() => {
+    if (!profileId) {
+      setAgg(null);
+      setHoldCount(0);
+      return;
+    }
+    void loadAgg(profileId, aggBy);
+  }, [profileId, aggBy, loadAgg]);
+
   // auto-refresh interval
   useEffect(() => {
     if (timerRef.current != null) {
@@ -239,6 +303,24 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       timerRef.current = null;
     };
   }, [autoRefresh, profileId, refreshAll, streamStatus]);
+
+  // 全量聚合自己的节奏（列表有实时流，聚合没有）。只在采集中跑：停采之后
+  // 缓冲区不会变，再扫就是纯浪费。
+  useEffect(() => {
+    if (!profileId || !captureOn) return;
+    const t = window.setInterval(() => {
+      void loadAgg(profileId, aggBy);
+    }, AGG_INTERVAL_MS);
+    return () => window.clearInterval(t);
+  }, [profileId, captureOn, aggBy, loadAgg]);
+
+  // 待决断点轮询（2s）。断点拦停的是页面请求，必须尽快暴露出来。
+  useEffect(() => {
+    if (!profileId) return;
+    void refreshHolds(profileId);
+    const t = window.setInterval(() => void refreshHolds(profileId), 2000);
+    return () => window.clearInterval(t);
+  }, [profileId, refreshHolds]);
 
   // Live capture stream: one websocket per selected profile, appending new
   // packets as they finish instead of re-listing every 3 seconds.
@@ -283,6 +365,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   }, [profileId]);
 
   // Re-run the server-side query (debounced) whenever search or filters change.
+  // 存在筛选条件时实时流不再追加（见上面的 onPacket），列表完全由这里驱动。
   useEffect(() => {
     if (!profileId) return;
     const t = window.setTimeout(() => {
@@ -291,7 +374,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     return () => window.clearTimeout(t);
   }, [profileId, activeQuery, refreshList]);
 
-  // ---- derived: waterfall window and stats over the server-filtered list ----
+  // ---- derived: waterfall window and stats over the loaded page ----
 
   const filtered = packets;
 
@@ -309,7 +392,9 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     return { start: min, span: Math.max(max - min, 1) };
   }, [filtered]);
 
-  const stats = useMemo(() => {
+  /// **本页口径** —— 只算当前已加载的这一页/这几页。会话条上那组数字是全量
+  /// 口径（aggregate.totals），两处刻意不同源，各自在界面上标着。
+  const pageStats = useMemo(() => {
     let errors = 0;
     let bytes = 0;
     let durations = 0;
@@ -358,6 +443,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       setPackets([]);
       setSelected(null);
       setError("");
+      void loadAgg(profileId, aggBy);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -365,47 +451,78 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     }
   };
 
-  const exportHar = async () => {
-    if (!profileId) return;
-    setBusy(true);
-    try {
-      const stamp = new Date()
-        .toISOString()
-        .replace(/[-:T]/g, "")
-        .replace(/\.\d{3}/, "")
-        .replace("Z", "");
-      // Native save dialog + Rust-side write: blob anchor downloads are
-      // silently dropped by the Tauri WebView, so the old browser-style
-      // export never produced a file.
-      const path = await saveDialog({
-        defaultPath: `packets-${profileId}-${stamp}.har`,
-        filters: [{ name: "HAR 1.2", extensions: ["har"] }],
-      });
-      if (typeof path !== "string") return; // cancelled
-      const bytes = await packetExportHarToFile(profileId, path);
-      toast.ok(`已导出 ${stats.total} 条请求（HAR 1.2，${bytes} 字节）`);
-      setError("");
-      const dir = path.replace(/[/\\][^/\\]*$/, "");
+  const openDetail = useCallback(
+    async (id: string) => {
+      if (!profileId) return;
+      setDetailTab("overview");
       try {
-        await openPath(dir);
-      } catch {}
-    } catch (e) {
-      toast.err(`导出失败: ${String(e)}`);
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+        const rec = await packetGet(profileId, id);
+        setSelected(rec);
+        setError("");
+      } catch (e) {
+        setError(String(e));
+      }
+    },
+    [profileId],
+  );
 
-  const openDetail = async (id: string) => {
-    if (!profileId) return;
-    setDetailTab("overview");
+  /// 详情面板里的上/下一条。只在当前**已加载**的这几页里走：跨页取会发一次
+  /// 网络查询，按着方向键连点时看起来像卡死。列表是新→旧，所以 index-1 是
+  /// 「视觉上更靠上」的那条 = 更新的。
+  const selectedIndex = useMemo(
+    () => (selected ? packets.findIndex((p) => p.id === selected.id) : -1),
+    [packets, selected],
+  );
+
+  const goRelative = useCallback(
+    (delta: number) => {
+      if (selectedIndex < 0) return;
+      const next = packets[selectedIndex + delta];
+      if (!next) return;
+      void openDetail(next.id);
+    },
+    [packets, selectedIndex, openDetail],
+  );
+
+  // 键盘导航：↑/↓（或 K/J）翻记录，Esc 收起详情。在输入框里打字时不抢键 ——
+  // 搜索框就在上面一行，抢了会直接毁掉输入。
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      const tag = t?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || t?.isContentEditable) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "ArrowUp" || e.key === "k" || e.key === "K") {
+        e.preventDefault();
+        goRelative(-1);
+      } else if (e.key === "ArrowDown" || e.key === "j" || e.key === "J") {
+        e.preventDefault();
+        goRelative(1);
+      } else if (e.key === "Escape") {
+        setSelected(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected, goRelative]);
+
+  // 详情面板拖宽
+  const splitterDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = { startX: e.clientX, startW: detailWidth };
+  };
+  const splitterMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    setDetailWidth(Math.min(720, Math.max(280, d.startW - (e.clientX - d.startX))));
+  };
+  const splitterUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    dragRef.current = null;
     try {
-      const rec = await packetGet(profileId, id);
-      setSelected(rec);
-      setError("");
-    } catch (e) {
-      setError(String(e));
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // 指针已经不在了（拖到窗口外松手）—— 忽略
     }
   };
 
@@ -430,150 +547,169 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     setDetailTab("ai");
   };
 
+  /// 统计抽屉里点某个桶 → 变成筛选条件。host/method/status 走搜索语法（服务端
+  /// 求值），type 走类型下拉（搜索语法里的 `type:` 其实映射到 mime，别混）。
+  const applyBucket = (dim: PacketAggregateBy, key: string) => {
+    if (dim === "status" && !/^(\d{3}|\dxx|error)$/i.test(key)) {
+      // "other" 桶 = 既没有状态码也没有失败原因，筛选语法表达不了它。
+      toast.err(`「${key}」这类记录没有状态码，筛选语法无法表达`);
+      return;
+    }
+    const token = dim === "host" ? `domain:${key}` : dim === "method" ? `method:${key}` : `status:${key}`;
+    if (dim === "type") {
+      setTypeFilter(key);
+    } else if (!query.split(/\s+/).includes(token)) {
+      setQuery((q) => (q.trim() ? `${q.trim()} ${token}` : token));
+    }
+    setStatsOpen(false);
+    if (dim === "type") {
+      toast.ok(`已筛选类型 ${key}`);
+    }
+  };
+
+  const resumeLive = () => {
+    setQuery("");
+    setStatusKind("all");
+    setMethodFilter("");
+    setTypeFilter("");
+    toast.ok("已清空筛选，恢复实时追加");
+  };
+
+  const releaseAllHolds = async () => {
+    if (!profileId) return;
+    setReleasingAll(true);
+    try {
+      const r = await breakpointContinueAll(profileId);
+      toast.ok(`已放行 ${r.released} 个请求`);
+      await refreshHolds(profileId);
+    } catch (e) {
+      toast.err(`放行失败: ${String(e)}`);
+    } finally {
+      setReleasingAll(false);
+    }
+  };
+
   const showDetail = !embedded || selected != null;
-  const filteredOut = packets.length - filtered.length;
+  const health = {
+    evicted: status?.stats?.store?.evicted ?? 0,
+    dropped: status?.stats?.bus_dropped ?? 0,
+    sinkErrors: status?.stats?.sink_errors ?? 0,
+  };
+
+  // ---- 断点 / 导出各占一整屏（P-C2） ----
+  //
+  // 两者都是"把控制台内容区换掉"而不是弹出层：断点要并排摆规则表 + 待决队列 +
+  // 试匹配，导出要摆三种范围 × 四个开关 × 格式，弹窗装不下。控制台本身的 hooks
+  // 照常运行（采集流不断），只是这一屏不渲染。
+  if (screen === "breakpoints" && profileId) {
+    return (
+      <div className={embedded ? "flex min-h-0 flex-col gap-2.5 p-3" : undefined}>
+        <PacketBreakpointsScreen
+          profileId={profileId}
+          onClose={() => {
+            setScreen("console");
+            // 屏里可能刚改了规则/放行了请求，回来重新对齐徽标与统计。
+            void refreshHolds(profileId);
+            void loadAgg(profileId, aggBy);
+          }}
+        />
+      </div>
+    );
+  }
+
+  if (screen === "export" && profileId) {
+    return (
+      <div className={embedded ? "flex min-h-0 flex-col gap-2.5 p-3" : undefined}>
+        <PacketExportScreen
+          profileId={profileId}
+          totals={agg?.totals ?? null}
+          pageCount={filtered.length}
+          query={activeQueryRef.current}
+          filtering={filtering}
+          selectedIds={selected ? [selected.id] : []}
+          onClose={() => setScreen("console")}
+        />
+      </div>
+    );
+  }
 
   return (
-    <div className={embedded ? "flex min-h-0 flex-col gap-3 p-3" : undefined}>
+    <div className={embedded ? "flex min-h-0 flex-col gap-2.5 p-3" : undefined}>
       {!embedded && (
         <div className="mb-3.5 flex items-end justify-between gap-4">
           <div>
-            <h2 className="m-0 text-title-h6 text-text-strong-950">抓包面板（只读 Network 域）</h2>
+            <h2 className="m-0 text-title-h6 text-text-strong-950">抓包控制台</h2>
             <p className="m-0 mt-1 text-paragraph-xs text-text-soft-400">
               只读采集环境的 HTTP 请求/响应，不暂停、不改写流量，与网络拦截规则完全共存。
-              抓包结果也可通过本地 API / MCP 消费。
+              需要拦停改包走「断点」，需要自动化改写走「网络拦截规则」，抓包结果也可通过本地 API / MCP 消费。
             </p>
           </div>
         </div>
       )}
 
-      {/* ---- toolbar ---- */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
-        <div className="w-52">
-          <Select
-            label="选择环境"
-            size="small"
-            isSearchable
-            searchPlaceholder="搜索环境名称…"
-            value={profileId}
-            onChange={(v) => {
-              setProfileId(v);
-              setSelected(null);
-              void refreshAll(v);
-            }}
-            placeholder="选择一个环境"
-            options={profiles}
-          />
-        </div>
-        <Input
-          inputSize="small"
-          wrapperClassName="min-w-48 flex-1"
-          placeholder="搜索：status:>=400 domain:x body:签名 或直接输入关键字"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        <div className="w-28">
-          <Select
-            size="small"
-            isSearchable={false}
-            value={methodFilter}
-            onChange={setMethodFilter}
-            options={METHOD_OPTIONS}
-          />
-        </div>
-        <div className="w-28">
-          <Select size="small" isSearchable={false} value={typeFilter} onChange={setTypeFilter} options={TYPE_OPTIONS} />
-        </div>
-        <div className="flex items-center gap-1 rounded-lg bg-bg-weak-50 p-0.5">
-          {STATUS_CHIPS.map((c) => (
-            <button
-              key={c.id}
-              onClick={() => setStatusKind(c.id)}
-              className={`shrink-0 rounded-[6px] border-0 px-2 py-1 text-label-xs transition-colors ${
-                statusKind === c.id
-                  ? "bg-bg-white-0 text-text-strong-950 shadow-xs"
-                  : "bg-transparent text-text-soft-400 hover:text-text-sub-600"
-              }`}
-            >
-              {c.label}
-            </button>
-          ))}
-        </div>
-        <Button variant="neutral" mode="stroke" size="small" onClick={() => setShowWaterfall((v) => !v)}>
-          {showWaterfall ? "隐藏瀑布" : "显示瀑布"}
-        </Button>
-        <Button
-          variant="neutral"
-          mode="ghost"
-          size="small"
-          leftIcon={<RefreshIcon className="size-4" />}
-          onClick={() => profileId && void refreshAll(profileId)}
-          disabled={!profileId}
-        >
-          刷新
-        </Button>
-        <span className="hidden h-5 w-px bg-stroke-soft-200 sm:block" />
-        <Button variant="neutral" mode="stroke" size="small" onClick={() => setShowSettings(true)}>
-          设置
-        </Button>
-        <Button
-          variant={showBreakpoints ? "primary" : "neutral"}
-          mode={showBreakpoints ? "filled" : "stroke"}
-          size="small"
-          leftIcon={<PauseIcon className="size-4" />}
-          disabled={!profileId}
-          onClick={() => setShowBreakpoints(true)}
-        >
-          断点
-        </Button>
-        <Button
-          variant="neutral"
-          mode="stroke"
-          size="small"
-          leftIcon={<FolderIcon className="size-4" />}
-          disabled={!profileId}
-          onClick={() => setShowArchive(true)}
-        >
-          导入 / 归档
-        </Button>
-        <div className="flex shrink-0 items-center overflow-hidden rounded-lg ring-1 ring-inset ring-stroke-soft-200">
-          {([["list", "列表"], ["group", "域名"], ["timeline", "时间轴"]] as const).map(([m, label]) => (
-            <button
-              key={m}
-              className={`cursor-pointer border-0 px-2.5 py-1.5 text-[11px] transition-colors ${
-                viewMode === m
-                  ? "bg-primary-alpha-10 font-medium text-primary-base"
-                  : "bg-bg-white-0 text-text-sub-600"
-              }`}
-              onClick={() => setViewMode(m)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        <Button variant="primary" mode="filled" size="small" onClick={openAi} disabled={!selected}>
-          AI 分析
-        </Button>
-      </div>
+      {/* ---- 会话条：采不采、采到多少（全量口径） ---- */}
+      <SessionBar
+        profiles={profiles}
+        profileId={profileId}
+        onProfile={(v) => {
+          setProfileId(v);
+          setSelected(null);
+          void refreshAll(v);
+        }}
+        captureOn={captureOn}
+        workerAlive={workerAlive}
+        busy={busy}
+        onToggleCapture={(next) => void patch({ enabled: next })}
+        streamStatus={streamStatus}
+        totals={agg?.totals ?? null}
+        storeCount={status?.count ?? agg?.totals.count ?? 0}
+        onStats={() => setStatsOpen((v) => !v)}
+        health={health}
+        onSettings={() => setShowSettings(true)}
+      />
 
-      {parsed.chips.length > 0 && (
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          {parsed.chips.map((c) => (
-            <span
-              key={c.key}
-              className="rounded-[4px] bg-primary-alpha-10 px-1.5 py-px text-[10.5px] text-primary-base ring-1 ring-inset ring-primary-alpha-24"
-            >
-              {c.label}
-            </span>
-          ))}
-          <span className="text-[10.5px] text-text-soft-400">过滤生效中，实时追加暂停；清空搜索框恢复</span>
-        </div>
-      )}
+      {/* ---- 检索条：看哪些、怎么看 ---- */}
+      <FilterBar
+        disabled={!profileId}
+        query={query}
+        onQuery={setQuery}
+        statusKind={statusKind}
+        onStatusKind={setStatusKind}
+        methodFilter={methodFilter}
+        onMethod={setMethodFilter}
+        typeFilter={typeFilter}
+        onType={setTypeFilter}
+        viewMode={viewMode}
+        onViewMode={setViewMode}
+        showWaterfall={showWaterfall}
+        onToggleWaterfall={() => setShowWaterfall((v) => !v)}
+        onRefresh={() => profileId && void refreshAll(profileId)}
+        onImportArchive={() => setShowArchive(true)}
+        holdCount={holdCount}
+        onBreakpoints={() => setScreen("breakpoints")}
+        onExport={() => setScreen("export")}
+      />
 
       {error && (
         <div className="shrink-0">
           <Alert status="error" title={error} />
         </div>
+      )}
+
+      <HoldBanner
+        count={holdCount}
+        busy={releasingAll}
+        onOpen={() => setScreen("breakpoints")}
+        onReleaseAll={() => void releaseAllHolds()}
+      />
+
+      {filtering && (
+        <FilterPausedBar
+          chips={parsed.chips}
+          hitCount={filtered.length}
+          totalCount={agg?.totals.count ?? null}
+          onResume={resumeLive}
+        />
       )}
 
       {!profileId ? (
@@ -582,68 +718,114 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
         </div>
       ) : (
         <>
-          {/* ---- list + detail ---- */}
-          <div className={embedded ? "flex min-h-0 flex-1 flex-col gap-3" : "flex min-h-0 gap-3"}>
-            <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg-white-0 shadow-xs ring-1 ring-inset ring-stroke-soft-200">
-              {viewMode === "list" ? (
-                <PacketList
-                  rows={filtered}
-                  selectedId={selected?.id ?? null}
-                  onSelect={(id) => void openDetail(id)}
-                  windowStart={waterfallWindow.start}
-                  windowSpan={waterfallWindow.span}
-                  showWaterfall={showWaterfall}
-                  emptyHint={
-                    cfg?.enabled
-                      ? "还没有抓包记录。确保环境已启动并访问过网页；新请求会自动出现（可关闭自动刷新）。"
-                      : "抓包开关已关闭，打开后才会开始采集。"
-                  }
-                />
-              ) : (                <div className="min-h-0 flex-1 overflow-y-auto p-2">
-                  {viewMode === "group" ? (
-                    <PacketGroupedList
-                      rows={filtered}
-                      selectedId={selected?.id ?? null}
-                      onOpen={(p) => void openDetail(p.id)}
-                    />
-                  ) : (
-                    <PacketTimeline
-                      rows={filtered}
-                      selectedId={selected?.id ?? null}
-                      onOpen={(p) => void openDetail(p.id)}
-                    />
-                  )}
+          {/* ---- list + stats drawer + detail ---- */}
+          <div className={embedded ? "flex min-h-0 flex-1 flex-col gap-3" : "flex min-h-0 flex-1 gap-3"}>
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg-white-0 shadow-xs ring-1 ring-inset ring-stroke-soft-200">
+                {filtered.length === 0 && !statsOpen ? (
+                  <CaptureEmptyState
+                    captureOn={captureOn}
+                    workerAlive={workerAlive}
+                    disabled={!profileId || busy}
+                    onStart={() => void patch({ enabled: true })}
+                    hint={
+                      filtering
+                        ? "当前筛选条件下没有命中任何请求。放宽条件或点上方「恢复实时」清空筛选。"
+                        : captureOn
+                          ? "还没有抓包记录。确保环境已启动并访问过网页；新请求会自动出现（可关闭自动刷新）。"
+                          : "抓包开关已关闭，打开后才会开始采集。"
+                    }
+                  />
+                ) : viewMode === "list" ? (
+                  <PacketList
+                    rows={filtered}
+                    selectedId={selected?.id ?? null}
+                    onSelect={(id) => void openDetail(id)}
+                    windowStart={waterfallWindow.start}
+                    windowSpan={waterfallWindow.span}
+                    showWaterfall={showWaterfall}
+                    emptyHint="当前筛选没有命中"
+                  />
+                ) : (
+                  <div className="min-h-0 flex-1 overflow-y-auto p-2">
+                    {viewMode === "group" ? (
+                      <PacketGroupedList
+                        rows={filtered}
+                        selectedId={selected?.id ?? null}
+                        onOpen={(p) => void openDetail(p.id)}
+                      />
+                    ) : (
+                      <PacketTimeline
+                        rows={filtered}
+                        selectedId={selected?.id ?? null}
+                        onOpen={(p) => void openDetail(p.id)}
+                      />
+                    )}
+                  </div>
+                )}
+
+                {/* 分页（P1-γ）：列表是新→旧，更早的接在下面，所以翻页按钮放底部。
+                    游标基于 seq 而不是 offset —— 翻页期间新到的包只出现在更前面，
+                    已加载的这几页一条都不会错位。 */}
+                {(hasOlder || olderStale) && viewMode === "list" && (
+                  <div className="flex shrink-0 items-center justify-center border-t border-stroke-soft-200 px-3 py-2">
+                    {hasOlder ? (
+                      <Button
+                        variant="neutral"
+                        mode="stroke"
+                        size="2xsmall"
+                        isLoading={loadingOlder}
+                        onClick={() => void loadOlder()}
+                      >
+                        加载更早的 {PAGE_SIZE} 条
+                      </Button>
+                    ) : (
+                      <span className="text-[10.5px] text-warning-base">
+                        更早的记录已被内存预算逐出（调大「缓冲上限」可保留更多）
+                      </span>
+                    )}
+                  </div>
+                )}
+              </section>
+
+              {/* 统计抽屉浮在列表之上：它是一份「全量分布」，不该把列表挤窄。 */}
+              {statsOpen && (
+                <div className="absolute inset-y-0 right-0 z-30 flex pl-2">
+                  <PacketStatsDrawer
+                    agg={agg}
+                    by={aggBy}
+                    busy={aggBusy}
+                    error={aggError}
+                    onBy={setAggBy}
+                    onRefresh={() => profileId && void loadAgg(profileId, aggBy)}
+                    onClose={() => setStatsOpen(false)}
+                    onApply={applyBucket}
+                  />
                 </div>
               )}
+            </div>
 
-              {/* 分页（P1-γ）：列表是新→旧，更早的接在下面，所以翻页按钮放底部。
-                  游标基于 seq 而不是 offset —— 翻页期间新到的包只出现在更前面，
-                  已加载的这几页一条都不会错位。 */}
-              {(hasOlder || olderStale) && viewMode === "list" && (
-                <div className="flex shrink-0 items-center justify-center border-t border-stroke-soft-200 px-3 py-2">
-                  {hasOlder ? (
-                    <Button
-                      variant="neutral"
-                      mode="stroke"
-                      size="2xsmall"
-                      isLoading={loadingOlder}
-                      onClick={() => void loadOlder()}
-                    >
-                      加载更早的 {PAGE_SIZE} 条
-                    </Button>
-                  ) : (
-                    <span className="text-[10.5px] text-warning-base">
-                      更早的记录已被内存预算逐出（调大「缓冲上限」可保留更多）
-                    </span>
-                  )}
-                </div>
-              )}
-            </section>
+            {showDetail && !statsOpen && !embedded && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                onPointerDown={splitterDown}
+                onPointerMove={splitterMove}
+                onPointerUp={splitterUp}
+                onPointerCancel={splitterUp}
+                onDoubleClick={() => setDetailWidth(360)}
+                title="拖动调整详情宽度，双击复位"
+                className="group -mx-1.5 flex w-3 shrink-0 cursor-col-resize items-stretch justify-center"
+              >
+                <div className="w-px rounded-full bg-stroke-soft-200 transition-colors group-hover:bg-primary-base" />
+              </div>
+            )}
 
-            {showDetail && (
+            {showDetail && !statsOpen && (
               <section
+                style={embedded ? undefined : { width: detailWidth }}
                 className={`flex min-h-0 flex-col overflow-hidden rounded-xl bg-bg-white-0 shadow-xs ring-1 ring-inset ring-stroke-soft-200 ${
-                  embedded ? "h-72 shrink-0" : "w-[340px] shrink-0"
+                  embedded ? "h-72 shrink-0" : "shrink-0"
                 }`}
               >
                 <PacketDetailPanel
@@ -656,48 +838,46 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
                   savingTemplate={savingTemplate}
                   onCompose={() => setComposing(true)}
                   aiSlot={<PacketAiPanel profileId={profileId} record={selected} />}
+                  onPrev={selectedIndex > 0 ? () => goRelative(-1) : undefined}
+                  onNext={selectedIndex >= 0 && selectedIndex < packets.length - 1 ? () => goRelative(1) : undefined}
                 />
               </section>
             )}
           </div>
 
-          {/* ---- status bar ---- */}
+          {/* ---- 状态条：只讲「当前已加载的这几页」+ 采集器状态 ---- */}
           <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 rounded-xl bg-bg-weak-50 px-4 py-2 text-[11px] text-text-sub-600">
             <span className="flex items-center gap-1.5">
               <span
                 className={`size-1.5 rounded-full ${
-                  cfg?.enabled && status?.worker_alive ? "animate-pulse bg-success-base" : "bg-text-soft-300"
+                  captureOn && workerAlive ? "animate-pulse bg-success-base" : "bg-text-soft-300"
                 }`}
               />
-              {cfg?.enabled && status?.worker_alive ? "采集中" : "未运行"}
+              {captureOn && workerAlive ? "采集中" : "未运行"}
             </span>
-            <span className="flex items-center gap-1.5">
-              <span
-                className={`size-1.5 rounded-full ${
-                  streamStatus === "live"
-                    ? "bg-primary-base"
-                    : streamStatus === "connecting"
-                      ? "animate-pulse bg-warning-base"
-                      : "bg-text-soft-300"
-                }`}
-              />
-              {streamStatus === "live" ? "实时流" : streamStatus === "connecting" ? "连接中" : "轮询"}
+            <span className="text-text-soft-400" title="只统计当前已加载的这些记录，不是全量">
+              本页
             </span>
-            <span>{stats.total} 条</span>
-            {stats.errors > 0 && <span className="text-error-base">{stats.errors} 个错误</span>}
-            <span>{fmtBytes(stats.bytes)}</span>
-            <span>平均 {fmtMs(stats.avg)}</span>
-            <span>最慢 {fmtMs(stats.slowest)}</span>
-            {(status?.stats?.store?.evicted ?? 0) > 0 && (
-              <span className="text-error-base">已逐出 {status!.stats!.store.evicted} 条</span>
-            )}
-            {(status?.stats?.bus_dropped ?? 0) > 0 && (
-              <span className="text-error-base">事件丢弃 {status!.stats!.bus_dropped} 条</span>
-            )}
-            {(status?.stats?.sink_errors ?? 0) > 0 && (
-              <span className="text-error-base">落盘失败 {status!.stats!.sink_errors} 次</span>
-            )}
-            {filteredOut > 0 && <span className="ml-auto text-text-soft-400">已过滤 {filteredOut} 条</span>}
+            <span>{pageStats.total.toLocaleString()} 条</span>
+            {pageStats.errors > 0 && <span className="text-error-base">{pageStats.errors} 个错误</span>}
+            <span>{fmtBytes(pageStats.bytes)}</span>
+            <span>平均 {fmtMs(pageStats.avg)}</span>
+            <span>最慢 {fmtMs(pageStats.slowest)}</span>
+            {hasOlder && <span className="text-text-soft-400">还有更早的未加载</span>}
+            {!hasOlder && !olderStale && pageStats.total > 0 && <span className="text-success-base">已到最早</span>}
+            {olderStale && <span className="text-warning-base">更早的记录已被逐出</span>}
+            <span className="ml-auto flex items-center gap-2">
+              <Button
+                variant="primary"
+                mode="filled"
+                size="2xsmall"
+                onClick={openAi}
+                disabled={!selected}
+                className="pointer-events-auto"
+              >
+                AI 分析
+              </Button>
+            </span>
           </div>
         </>
       )}
@@ -707,14 +887,14 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
         <PacketComposer profileId={profileId} record={selected} onClose={() => setComposing(false)} />
       )}
 
-      {/* ---- breakpoints / import-archive ---- */}
-      {showBreakpoints && profileId && <BreakpointsDialog profileId={profileId} onClose={() => setShowBreakpoints(false)} />}
+      {/* ---- import-archive ---- */}
       {showArchive && profileId && (
         <ArchiveDialog
           profileId={profileId}
           onClose={() => setShowArchive(false)}
           onLoaded={() => {
             void refreshList(profileId, activeQueryRef.current);
+            void loadAgg(profileId, aggBy);
           }}
         />
       )}
@@ -739,7 +919,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
           <div className="flex flex-col gap-4">
             <Switch
               label="抓包开关"
-              checked={cfg?.enabled ?? false}
+              checked={captureOn}
               disabled={busy}
               onChange={(v) => void patch({ enabled: v })}
             />
@@ -778,10 +958,10 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
                 mode="stroke"
                 size="small"
                 leftIcon={<DownloadIcon className="size-3.5" />}
-                onClick={() => void exportHar()}
-                disabled={stats.total === 0}
+                onClick={() => setScreen("export")}
+                disabled={pageStats.total === 0}
               >
-                导出 HAR
+                导出…
               </Button>
               <Button
                 variant="error"

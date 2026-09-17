@@ -123,6 +123,31 @@
   }
 }
 
+/* Packet console rows: 方法 · 状态 · 域 · 类型 · URL · 瀑布 · 大小 · 耗时。
+   「域」是窄屏第一个被牺牲的列 —— 它和 URL 信息重叠得最多。
+   纵向内边距不在这里写：行高是固定像素（虚拟列表按行高算位置），表头自己带
+   `py-2`，CSS 里再给一份反而会盖掉那个工具类。 */
+.pkt-cols {
+  display: grid;
+  gap: 10px;
+  padding-left: 16px;
+  padding-right: 16px;
+  align-items: center;
+  grid-template-columns: 44px 34px 42px minmax(90px, 150px) minmax(0, 1fr) 92px 56px 60px;
+}
+@media (max-width: 1366px) {
+  .pkt-cols {
+    gap: 8px;
+    padding-left: 12px;
+    padding-right: 12px;
+    grid-template-columns: 44px 34px 42px minmax(0, 1fr) 92px 56px 60px;
+  }
+  .pkt-cols > .cell-host,
+  .pkt-cols > .head-host {
+    display: none;
+  }
+}
+
 /* Proxy bulk-importer preview rows: check · type · host · status · action */
 .import-cols {
   display: grid;

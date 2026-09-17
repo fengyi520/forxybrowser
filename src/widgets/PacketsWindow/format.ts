@@ -116,3 +116,13 @@ export function shortUrl(url: string): string {
     return url;
   }
 }
+
+/// 列表「域」列用。解析失败时退回原串（`ws://` 之类的非 http 协议 URL 解析
+/// 是成功的，所以这里的兜底只针对真解析不了的脏数据）。
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).host || url;
+  } catch {
+    return url;
+  }
+}
