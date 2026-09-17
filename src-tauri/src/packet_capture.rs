@@ -1102,7 +1102,7 @@ fn host_of(url: &str) -> String {
 
 /// Status filter grammar: "404" exact, "4xx" class, "error" (>=400 or failed),
 /// ">=500", "<300".
-fn status_matches(status: Option<u16>, failed: bool, s: &str) -> bool {
+pub(crate) fn status_matches(status: Option<u16>, failed: bool, s: &str) -> bool {
     if s.eq_ignore_ascii_case("error") {
         return failed || status.map(|c| c >= 400).unwrap_or(false);
     }
@@ -1361,7 +1361,12 @@ pub fn aggregate(profile_id: &str, by: &str) -> Result<Value> {
     #[derive(Default)]
     struct Bucket {
         count: u64,
+        /// `error` 非空的记录数（CDP 层面的失败：net::ERR_*）。
         errors: u64,
+        /// 有问题的记录数 = `error` 非空 **或** status >= 400 —— 与列表页
+        /// 「错误」的口径一致（前端 stats.errors 就是这么算的）。两个计数
+        /// 都留着：`errors` 是网络失败，`problems` 才是界面上那个「N 个错误」。
+        problems: u64,
         bytes: u64,
         total_ms: i64,
         max_ms: i64,
@@ -1369,7 +1374,36 @@ pub fn aggregate(profile_id: &str, by: &str) -> Result<Value> {
         /// 不能稀释平均值）。
         timed: u64,
     }
+    /// 分桶与全量合计共用同一套累加逻辑，避免两处口径漂移。
+    fn bump(b: &mut Bucket, err: bool, problem: bool, bytes: u64, ms: Option<i64>) {
+        b.count += 1;
+        if err {
+            b.errors += 1;
+        }
+        if problem {
+            b.problems += 1;
+        }
+        b.bytes += bytes;
+        if let Some(ms) = ms {
+            b.total_ms += ms;
+            b.timed += 1;
+            if ms > b.max_ms {
+                b.max_ms = ms;
+            }
+        }
+    }
+    fn avg_of(b: &Bucket) -> i64 {
+        if b.timed > 0 {
+            b.total_ms / b.timed as i64
+        } else {
+            0
+        }
+    }
+
     let mut buckets: HashMap<String, Bucket> = HashMap::new();
+    // 全量合计。会话条显示的是它（全量），列表底部的统计只覆盖当前这一页 ——
+    // 界面上两处必须不同源、各自标明口径。
+    let mut g = Bucket::default();
     for rec in cap.store.iter() {
         let key = match by {
             "host" => url::Url::parse(&rec.url)
@@ -1380,32 +1414,27 @@ pub fn aggregate(profile_id: &str, by: &str) -> Result<Value> {
             "type" => rec.r#type.clone(),
             _ => status_class(rec.status, rec.error.is_some()),
         };
-        let b = buckets.entry(key).or_default();
-        b.count += 1;
-        if rec.error.is_some() {
-            b.errors += 1;
-        }
-        b.bytes += rec.encoded_data_length.map(|n| n as u64).unwrap_or_else(|| body_size(rec));
-        if let Some(ms) = rec.duration_ms {
-            b.total_ms += ms;
-            b.timed += 1;
-            if ms > b.max_ms {
-                b.max_ms = ms;
-            }
-        }
+        let err = rec.error.is_some();
+        let problem = err || rec.status.map(|s| s >= 400).unwrap_or(false);
+        let bytes = rec
+            .encoded_data_length
+            .map(|n| n as u64)
+            .unwrap_or_else(|| body_size(rec));
+        bump(buckets.entry(key).or_default(), err, problem, bytes, rec.duration_ms);
+        bump(&mut g, err, problem, bytes, rec.duration_ms);
     }
     let total: u64 = buckets.values().map(|b| b.count).sum();
     let mut rows: Vec<Value> = buckets
         .into_iter()
         .map(|(key, b)| {
-            let avg_ms = if b.timed > 0 { b.total_ms / b.timed as i64 } else { 0 };
             json!({
                 "key": key,
                 "count": b.count,
                 "errors": b.errors,
+                "problems": b.problems,
                 "bytes": b.bytes,
                 "total_ms": b.total_ms,
-                "avg_ms": avg_ms,
+                "avg_ms": avg_of(&b),
                 "max_ms": b.max_ms,
             })
         })
@@ -1422,6 +1451,18 @@ pub fn aggregate(profile_id: &str, by: &str) -> Result<Value> {
         "by": by,
         "total": total,
         "bucket_count": rows.len(),
+        // 全量合计（不分桶）：会话条用它。列表页的 stats 只算当前已加载的那一页，
+        // 两处口径不同，界面上必须各自标注，不能混用。
+        "totals": {
+            "count": g.count,
+            "errors": g.errors,
+            "problems": g.problems,
+            "bytes": g.bytes,
+            "total_ms": g.total_ms,
+            "avg_ms": avg_of(&g),
+            "max_ms": g.max_ms,
+            "timed": g.timed,
+        },
         "buckets": rows,
     }))
 }
@@ -2726,6 +2767,301 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
     }
     entry["_type"] = json!(r.r#type);
     entry
+}
+
+// ======================= 多格式导出 =======================
+//
+// 一条命令覆盖四种出口，而不是给每种格式各开一个。动机：导出这件事真正会
+// 出错的只有三处 —— 口径（导哪些）、脱敏（能不能外发）、体量（几百 MB 会不会
+// 把内存撑爆）。所以这里把三者都做成显式参数，并且**流式写盘**：一次只持有
+// 一条记录，缓冲区多大都不会变成一个大 String。
+
+/// 导出选项。
+///
+/// 脱敏的默认值是「开」，且 HAR 格式**无视这个开关**（HAR 是分享格式，
+/// `export_har` 的承诺就是「发出去也不会泄漏 Cookie / Bearer / 凭据字段」，
+/// 加一个「不脱敏」的开关等于把那个承诺做成可选项）。JSONL / CSV / URL 清单
+/// 是数据格式，留档时可以关掉，关掉导出的就是明文凭据 —— 这是用户自己的选择。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportOptions {
+    /// 带上请求体 / 响应体。关掉就只剩元数据，文件小一两个数量级。
+    #[serde(default = "export_default_true")]
+    pub bodies: bool,
+    /// 导出前脱敏（HAR 恒为 true，见上）。
+    #[serde(default = "export_default_true")]
+    pub redact: bool,
+    /// `urls` 格式去重。
+    #[serde(default)]
+    pub dedupe: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            bodies: true,
+            redact: true,
+            dedupe: false,
+        }
+    }
+}
+
+fn export_default_true() -> bool {
+    true
+}
+
+/// CSV 字段转义：值里出现 `,` `"` 或换行就整体加引号并翻倍内部引号
+/// （RFC 4180 那一套）。Excel 打开是首要使用场景，别在这上面自作聪明。
+fn csv_field(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// 把一条记录序列化成「脱敏后的 Value」，供 JSONL 出口使用。
+fn record_to_redacted_value(r: &PacketRecord) -> Result<Value> {
+    let mut v = serde_json::to_value(r)?;
+    let mime = r.mime_type.clone().unwrap_or_else(|| "text/plain".to_string());
+    v["url"] = json!(redact_url_query(&r.url));
+    if let Some(obj) = v.as_object_mut() {
+        if let Some(h) = obj.get("request_headers") {
+            let rh = redact_headers(h);
+            obj.insert("request_headers".into(), rh);
+        }
+        if let Some(h) = obj.get("response_headers") {
+            let rh = redact_headers(h);
+            obj.insert("response_headers".into(), rh);
+        }
+    }
+    if let Some(pd) = &r.post_data {
+        v["post_data"] = json!(mask_post_body(&mime, pd));
+    }
+    if let Some(t) = &r.body_text {
+        v["body_text"] = json!(mask_text_body(&mime, t));
+    }
+    if let Some(b) = &r.response_body_b64 {
+        v["response_body_b64"] = json!(mask_b64_body(b));
+    }
+    Ok(v)
+}
+
+/// 按格式 + 口径把抓包导出到 `path`。
+///
+/// - `format` ∈ {har, jsonl, csv, urls}
+/// - `scope`  ∈ {all, filtered, selected}：
+///     all      导出整个缓冲区（当前保留策略下的全量）
+///     filtered 只导命中 `query` 的（与列表页同一套 `record_matches`）
+///     selected 只导 `ids` 里的
+///
+/// 先写 `<path>.part` 再改名：中途失败（磁盘满 / 进程被杀）不会留下一个半截
+/// 文件冒充「导出成功」。返回体带上实际条数和字节数 —— 界面拿它做提示，
+/// 不猜。
+pub fn export_to_file(
+    profile_id: &str,
+    path: &str,
+    format: &str,
+    scope: &str,
+    query: Option<&PacketQuery>,
+    ids: Option<&[String]>,
+    options: &ExportOptions,
+) -> Result<Value> {
+    use std::io::Write;
+
+    if !matches!(format, "har" | "jsonl" | "csv" | "urls") {
+        return Err(anyhow!("format must be one of har|jsonl|csv|urls, got `{format}`"));
+    }
+    if !matches!(scope, "all" | "filtered" | "selected") {
+        return Err(anyhow!("scope must be one of all|filtered|selected, got `{scope}`"));
+    }
+    if scope == "filtered" && query.is_none() {
+        return Err(anyhow!("scope=filtered 需要带 query"));
+    }
+    if scope == "selected" && ids.map(|i| i.is_empty()).unwrap_or(true) {
+        return Err(anyhow!("scope=selected 需要带 ids"));
+    }
+    if path.trim().is_empty() {
+        return Err(anyhow!("path must not be empty"));
+    }
+    let id_set: Option<HashSet<&str>> = ids.map(|i| i.iter().map(|s| s.as_str()).collect());
+
+    let target = std::path::PathBuf::from(path);
+    if let Some(dir) = target.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let part = std::path::PathBuf::from(format!("{path}.part"));
+    let file = std::fs::File::create(&part)?;
+    let mut w = std::io::BufWriter::with_capacity(256 * 1024, file);
+
+    let mut exported: u64 = 0;
+    let mut seen_urls: HashSet<String> = HashSet::new();
+
+    {
+        let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        let cap = st
+            .captures
+            .get(profile_id)
+            .ok_or_else(|| anyhow!("no capture state for {profile_id}"))?;
+
+        let keep = |r: &PacketRecord| -> bool {
+            match scope {
+                "all" => true,
+                "filtered" => query.map(|q| record_matches(r, q)).unwrap_or(true),
+                _ => id_set.as_ref().map(|s| s.contains(r.id.as_str())).unwrap_or(false),
+            }
+        };
+
+        match format {
+            "har" => {
+                write!(
+                    w,
+                    "{{\"log\":{{\"version\":\"1.2\",\"creator\":{{\"name\":\"forxybrowser\",\"version\":\"{}\"}},\"pages\":[],\"entries\":[",
+                    env!("CARGO_PKG_VERSION")
+                )?;
+                let mut first = true;
+                for rec in cap.store.iter() {
+                    if !keep(rec) {
+                        continue;
+                    }
+                    let mut entry = record_to_har_entry(rec);
+                    if !options.bodies {
+                        // 只摘正文，保留 size / mimeType 这些元数据 —— 全删掉
+                        // 这份 HAR 就没法用来对账了。
+                        if let Some(o) = entry.get_mut("response").and_then(|v| v.get_mut("content")).and_then(|v| v.as_object_mut()) {
+                            o.remove("text");
+                            o.remove("encoding");
+                        }
+                        if let Some(o) = entry.get_mut("request").and_then(|v| v.get_mut("postData")).and_then(|v| v.as_object_mut()) {
+                            o.remove("text");
+                        }
+                    }
+                    if !first {
+                        write!(w, ",")?;
+                    }
+                    first = false;
+                    serde_json::to_writer(&mut w, &entry)?;
+                    exported += 1;
+                }
+                writeln!(w, "]}}}}")?;
+            }
+            "jsonl" => {
+                for rec in cap.store.iter() {
+                    if !keep(rec) {
+                        continue;
+                    }
+                    let mut v = if options.redact {
+                        record_to_redacted_value(rec)?
+                    } else {
+                        serde_json::to_value(rec)?
+                    };
+                    if !options.bodies {
+                        if let Some(o) = v.as_object_mut() {
+                            o.remove("post_data");
+                            o.remove("body_text");
+                            o.remove("response_body_b64");
+                        }
+                    }
+                    serde_json::to_writer(&mut w, &v)?;
+                    w.write_all(b"\n")?;
+                    exported += 1;
+                }
+            }
+            "csv" => {
+                w.write_all(
+                    b"ts,method,status,type,host,url,mime,req_bytes,resp_bytes,duration_ms,ttfb_ms,protocol,remote_ip,error,target_title\n",
+                )?;
+                for rec in cap.store.iter() {
+                    if !keep(rec) {
+                        continue;
+                    }
+                    let host = url::Url::parse(&rec.url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let url = if options.redact {
+                        redact_url_query(&rec.url)
+                    } else {
+                        rec.url.clone()
+                    };
+                    let req_bytes = rec.post_data.as_ref().map(|s| s.len()).unwrap_or(0);
+                    let resp_bytes = rec
+                        .encoded_data_length
+                        .map(|n| n.max(0) as usize)
+                        .unwrap_or_else(|| body_size(rec) as usize);
+                    let row = [
+                        rec.ts.clone(),
+                        rec.method.clone(),
+                        rec.status.map(|s| s.to_string()).unwrap_or_default(),
+                        rec.r#type.clone(),
+                        host,
+                        url,
+                        rec.mime_type.clone().unwrap_or_default(),
+                        req_bytes.to_string(),
+                        resp_bytes.to_string(),
+                        rec.duration_ms.map(|n| n.to_string()).unwrap_or_default(),
+                        rec.ttfb_ms.map(|n| n.to_string()).unwrap_or_default(),
+                        rec.protocol.clone().unwrap_or_default(),
+                        rec.remote_ip.clone().unwrap_or_default(),
+                        rec.error.clone().unwrap_or_default(),
+                        rec.target_title.clone().unwrap_or_default(),
+                    ];
+                    let line: Vec<String> = row.iter().map(|s| csv_field(s)).collect();
+                    w.write_all(line.join(",").as_bytes())?;
+                    w.write_all(b"\n")?;
+                    exported += 1;
+                }
+            }
+            _ => {
+                for rec in cap.store.iter() {
+                    if !keep(rec) {
+                        continue;
+                    }
+                    let url = if options.redact {
+                        redact_url_query(&rec.url)
+                    } else {
+                        rec.url.clone()
+                    };
+                    if options.dedupe && !seen_urls.insert(url.clone()) {
+                        continue;
+                    }
+                    w.write_all(url.as_bytes())?;
+                    w.write_all(b"\n")?;
+                    exported += 1;
+                }
+            }
+        }
+    }
+
+    w.flush()?;
+    let file = w.into_inner().map_err(|e| anyhow!("flush export: {e}"))?;
+    let bytes_written = file.metadata()?.len();
+    drop(file);
+    std::fs::rename(&part, &target)
+        .map_err(|e| anyhow!("rename {} -> {}: {e}", part.display(), target.display()))?;
+
+    Ok(json!({
+        "ok": true,
+        "profile_id": profile_id,
+        "path": path,
+        "format": format,
+        "scope": scope,
+        "exported": exported,
+        "bytes": bytes_written,
+        "in_store": cap_len(profile_id),
+    }))
+}
+
+/// 缓冲区里当前有多少条（用于「导出 N / 共 M」的提示）。
+fn cap_len(profile_id: &str) -> u64 {
+    STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .captures
+        .get(profile_id)
+        .map(|c| c.store.len() as u64)
+        .unwrap_or(0)
 }
 
 // ---- URL glob matching (same semantics as fetch_intercept::url_match) ----
