@@ -20,14 +20,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch};
 
-use crate::cdp_conn::{CdpConn, CdpHandle, Timeout};
+use crate::cdp_conn::{CdpConn, CdpHandle, ConnStats, Timeout};
 use crate::packet_store::{
     FrameOutcome, FrameStore, JsonlSink, MemoryBudget, PacketStore, QueryOutcome, DEFAULT_FRAME_CAP,
 };
@@ -136,6 +137,9 @@ pub struct PacketCapturePatch {
 struct WorkerHandle {
     cancel: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+    /// P5：worker 建立独占 CDP 连接后把 `Arc<ConnStats>` 挂进来，`status_json`
+    /// 据此给出 `stats.cdp` 快照。`None` = worker 还没建连接（或已停止）。
+    cdp_stats: Arc<Mutex<Option<Arc<ConnStats>>>>,
 }
 
 /// 当前缓冲里的数据来自哪里。装载历史后 UI 需要区分"实时抓的"和"从盘上捞回来的"。
@@ -200,6 +204,13 @@ fn budget_for(cap_size: usize) -> MemoryBudget {
 fn status_json(profile_id: &str) -> Value {
     let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let cap = st.captures.get(profile_id);
+    // P5：stats 段在两种分支下都给出 —— profile 状态没了（比如已删除）不代表
+    // 计数器历史也没了。
+    let (bus_dropped, sink_errors) = stats_of(profile_id);
+    let cdp = cap
+        .and_then(|c| c.worker.as_ref())
+        .and_then(|w| w.cdp_stats.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        .map(|s| s.snapshot());
     match cap {
         None => json!({
             "profile_id": profile_id,
@@ -207,6 +218,13 @@ fn status_json(profile_id: &str) -> Value {
             "worker_alive": false,
             "count": 0,
             "source": PacketSource::Live,
+            "stats": {
+                "store": { "inserted": 0, "evicted": 0, "bytes": 0 },
+                "frames": { "inserted": 0, "evicted": 0 },
+                "bus_dropped": bus_dropped,
+                "sink_errors": sink_errors,
+                "cdp": null,
+            },
         }),
         Some(cap) => json!({
             "profile_id": profile_id,
@@ -215,6 +233,20 @@ fn status_json(profile_id: &str) -> Value {
             "count": cap.store.len(),
             "evicted": cap.store.evicted(),
             "source": cap.source,
+            "stats": {
+                "store": {
+                    "inserted": cap.store.inserted(),
+                    "evicted": cap.store.evicted(),
+                    "bytes": cap.store.bytes(),
+                },
+                "frames": {
+                    "inserted": cap.frames.inserted(),
+                    "evicted": cap.frames.evicted(),
+                },
+                "bus_dropped": bus_dropped,
+                "sink_errors": sink_errors,
+                "cdp": cdp,
+            },
         }),
     }
 }
@@ -269,11 +301,17 @@ fn sink_append(profile_id: &str, kind: SinkKind, line: &str) {
         SinkKind::Frames => &mut entry.frames,
     };
     if slot.is_none() {
+        // P5：打不开句柄也要记账 —— 旧实现静默返回，丢行没人知道。下次
+        // append 仍会尝试重开（保留既有恢复行为）。
         *slot = JsonlSink::open(&path);
+        if slot.is_none() {
+            count_sink_error(profile_id);
+        }
     }
     if let Some(s) = slot.as_mut() {
         if !s.append_line(line) {
             *slot = None;
+            count_sink_error(profile_id);
         }
     }
 }
@@ -839,6 +877,49 @@ fn bus_sender(profile_id: &str) -> broadcast::Sender<PacketSummary> {
         .clone()
 }
 
+// ======================= P5 可观测性计数器 =======================
+
+/// P5：采集面的 per-profile 计数器。与 STATE 分离 —— 它们在锁外、worker /
+/// websocket 泵路径上被更新，所以用 `AtomicU64`；丢了多少从此是可查的数，
+/// 不再是"偶发卡一下就过去了"。
+#[derive(Default)]
+struct CaptureCounters {
+    /// REST websocket 消费者落后于总线时被丢弃的条数（接收端 `Lagged(n)` 汇报）。
+    /// 注意：没有消费者的 profile 永远是 0 —— 没人收就不存在"丢"。
+    bus_dropped: AtomicU64,
+    /// JSONL sink 打不开 / 写失败的次数。失败后沿用既有的"下次 append 重开句柄"
+    /// 行为，但每次失败都记账，不再无声。
+    sink_errors: AtomicU64,
+}
+
+static PACKET_STATS: std::sync::LazyLock<Mutex<HashMap<String, CaptureCounters>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 锁内访问计数器（不把引用带出锁）。
+fn stats_entry<T>(profile_id: &str, f: impl FnOnce(&CaptureCounters) -> T) -> T {
+    let mut map = PACKET_STATS.lock().unwrap_or_else(|p| p.into_inner());
+    f(map.entry(profile_id.to_string()).or_default())
+}
+
+/// websocket 泵消费落后：记一笔丢弃。
+pub fn count_bus_dropped(profile_id: &str, n: u64) {
+    stats_entry(profile_id, |c| c.bus_dropped.fetch_add(n, Ordering::Relaxed));
+}
+
+/// sink 打不开 / 写失败：记一笔。
+fn count_sink_error(profile_id: &str) {
+    stats_entry(profile_id, |c| c.sink_errors.fetch_add(1, Ordering::Relaxed));
+}
+
+fn stats_of(profile_id: &str) -> (u64, u64) {
+    stats_entry(profile_id, |c| {
+        (
+            c.bus_dropped.load(Ordering::Relaxed),
+            c.sink_errors.load(Ordering::Relaxed),
+        )
+    })
+}
+
 /// Subscribe to live packets for a profile. Used by the REST websocket
 /// (`GET /ws/packets`); the receiver yields `PacketSummary` values in capture
 /// order and a `Lagged(n)` error when the consumer falls behind.
@@ -1392,10 +1473,12 @@ pub fn maybe_spawn_worker(profile_id: &str) {
     let (tx, rx) = watch::channel(false);
     let pid = profile_id.to_string();
     let task_pid = pid.clone();
+    let cdp_stats: Arc<Mutex<Option<Arc<ConnStats>>>> = Arc::new(Mutex::new(None));
+    let task_cdp_stats = Arc::clone(&cdp_stats);
     let task = tokio::spawn(async move {
-        run_worker(task_pid, rx).await;
+        run_worker(task_pid, rx, task_cdp_stats).await;
     });
-    cap.worker = Some(WorkerHandle { cancel: tx, task });
+    cap.worker = Some(WorkerHandle { cancel: tx, task, cdp_stats });
 }
 
 /// Stop the capture worker (call on profile exit or disable).
@@ -1412,13 +1495,17 @@ pub fn stop_worker(profile_id: &str) {
     sink_flush(profile_id);
 }
 
-async fn run_worker(profile_id: String, mut cancel: watch::Receiver<bool>) {
+async fn run_worker(
+    profile_id: String,
+    mut cancel: watch::Receiver<bool>,
+    cdp_stats: Arc<Mutex<Option<Arc<ConnStats>>>>,
+) {
     let mut backoff_ms = 300u64;
     loop {
         if *cancel.borrow() {
             return;
         }
-        match worker_once(&profile_id, &mut cancel).await {
+        match worker_once(&profile_id, &mut cancel, &cdp_stats).await {
             Ok(()) => return, // clean shutdown (cancel while connected)
             Err(e) => {
                 eprintln!("[packet-capture] worker {profile_id}: {e}");
@@ -1535,7 +1622,11 @@ struct TargetMeta {
     title: Option<String>,
 }
 
-async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Result<()> {
+async fn worker_once(
+    profile_id: &str,
+    cancel: &mut watch::Receiver<bool>,
+    cdp_stats: &Arc<Mutex<Option<Arc<ConnStats>>>>,
+) -> Result<()> {
     let cfg = capture_config(profile_id);
     let cdp = Tracker::shared()
         .cdp(profile_id)
@@ -1548,6 +1639,9 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
         .await?;
     let worker = conn.handle();
     let mut events = worker.subscribe();
+    // P5：把这条独占连接的计数器挂到 WorkerHandle 上，`status_json` 的
+    // `stats.cdp` 段读得到。每次重连覆盖旧值（旧连接已死，快照无意义）。
+    *cdp_stats.lock().unwrap_or_else(|p| p.into_inner()) = Some(worker.stats());
 
     // Auto-attach to every child target of the profile browser: all open
     // windows/tabs plus any opened later (agent open_tab / Target.createTarget

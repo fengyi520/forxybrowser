@@ -688,6 +688,15 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
             <span>{fmtBytes(stats.bytes)}</span>
             <span>平均 {fmtMs(stats.avg)}</span>
             <span>最慢 {fmtMs(stats.slowest)}</span>
+            {(status?.stats?.store?.evicted ?? 0) > 0 && (
+              <span className="text-error-base">已逐出 {status!.stats!.store.evicted} 条</span>
+            )}
+            {(status?.stats?.bus_dropped ?? 0) > 0 && (
+              <span className="text-error-base">事件丢弃 {status!.stats!.bus_dropped} 条</span>
+            )}
+            {(status?.stats?.sink_errors ?? 0) > 0 && (
+              <span className="text-error-base">落盘失败 {status!.stats!.sink_errors} 次</span>
+            )}
             {filteredOut > 0 && <span className="ml-auto text-text-soft-400">已过滤 {filteredOut} 条</span>}
           </div>
         </>

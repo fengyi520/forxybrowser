@@ -75,6 +75,14 @@ export type PacketCaptureStatus = {
   evicted?: number;
   /** 当前缓冲的数据来源：实时抓包，还是从 JSONL 尾部装载的历史。 */
   source?: { kind: "live" } | { kind: "persisted"; loaded: number; path: string };
+  /** P5 可观测性：丢了多少从此可查（store/frames 计数、bus 丢弃、sink 失败、CDP 连接统计）。 */
+  stats?: {
+    store: { inserted: number; evicted: number; bytes: number };
+    frames: { inserted: number; evicted: number };
+    bus_dropped: number;
+    sink_errors: number;
+    cdp?: Record<string, number> | null;
+  };
 };
 
 export type PacketListResult = {

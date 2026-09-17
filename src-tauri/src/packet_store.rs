@@ -329,6 +329,9 @@ pub struct PacketStore {
     budget: MemoryBudget,
     bytes: usize,
     evicted: u64,
+    /// P5：累计进入过 store 的记录数（含后来被逐出的）—— `len + evicted` 的
+    /// 独立来源，观测"这条链路一共处理了多少"。
+    inserted: u64,
 }
 
 impl Default for PacketStore {
@@ -350,6 +353,7 @@ impl PacketStore {
             budget,
             bytes: 0,
             evicted: 0,
+            inserted: 0,
         }
     }
 
@@ -371,6 +375,11 @@ impl PacketStore {
         self.evicted
     }
 
+    /// P5：累计插入的条数（含后来被逐出的）。
+    pub fn inserted(&self) -> u64 {
+        self.inserted
+    }
+
     pub fn next_seq(&self) -> u64 {
         self.next_seq
     }
@@ -390,6 +399,7 @@ impl PacketStore {
     pub fn insert(&mut self, mut rec: PacketRecord) -> usize {
         self.next_seq += 1;
         rec.seq = self.next_seq;
+        self.inserted += 1;
         let seq = rec.seq;
         self.bytes += record_cost(&rec);
         index_insert(&mut self.index, seq, &rec);
@@ -835,6 +845,8 @@ pub struct FrameStore {
     by_ws_id: HashMap<String, BTreeSet<u64>>,
     cap: usize,
     evicted: u64,
+    /// P5：累计插入的帧数（含后来被逐出的）。
+    inserted: u64,
 }
 
 impl Default for FrameStore {
@@ -851,6 +863,7 @@ impl FrameStore {
             by_ws_id: HashMap::new(),
             cap,
             evicted: 0,
+            inserted: 0,
         }
     }
 
@@ -870,6 +883,11 @@ impl FrameStore {
         self.evicted
     }
 
+    /// P5：累计插入的帧数（含后来被逐出的）。
+    pub fn inserted(&self) -> u64 {
+        self.inserted
+    }
+
     /// 缓冲里最旧的 `seq`（`None` = 空）。与 `PacketStore::oldest_seq` 同义：
     /// 逐出只从最旧端发生，所以「游标 < 最旧」= 游标那一帧已被逐出。
     pub fn oldest_seq(&self) -> Option<u64> {
@@ -886,6 +904,7 @@ impl FrameStore {
     pub fn insert(&mut self, frame: WsFrame) -> usize {
         self.next_seq += 1;
         let seq = self.next_seq;
+        self.inserted += 1;
         if !frame.ws_id.is_empty() {
             self.by_ws_id.entry(frame.ws_id.clone()).or_default().insert(seq);
         }

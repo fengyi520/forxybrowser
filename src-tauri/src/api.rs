@@ -2798,11 +2798,16 @@ async fn packets_ws_stream(socket: WebSocket, profile_id: String) {
                         "profile_id": profile_id,
                         "packet": summary,
                     }),
-                    Err(RecvError::Lagged(n)) => json!({
-                        "type": "lag",
-                        "profile_id": profile_id,
-                        "dropped": n,
-                    }),
+                    Err(RecvError::Lagged(n)) => {
+                        // P5：消费者落后 = 有条数被丢，记进 per-profile 计数器，
+                        // status 的 stats.bus_dropped 可查。
+                        crate::packet_capture::count_bus_dropped(&profile_id, n);
+                        json!({
+                            "type": "lag",
+                            "profile_id": profile_id,
+                            "dropped": n,
+                        })
+                    }
                     Err(RecvError::Closed) => break 'stream,
                 };
                 if sink.send(WsMessage::Text(payload.to_string())).await.is_err() {

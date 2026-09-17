@@ -1806,6 +1806,48 @@ fn aggregate_buckets_categorize_by_host_method_type_status() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// P5：存储层计数器 —— `inserted` 含后来被逐出的（= `len + evicted` 的独立
+/// 来源），逐出后索引不漂移。bus / sink 计数在真实 worker / websocket 泵路径
+/// 上，不在此覆盖（见 PACKET_STATS 的文档）。
+#[test]
+fn store_counters_track_inserted_and_evicted() {
+    use forxybrowser_lib::packet_store::{FrameStore, MemoryBudget, PacketRecord, PacketStore, WsFrame};
+
+    let rec = |id: &str| -> PacketRecord {
+        serde_json::from_value(pkt_value(id, "https://api.example.com/x", "GET", Some(200), None, None)).unwrap()
+    };
+    let mut st = PacketStore::with_budget(MemoryBudget { max_records: 3, ..MemoryBudget::default() });
+    for i in 0..7 {
+        st.insert(rec(&format!("p{i}")));
+    }
+    assert_eq!(st.len(), 3);
+    assert_eq!(st.inserted(), 7, "inserted 记总数，含被逐出的");
+    assert_eq!(st.evicted(), 4);
+    assert_eq!(st.inserted(), st.len() as u64 + st.evicted());
+
+    let frame = |n: &str| WsFrame {
+        id: String::new(),
+        ts: String::new(),
+        ws_id: "ws1".into(),
+        url: "wss://api.example.com/s".into(),
+        direction: "recv".into(),
+        kind: "text".into(),
+        opcode: Some(1),
+        payload: n.into(),
+        len: 0,
+        truncated: false,
+        target_id: None,
+        target_title: None,
+    };
+    let mut fs = FrameStore::new(10);
+    for i in 0..4 {
+        fs.insert(frame(&format!("m{i}")));
+    }
+    assert_eq!(fs.len(), 4);
+    assert_eq!(fs.inserted(), 4);
+    assert_eq!(fs.evicted(), 0);
+}
+
 /// 历史装载：只从 JSONL **尾部**读 N 条（不整文件读入），读回来与实时抓包共用
 /// 同一份索引，因此搜索 / get / status 一视同仁。
 #[test]

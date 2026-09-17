@@ -641,7 +641,7 @@ server.tool(
 
 server.tool(
   "packet_capture_status",
-  "Return the packet-capture status for a profile: whether the worker is alive, enabled/body/persist flags, buffer size / remaining slots, and the count of captured packets.",
+  "Return the packet-capture status for a profile: whether the worker is alive, enabled/body/persist flags, buffer size / remaining slots, the count of captured packets, and a stats segment with observability counters: how many records/frames ever entered the buffers vs got evicted (store/frames inserted+evicted), how many live-stream events were dropped for slow websocket consumers (bus_dropped), how many JSONL writes failed (sink_errors), and the CDP connection stats snapshot.",
   { profile_id: z.string() },
   async ({ profile_id }) => text(await api(`/profiles/${profile_id}/packets/status`)),
 );
