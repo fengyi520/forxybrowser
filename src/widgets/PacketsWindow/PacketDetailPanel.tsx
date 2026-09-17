@@ -1,6 +1,8 @@
+import { useState } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import { DownloadIcon } from "../../shared/icons";
 import type { PacketRecord } from "../../entities/packets";
+import { packetDecode, type PacketDecodeResult } from "../../entities/packets";
 import { fmtBytes, fmtMs, fmtTime, headersText, methodColor, prettyBody, statusColor, typeColor } from "./format";
 import { PacketFramesPanel } from "./PacketFramesPanel";
 
@@ -45,6 +47,75 @@ function Block({ label, text, empty }: { label: string; text: string; empty: str
       ) : (
         <p className="m-0 mt-1 rounded-lg bg-bg-weak-50 p-2.5 text-paragraph-xs text-text-soft-400">{empty}</p>
       )}
+    </div>
+  );
+}
+
+const DECODER_LABELS: Record<string, string> = {
+  sse: "SSE 事件流",
+  json: "JSON 结构",
+  msgpack: "MessagePack",
+  grpc: "gRPC 帧",
+  "base64-text": "文本",
+};
+
+/** P3：响应体的本地结构化解码。点击才解码（不是每条记录都值得跑），纯本地
+ *  不联网；解码器选择与字段映射都在 Rust 侧（packet_decode），这里只渲染。 */
+function DecodeBlock({ profileId, packetId }: { profileId: string; packetId: string }) {
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState<PacketDecodeResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const run = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      setResult(await packetDecode(profileId, packetId));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const payload = result ? (({ decoded, packet_id, decoder, note, ...rest }) => rest)(result) : null;
+  const text = payload
+    ? result?.decoder === "base64-text"
+      ? String((payload as { text?: string }).text ?? "")
+      : JSON.stringify(payload, null, 2)
+    : "";
+
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-3">
+        <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">结构化解析</div>
+        {result?.decoder && (
+          <span className="rounded-[4px] bg-primary-alpha-10 px-1.5 py-px text-[10.5px] font-medium text-primary-base ring-1 ring-inset ring-primary-alpha-24">
+            {DECODER_LABELS[result.decoder] ?? result.decoder}
+          </span>
+        )}
+      </div>
+      {result ? (
+        result.decoded ? (
+          <pre className="m-0 mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
+            {text}
+          </pre>
+        ) : (
+          <p className="m-0 mt-1 rounded-lg bg-bg-weak-50 p-2.5 text-paragraph-xs text-text-soft-400">
+            {result.note ?? "没有可识别的格式。"}
+          </p>
+        )
+      ) : (
+        <div className="mt-1 flex items-center gap-2 rounded-lg bg-bg-weak-50 p-2.5">
+          <p className="m-0 flex-1 text-paragraph-xs text-text-soft-400">
+            把响应体在本地解析成结构化形式（SSE 事件 / JSON 形状 / MessagePack / gRPC 帧），数据不出机器。
+          </p>
+          <Button variant="neutral" mode="stroke" size="small" isLoading={loading} onClick={run}>
+            解码
+          </Button>
+        </div>
+      )}
+      {error && <p className="m-0 mt-1 text-paragraph-xs text-error-base">解码失败：{error}</p>}
     </div>
   );
 }
@@ -268,6 +339,7 @@ export function PacketDetailPanel({
                 </p>
               )}
             </div>
+            <DecodeBlock profileId={profileId} packetId={record.id} />
           </div>
         )}
 

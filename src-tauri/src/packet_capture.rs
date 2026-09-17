@@ -30,7 +30,6 @@ use tokio::sync::{broadcast, watch};
 use crate::cdp_conn::{CdpConn, CdpHandle, Timeout};
 use crate::packet_store::{
     FrameOutcome, FrameStore, JsonlSink, MemoryBudget, PacketStore, QueryOutcome, DEFAULT_FRAME_CAP,
-    MAX_FRAME_BYTES,
 };
 use crate::process::Tracker;
 
@@ -310,15 +309,7 @@ fn sink_close(profile_id: &str) {
 /// Max payload kept per frame: one large binary frame must not blow up the
 /// buffer, and frames are far more numerous than requests.
 fn cap_frame_payload(payload: &str) -> (String, bool) {
-    if payload.len() <= MAX_FRAME_BYTES {
-        return (payload.to_string(), false);
-    }
-    // Cut on a char boundary so the stored slice stays valid UTF-8.
-    let mut end = MAX_FRAME_BYTES;
-    while end > 0 && !payload.is_char_boundary(end) {
-        end -= 1;
-    }
-    (payload[..end].to_string(), true)
+    crate::packet_store::cap_frame_bytes(payload)
 }
 
 /// 帧上限：有缓冲上限时按比例给（帧远多于请求），不限制时用默认天花板。
@@ -348,6 +339,26 @@ fn push_frame(profile_id: &str, mut frame: WsFrame) {
     } else {
         None
     };
+    // P3：WS text 分片（opcode 0 = continuation）不落新帧 —— 追加到同连接同方向
+    // 的最后一条 text 帧，读到的就是完整消息而不是碎帧。落盘行**保持原样**：
+    // persist 是事件日志，重组只是读时语义；归档装载回来的分片也不再拼（记录
+    // 在案）。宿主找不到（首帧之前就有分片 / 已被逐出）或 binary 消息 → 退回
+    // 旧行为：独立成帧。
+    if frame.opcode == Some(0) && !frame.payload.is_empty() {
+        let absorbed = {
+            let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+            st.captures
+                .get_mut(profile_id)
+                .map(|cap| cap.frames.append_continuation(&frame.ws_id, &frame.direction, &frame.payload))
+                .unwrap_or(false)
+        };
+        if absorbed {
+            if let Some(line) = persist_line {
+                sink_append(profile_id, SinkKind::Frames, &line);
+            }
+            return;
+        }
+    }
     {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         let cap = st.captures.entry(profile_id.to_string()).or_default();
@@ -1202,6 +1213,30 @@ pub fn get(profile_id: &str, id: &str) -> Result<Value> {
         .get(id)
         .ok_or_else(|| anyhow!("packet {id} not found"))?;
     Ok(json!(rec))
+}
+
+/// P3：本地结构化解码一条记录的响应体。取记录后交给 [`crate::packet_decode`]
+/// 的注册表按序 probe；REST / Tauri / MCP 三个出口共用。
+pub fn decode(profile_id: &str, id: &str) -> Result<Value> {
+    let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let cap = st
+        .captures
+        .get(profile_id)
+        .ok_or_else(|| anyhow!("no capture state for profile {profile_id}"))?;
+    let rec = cap
+        .store
+        .get(id)
+        .ok_or_else(|| anyhow!("packet {id} not found"))?;
+    Ok(match crate::packet_decode::decode_record(rec) {
+        Some(mut v) => {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("decoded".into(), json!(true));
+                o.insert("packet_id".into(), json!(id));
+            }
+            v
+        }
+        None => json!({ "decoded": false, "packet_id": id, "note": "没有解码器命中：响应体缺失或不是可识别的格式" }),
+    })
 }
 
 /// Empty the in-memory buffer and delete the JSONL file when present.

@@ -732,6 +732,20 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024;
 /// 默认帧上限（`buffer_size == 0` 时用它）。
 pub const DEFAULT_FRAME_CAP: usize = 5_000;
 
+/// 把 payload 截到 [`MAX_FRAME_BYTES`] 以内（在 char boundary 上切，存储里的
+/// 切片保持合法 UTF-8）。返回 `(截后, 是否截断)`。`packet_capture` 的
+/// `cap_frame_payload` 与帧重组共用这一份口径。
+pub fn cap_frame_bytes(payload: &str) -> (String, bool) {
+    if payload.len() <= MAX_FRAME_BYTES {
+        return (payload.to_string(), false);
+    }
+    let mut end = MAX_FRAME_BYTES;
+    while end > 0 && !payload.is_char_boundary(end) {
+        end -= 1;
+    }
+    (payload[..end].to_string(), true)
+}
+
 /// A WebSocket / SSE frame, or a connection lifecycle marker. Without this the
 /// console can only show the HTTP upgrade (101) and everything the socket
 /// actually carries stays invisible.
@@ -907,6 +921,55 @@ impl FrameStore {
             .into_iter()
             .flat_map(|set| set.iter())
             .filter_map(|seq| self.frames.get(seq))
+    }
+
+    /// P3：WS continuation 重组 —— `opcode == 0` 的分片不落新帧，而是追加到
+    /// 同连接**同方向**的最后一条 text 帧上。这是读时语义：内存缓冲里的帧被
+    /// 拼成完整消息，落盘的事件日志行不受影响（persist 在 store 之外）。
+    ///
+    /// binary 分片刻意不拼（payload 是 b64，无法安全按字节对齐拼接）→ 返回
+    /// `false`，调用方退回"独立成帧"的旧行为。宿主帧已截断（触顶）时，后续
+    /// 分片被静默吸收丢弃 —— 继续独立成帧只会伪装成一条新消息。
+    ///
+    /// 返回 `true` = 分片已被宿主吸收（含因上限被丢弃的情况）。
+    pub fn append_continuation(&mut self, ws_id: &str, direction: &str, payload: &str) -> bool {
+        let Some(set) = self.by_ws_id.get(ws_id) else { return false };
+        // 从最新往回找宿主：text 帧可追加；同方向的 binary 帧说明这条消息是
+        // 二进制的 —— 不拼，也不许挂到更早的 text 帧上（那会错序）。
+        let mut host: Option<u64> = None;
+        let mut binary_message = false;
+        for seq in set.iter().rev() {
+            let Some(f) = self.frames.get(seq) else { continue };
+            if f.direction != direction {
+                continue;
+            }
+            match f.kind.as_str() {
+                "text" => {
+                    host = Some(*seq);
+                    break;
+                }
+                "binary" => {
+                    binary_message = true;
+                    break;
+                }
+                _ => continue, // ping/pong/lifecycle 不打断宿主查找
+            }
+        }
+        if binary_message {
+            return false;
+        }
+        let Some(seq) = host else { return false };
+        let Some(f) = self.frames.get_mut(&seq) else { return false };
+        if f.truncated {
+            return true;
+        }
+        let mut combined = f.payload.clone();
+        combined.push_str(payload);
+        let (p, truncated) = cap_frame_bytes(&combined);
+        f.payload = p;
+        f.len = combined.len();
+        f.truncated = truncated;
+        true
     }
 
     /// 帧的列表查询：`ws_id` 走索引；`matches` 由调用方给出（direction / url 语义）。

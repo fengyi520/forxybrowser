@@ -62,6 +62,19 @@ export type FrameListResult = {
 export const packetGet = (profileId: string, id: string) =>
   invoke<PacketRecord>("packet_get", { profileId, id });
 
+/** P3 本地结构化解码结果：payload 字段随 decoder 而异（sse/json/msgpack/grpc/
+ *  base64-text），用索引签名接住。 */
+export type PacketDecodeResult = {
+  decoded: boolean;
+  packet_id: string;
+  decoder?: "sse" | "json" | "msgpack" | "grpc" | "base64-text";
+  note?: string;
+} & Record<string, unknown>;
+
+/** 本地解码一条记录的响应体（不联网、不走 AI）。 */
+export const packetDecode = (profileId: string, id: string) =>
+  invoke<PacketDecodeResult>("packet_decode", { profileId, id });
+
 export const packetClear = (profileId: string) =>
   invoke<{ ok: boolean; profile_id: string; removed: number }>("packet_clear", { profileId });
 

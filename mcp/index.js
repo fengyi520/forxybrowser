@@ -610,6 +610,14 @@ server.tool(
 );
 
 server.tool(
+  "decode_packet",
+  "Locally decode one captured response body into structured form, no AI and no network involved: SSE event stream, JSON shape (keys/depth/type counts + pretty-printed), MessagePack value, gRPC length-prefixed frames, or base64-to-text fallback. Use it before analyze_packets when you just need the body in a readable structured shape. packet_id comes from list_packets.",
+  { profile_id: z.string(), packet_id: z.string() },
+  async ({ profile_id, packet_id }) =>
+    text(await api(`/profiles/${profile_id}/packets/${encodeURIComponent(packet_id)}/decoded`)),
+);
+
+server.tool(
   "clear_packets",
   "Empty the in-memory captured-packet buffer for a profile and delete its on-disk JSONL log (if persistence was enabled).",
   { profile_id: z.string() },

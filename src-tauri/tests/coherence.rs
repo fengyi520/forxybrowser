@@ -1605,6 +1605,137 @@ fn redirect_hops_become_first_class_records() {
     assert_eq!(hop1.request_headers["accept"], "*/*", "redact=false 时原样保留");
 }
 
+/// P3：解码器注册表 —— sse / json / msgpack / grpc / base64-text 按 probe 顺序
+/// 各接各的格式；没有响应体的记录不命中任何解码器。`decoders()` 的枚举顺序
+/// 是对外契约（前端 / MCP 文档依赖）。
+#[test]
+fn decoder_registry_maps_bodies_to_structured_output() {
+    use base64::Engine as _;
+    use forxybrowser_lib::packet_decode::{decode_record, decoders};
+    use forxybrowser_lib::packet_store::PacketRecord;
+
+    let rec = |over: Value| -> PacketRecord {
+        let mut v = pkt_value("p1", "https://api.example.com/thing", "GET", Some(200), None, None);
+        if let Some(m) = over.get("mime_type") {
+            v["mime_type"] = m.clone();
+        }
+        if let Some(t) = over.get("body_text") {
+            v["body_text"] = t.clone();
+        }
+        if let Some(b) = over.get("response_body_b64") {
+            v["response_body_b64"] = b.clone();
+        }
+        serde_json::from_value(v).unwrap()
+    };
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+    // sse：mime 命中；两个事件（data 行可以多行拼接）
+    let sse_body = "event: message\nid: 7\ndata: {\"a\": 1}\ndata: more\n\ndata: second\n";
+    let out = decode_record(&rec(json!({"mime_type": "text/event-stream", "body_text": sse_body}))).unwrap();
+    assert_eq!(out["decoder"], "sse");
+    assert_eq!(out["event_count"], 2);
+    assert_eq!(out["events"][0]["event"], "message");
+    assert_eq!(out["events"][0]["id"], "7");
+    assert_eq!(out["events"][0]["data"], "{\"a\": 1}\nmore");
+    assert_eq!(out["events"][1]["data"], "second");
+
+    // json：无 mime，body 以 { 开头也能 probe；keys / depth / 类型分布
+    let out = decode_record(&rec(json!({"mime_type": null, "body_text": "{\"k\": [1, 2, {\"n\": null}]}"}))).unwrap();
+    assert_eq!(out["decoder"], "json");
+    assert_eq!(out["keys"], 1);
+    assert_eq!(out["depth"], 4);
+    assert_eq!(out["types"]["number"], 2);
+    assert_eq!(out["types"]["object"], 2);
+    assert_eq!(out["types"]["array"], 1);
+    assert_eq!(out["types"]["null"], 1);
+    assert!(out["pretty"].as_str().unwrap().contains("\"k\""));
+
+    // msgpack：b64 二进制。fixmap { "k": 1 } = 0x81 0xa1 'k' 0x01
+    let mp = [0x81u8, 0xa1, 0x6b, 0x01];
+    let out = decode_record(&rec(json!({"mime_type": "application/msgpack", "response_body_b64": b64(&mp)}))).unwrap();
+    assert_eq!(out["decoder"], "msgpack");
+    assert_eq!(out["value"]["k"], 1);
+
+    // grpc：0x00 压缩标志 + 4 字节大端长度 + 5 字节消息体（无 schema 不解字段）
+    let gp = [0x00u8, 0, 0, 0, 5, 0x0a, 0x03, 0x61, 0x62, 0x63];
+    let out = decode_record(&rec(json!({"mime_type": "application/grpc", "response_body_b64": b64(&gp)}))).unwrap();
+    assert_eq!(out["decoder"], "grpc");
+    assert_eq!(out["frame_count"], 1);
+    assert_eq!(out["frames"][0]["compressed"], false);
+    assert_eq!(out["frames"][0]["length"], 5);
+
+    // base64-text：纯文本 b64 兜底
+    let out = decode_record(&rec(json!({"mime_type": "text/html", "response_body_b64": b64(b"<html>ok</html>")}))).unwrap();
+    assert_eq!(out["decoder"], "base64-text");
+    assert_eq!(out["text"], "<html>ok</html>");
+
+    // 无响应体的记录：没有解码器命中
+    assert!(decode_record(&rec(json!({"mime_type": null}))).is_none());
+
+    assert_eq!(
+        decoders(),
+        vec!["sse", "json", "msgpack", "grpc", "base64-text"],
+        "枚举顺序是契约：兜底链的优先级"
+    );
+}
+
+/// P3：WS text 分片（opcode 0 = continuation）重组进同连接同方向的最后一条
+/// text 帧；binary 分片保持独立帧；send 方向的分片绝不挂到 recv 帧上。
+/// 吸收决策在 `packet_capture::push_frame`（persist 行保持原样，重组是读时
+/// 语义），所以这里直接测 `FrameStore::append_continuation` 本体。
+#[test]
+fn ws_continuation_reassembles_text_fragments_into_host() {
+    use forxybrowser_lib::packet_store::{FrameStore, WsFrame};
+
+    let frame = |kind: &str, opcode: Option<i64>, payload: &str| WsFrame {
+        id: String::new(),
+        ts: String::new(),
+        ws_id: "ws1".into(),
+        url: "wss://api.example.com/socket".into(),
+        direction: "recv".into(),
+        kind: kind.into(),
+        opcode,
+        payload: payload.into(),
+        len: 0,
+        truncated: false,
+        target_id: None,
+        target_title: None,
+    };
+
+    let mut st = FrameStore::default();
+    st.insert(frame("text", Some(1), "hello "));
+    assert!(st.append_continuation("ws1", "recv", "world"), "text 帧可吸收分片");
+    assert_eq!(st.len(), 1, "分片被吸收进宿主，不落新帧");
+    let host = st.by_ws("ws1").next().unwrap();
+    assert_eq!(host.payload, "hello world");
+    assert_eq!(host.len, 11);
+    assert!(!host.truncated);
+
+    // binary 消息：分片不拼（b64 无法安全按字节对齐拼接）→ 调用方退回独立成帧
+    st.insert(frame("binary", Some(2), "AAAA"));
+    assert!(!st.append_continuation("ws1", "recv", "BBBB"));
+    st.insert(frame("other", Some(0), "BBBB"));
+    assert_eq!(st.len(), 3);
+
+    // send 方向的分片只找 send 方向的宿主，绝不跨方向挂错
+    let mut send_req = frame("text", Some(1), "req ");
+    send_req.direction = "send".into();
+    st.insert(send_req);
+    let mut frag = frame("other", Some(0), "uation");
+    frag.direction = "send".into();
+    assert!(!st.append_continuation("ws1", "recv", &frag.payload), "recv 已是 binary 消息");
+    assert!(st.append_continuation("ws1", "send", &frag.payload));
+    assert_eq!(st.len(), 4);
+    let send_host = st
+        .by_ws("ws1")
+        .find(|f| f.direction == "send" && f.kind == "text")
+        .unwrap();
+    assert_eq!(send_host.payload, "req uation");
+
+    // 未知的连接：吸收失败，调用方退回独立成帧
+    assert!(!st.append_continuation("ws-other", "recv", "x"));
+}
+
 /// 历史装载：只从 JSONL **尾部**读 N 条（不整文件读入），读回来与实时抓包共用
 /// 同一份索引，因此搜索 / get / status 一视同仁。
 #[test]

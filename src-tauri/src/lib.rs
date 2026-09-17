@@ -26,6 +26,7 @@ mod detect;
 mod extensions;
 pub mod fetch_intercept;
 pub mod packet_capture;
+pub mod packet_decode;
 pub mod packet_diff;
 /// P0 数据面：抓包记录的主存储与索引。`packet_capture` 通过它持有记录，
 /// 并 re-export `PacketRecord` / `PacketSummary` / `PacketQuery` 以保持
@@ -2953,6 +2954,13 @@ fn packet_get(profile_id: String, id: String) -> Result<Value, String> {
     crate::packet_capture::get(&profile_id, &id).map_err(|e| e.to_string())
 }
 
+/// P3：本地结构化解码一条记录的响应体（REST
+/// GET /profiles/:id/packets/:pid/decoded）。纯本地，不联网。
+#[tauri::command]
+fn packet_decode(profile_id: String, id: String) -> Result<Value, String> {
+    crate::packet_capture::decode(&profile_id, &id).map_err(|e| e.to_string())
+}
+
 /// AI protocol analysis of one or more captured packets (REST
 /// POST /profiles/:id/packets/analyze). Requires the opt-in setting.
 #[tauri::command]
@@ -4032,6 +4040,7 @@ pub fn run() {
             packet_configure,
             packet_list,
             packet_get,
+            packet_decode,
             packet_clear,
             packet_load_persisted,
             packet_frames,

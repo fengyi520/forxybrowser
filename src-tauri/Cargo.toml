@@ -40,6 +40,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "json", "stream"] }
 base64 = "0.22"
+# P3 body decoder registry: MessagePack → serde_json::Value (packet_decode.rs).
+# rmpv（依赖 rmp）提供带类型的 Value 与全量消费的 read_value。
+rmpv = "1"
 # Local automation HTTP API (axum) + JWT bearer auth. `ws` powers the live
 # packet-capture stream (GET /ws/packets).
 axum = { version = "0.7", features = ["ws"] }

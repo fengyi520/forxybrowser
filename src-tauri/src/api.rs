@@ -2674,6 +2674,16 @@ async fn get_packet_ep(Path((id, pid)): Path<(String, String)>) -> ApiResult {
     }
 }
 
+/// GET /profiles/:id/packets/:pid/decoded — locally decode the response body
+/// into structured form (SSE events, JSON shape, msgpack, gRPC frames, or
+/// base64-to-text). Runs on the machine, no AI involved.
+async fn decode_packet_ep(Path((id, pid)): Path<(String, String)>) -> ApiResult {
+    match crate::packet_capture::decode(&id, &pid) {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(err(StatusCode::NOT_FOUND, e.to_string())),
+    }
+}
+
 /// DELETE /profiles/:id/packets — clear the in-memory buffer + JSONL file.
 async fn clear_packets_ep(Path(id): Path<String>) -> ApiResult {
     Ok(Json(crate::packet_capture::clear(&id)))
@@ -3943,6 +3953,7 @@ fn api_router() -> Router {
         .route("/profiles/:id/packets/analyze", post(packet_analyze_ep))
         .route("/profiles/:id/packets/export.har", get(export_packets_har_ep))
         .route("/profiles/:id/packets/:pid", get(get_packet_ep))
+        .route("/profiles/:id/packets/:pid/decoded", get(decode_packet_ep))
         .route("/profiles/:id/ws-frames", get(list_frames_ep).delete(clear_frames_ep))
         .route(
             "/profiles/:id/breakpoint",
