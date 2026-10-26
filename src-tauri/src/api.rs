@@ -3630,7 +3630,46 @@ async fn cache_whitelist_list_ep() -> ApiResult {
         "defaults": crate::public_cache::DEFAULT_WHITELIST_PREFIXES,
         "learned_prefixes": crate::public_cache::learned_prefixes(),
         "auto_learn": crate::public_cache::auto_learn_enabled(),
+        "enabled": crate::public_cache::cache_enabled(),
+        "scope": crate::public_cache::cache_scope(),
     })))
+}
+
+/// PUT /cache-whitelist/enabled — 公共缓存总开关。关掉之后既不缓存也不回放，
+/// 而且 CDP 侧一个 pattern 都不挂，静态资源恢复 Chromium 的并发预取与 HTTP
+/// 缓存查找（与原生 Chrome 对齐）。
+async fn cache_whitelist_enabled_ep(Json(body): Json<Value>) -> ApiResult {
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "body needs enabled: true|false"))?;
+    let out = crate::public_cache::set_cache_enabled(enabled)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(Json(out))
+}
+
+/// PUT /cache-whitelist/scope — 缓存作用域。`profile` = 同一个 profile 内复用、
+/// 跨 profile 隔离（批量注册场景的正确值，ChatGPT 的 bundle 按 AB 实验组
+/// 编译，跨账号复用等于聚类）；`global` = 回到跨 profile 共享。
+async fn cache_whitelist_scope_ep(Json(body): Json<Value>) -> ApiResult {
+    let scope = body
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "body needs scope: global|profile"))?;
+    let out = crate::public_cache::set_cache_scope(scope)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(Json(out))
+}
+
+/// POST /net-rules/unblock-signals — 一键解除所有 profile 上「掐断 OpenAI
+/// 风控信号线」的拦截（Statsig 事件上报 / AB 实验分流 / 遥测 / sentinel）。
+/// 这类规则省下的流量只有几 KB，代价是服务端完全看不到客户端的行为事件。
+async fn net_rules_unblock_signals_ep() -> ApiResult {
+    let out = crate::fetch_intercept::unblock_signal_domains_all()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
 }
 
 /// PUT /cache-whitelist/auto-learn — 打开/关闭自动学习。Body: { enabled: bool }。
@@ -4271,6 +4310,9 @@ fn api_router() -> Router {
         .route("/projects/cache-entries", get(global_cache_entries_ep))
         .route("/projects/cache", delete(clear_global_cache_ep))
         .route("/cache-whitelist", get(cache_whitelist_list_ep).put(cache_whitelist_set_ep))
+        .route("/cache-whitelist/enabled", put(cache_whitelist_enabled_ep))
+        .route("/cache-whitelist/scope", put(cache_whitelist_scope_ep))
+        .route("/net-rules/unblock-signals", post(net_rules_unblock_signals_ep))
         .route("/cache-whitelist/reset", post(cache_whitelist_reset_ep))
         .route("/cache-whitelist/auto-learn", put(cache_whitelist_auto_learn_ep))
         .route("/projects/:id/traffic-stats", delete(reset_traffic_stats_ep))

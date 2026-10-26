@@ -51,6 +51,15 @@ export type PacketRecord = PacketSummary & {
   timings?: PacketTimings | null;
   remote_ip?: string | null;
   remote_port?: number | null;
+  /** 命中缓存（未走真实网络）。 */
+  cached?: boolean;
+  /** 缓存命中来源：public-cache | disk | memory | revalidated。 */
+  cache_source?: string | null;
+  /**
+   * 请求发起者（CDP initiator，已裁剪）：type + url + 前 5 帧调用栈。
+   * 回答「这个请求为什么会出现」——只有 URL 判不出是业务代码发的还是 SDK 发的。
+   */
+  initiator?: { type?: string; url?: string; stack?: string[] } | null;
 };
 
 export type PacketCaptureConfig = {

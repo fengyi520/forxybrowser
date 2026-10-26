@@ -1903,6 +1903,17 @@ export const zh: Record<string, string> = {
   "Ask about running windows, profiles, proxies or cookies… (paste an image with Ctrl+V)":
     "询问运行中的窗口、环境、代理或 Cookies…（截图后可直接 Ctrl+V 粘进来）",
   "Auto-learn new static CDN folders": "自动学习新的静态 CDN 目录",
+  "Enable public cache": "启用公共缓存",
+  "When off, nothing is cached or replayed and no interception is attached to those assets — static resources load concurrently again and hit the browser's own HTTP cache, exactly like a real browser. It costs traffic (every environment re-downloads the assets) but removes every difference the cache introduced.":
+    "关闭后既不缓存也不回放，这些资源上也不再挂拦截 —— 静态资源恢复并发加载，并重新命中浏览器自身的 HTTP 缓存，与原生 Chrome 完全一致。代价是流量（每个环境都要重下资源），换来的是缓存带来的所有差异都被抹掉。",
+  "Sharing scope": "共享作用域",
+  "Per profile": "按环境隔离",
+  "Shared across profiles": "跨环境共享",
+  "ChatGPT bundles are compiled per A/B experiment, so the file hash encodes the experiment version. Sharing one copy across accounts is a clustering signal — pick per profile for bulk registration.":
+    "ChatGPT 的 bundle 按 A/B 实验组编译，文件名 hash 本身就编码了实验版本。跨账号共用同一份是明显的聚类信号 —— 批量注册请选「按环境隔离」。",
+  "Public cache enabled": "公共缓存已启用",
+  "Public cache disabled": "公共缓存已禁用",
+  "Cache sharing scope updated": "缓存共享作用域已更新",
   "On by default. A folder is learned only after two different profiles downloaded static files from it, and only when every response passed the cache gates (static MIME, no session cookie, no no-store, HTTP 200, no query string). Learned folders are cached exactly like the ones added by hand, and can be forgotten at any time — so a site changing its asset path (chatgpt.com/cdn → chatgpt.com/unauth-mweb/assets) is handled automatically instead of re-downloading every run.":
     "默认开启。一个目录要被两个不同环境下载过、且每次响应都通过缓存闸门（静态 MIME、无会话 Cookie、非 no-store、HTTP 200、URL 不带 query）才会被学习。学到的目录和手动添加的走完全相同的缓存逻辑，随时可以忘掉；这样站点换资源路径（如 chatgpt.com/cdn → chatgpt.com/unauth-mweb/assets）会被自动跟上，而不是每轮重复下载。",
   "Learned folders ({n})": "已学习目录（{n}）",

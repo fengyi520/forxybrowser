@@ -2825,6 +2825,8 @@ fn cache_whitelist_list() -> Result<Value, String> {
         "defaults": crate::public_cache::DEFAULT_WHITELIST_PREFIXES,
         "learned_prefixes": crate::public_cache::learned_prefixes(),
         "auto_learn": crate::public_cache::auto_learn_enabled(),
+        "enabled": crate::public_cache::cache_enabled(),
+        "scope": crate::public_cache::cache_scope(),
     }))
 }
 
@@ -2832,6 +2834,33 @@ fn cache_whitelist_list() -> Result<Value, String> {
 #[tauri::command]
 fn cache_whitelist_auto_learn(enabled: bool) -> Result<Value, String> {
     crate::public_cache::set_auto_learn(enabled).map_err(|e| e.to_string())
+}
+
+/// 打开/关闭公共缓存总开关。关掉之后既不缓存也不回放，CDP 侧一个 pattern
+/// 都不挂，静态资源恢复 Chromium 的并发预取与 HTTP 缓存查找。
+#[tauri::command]
+fn cache_whitelist_enabled(enabled: bool) -> Result<Value, String> {
+    let out = crate::public_cache::set_cache_enabled(enabled).map_err(|e| e.to_string())?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(out)
+}
+
+/// 切换公共缓存作用域。`profile` = 同一个 profile 内复用、跨 profile 隔离
+/// （ChatGPT 的 bundle 按 AB 实验组编译、hash 编码实验版本，跨账号复用等于
+/// 把不同账号聚成同一个簇）；`global` = 回到跨 profile 共享。
+#[tauri::command]
+fn cache_whitelist_scope(scope: String) -> Result<Value, String> {
+    let out = crate::public_cache::set_cache_scope(&scope).map_err(|e| e.to_string())?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(out)
+}
+
+/// 一键解除所有 profile 上「掐断 OpenAI 风控信号线」的拦截（Statsig 事件
+/// 上报 / A-B 实验分流 / 遥测 / sentinel）。这类规则省下的流量只有几 KB，
+/// 代价是服务端完全看不到这个客户端的行为事件。
+#[tauri::command]
+fn net_rules_unblock_signals() -> Result<Value, String> {
+    crate::fetch_intercept::unblock_signal_domains_all().map_err(|e| e.to_string())
 }
 
 /// 忘掉一条自动学习到的前缀（手填列表不动）。
@@ -4817,6 +4846,9 @@ pub fn run() {
             cache_whitelist_set,
             cache_whitelist_reset,
             cache_whitelist_auto_learn,
+            cache_whitelist_enabled,
+            cache_whitelist_scope,
+            net_rules_unblock_signals,
             project_traffic_stats_reset,
             cache_whitelist_forget,
             cache_whitelist_clear_learned,

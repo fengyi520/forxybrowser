@@ -14,6 +14,8 @@ type Assertion = {
   kind: string;
   url?: string | null;
   method?: string | null;
+  /** 只有 order_before 用：后置接口（要求 url 先出现、second_url 后出现）。 */
+  second_url?: string | null;
   value?: unknown;
   label?: string | null;
 };
@@ -27,6 +29,8 @@ type RunResult = {
   failed: number;
   duration_ms: number;
   observed: number;
+  /** 失败时自动归档的抓包名；有它就能把本次流量原样捞回来复盘。 */
+  archive?: string | null;
   note: string;
   results: AssertionResult[];
 };
@@ -94,9 +98,33 @@ const FALLBACK_KINDS: KindSpec[] = [
   { kind: "max_duration_ms", label: "最慢不超过 (ms)", needs_value: "number", hint: "匹配范围内最大耗时不超过该值" },
   { kind: "min_requests", label: "请求数不少于", needs_value: "number", hint: "匹配请求条数下限" },
   { kind: "max_requests", label: "请求数不多于", needs_value: "number", hint: "匹配请求条数上限" },
+  { kind: "count_equals", label: "恰好出现 N 次", needs_value: "number", hint: "幂等检查：多一次是重复提交，少一次是没发出" },
+  { kind: "order_before", label: "A 先于 B", needs_value: null, hint: "URL 是前置接口，「后置接口」填 B" },
+  { kind: "json_path", label: "响应字段 (JSON)", needs_value: "json", hint: "值填 JSON：{\"path\":\"$.data.token\",\"op\":\"exists\"}" },
 ];
 
-type AssertionDraft = { kind: string; url: string; method: string; value: string; label: string };
+/** 需要「后置接口」的断言类型。只有 order_before 有第二个 URL。 */
+const NEEDS_SECOND_URL = new Set(["order_before"]);
+
+const VALUE_LABEL: Record<string, string> = {
+  number: "值（数字）",
+  text: "值（文本）",
+  json: "值（JSON）",
+};
+const VALUE_PLACEHOLDER: Record<string, string> = {
+  number: "200",
+  text: "success",
+  json: '{"path":"$.data.token","op":"exists"}',
+};
+
+type AssertionDraft = {
+  kind: string;
+  url: string;
+  method: string;
+  secondUrl: string;
+  value: string;
+  label: string;
+};
 
 type CaseDraft = {
   id?: string;
@@ -105,6 +133,7 @@ type CaseDraft = {
   ruleSet: string;
   windowSec: string;
   clearBefore: boolean;
+  archiveOnFailure: boolean;
   assertions: AssertionDraft[];
 };
 
@@ -115,7 +144,8 @@ function emptyDraft(): CaseDraft {
     ruleSet: "",
     windowSec: "10",
     clearBefore: true,
-    assertions: [{ kind: "no_server_errors", url: "", method: "", value: "", label: "" }],
+    archiveOnFailure: true,
+    assertions: [{ kind: "no_server_errors", url: "", method: "", secondUrl: "", value: "", label: "" }],
   };
 }
 
@@ -127,11 +157,14 @@ function toDraft(c: TestCase): CaseDraft {
     ruleSet: c.rule_set ?? "",
     windowSec: String(Math.round((c.window_ms ?? 10000) / 1000)),
     clearBefore: c.clear_before ?? true,
+    archiveOnFailure: (c as { archive_on_failure?: boolean }).archive_on_failure ?? true,
     assertions: c.assertions.map((a) => ({
       kind: a.kind,
       url: a.url ?? "",
       method: a.method ?? "",
-      value: a.value == null ? "" : String(a.value),
+      secondUrl: a.second_url ?? "",
+      // json_path 的 value 是对象，用 String() 会变成 "[object Object]"。
+      value: a.value == null ? "" : typeof a.value === "string" ? a.value : JSON.stringify(a.value),
       label: a.label ?? "",
     })),
   };
@@ -146,10 +179,19 @@ function draftToInput(d: CaseDraft, kinds: KindSpec[]) {
       const raw = a.value.trim();
       if (spec?.needs_value === "number" && raw) value = Number(raw);
       else if (spec?.needs_value === "text" && raw) value = raw;
+      else if (spec?.needs_value === "json" && raw) {
+        try {
+          value = JSON.parse(raw);
+        } catch {
+          // 非法 JSON 原样送到后端，由 validate() 给出中文报错
+          value = raw;
+        }
+      }
       return {
         kind: a.kind,
         url: a.url.trim() || null,
         method: a.method.trim() || null,
+        second_url: NEEDS_SECOND_URL.has(a.kind) ? a.secondUrl.trim() || null : null,
         value,
         label: a.label.trim() || null,
       };
@@ -162,6 +204,7 @@ function draftToInput(d: CaseDraft, kinds: KindSpec[]) {
     rule_set: d.ruleSet.trim() || null,
     window_ms: Math.max(1, Math.min(600, Math.round(winSec))) * 1000,
     clear_before: d.clearBefore,
+    archive_on_failure: d.archiveOnFailure,
     assertions,
   };
 }
@@ -255,6 +298,11 @@ function CaseEditor({
           checked={draft.clearBefore}
           onChange={(v) => set("clearBefore", v)}
         />
+        <Switch
+          label="失败时自动归档本次抓包（报告里会带上归档名）"
+          checked={draft.archiveOnFailure}
+          onChange={(v) => set("archiveOnFailure", v)}
+        />
 
         <div className="mb-1 mt-2 border-t border-stroke-soft-200 pt-3 text-label-xs text-text-sub-600">断言</div>
         <div className="flex flex-col gap-3">
@@ -291,10 +339,11 @@ function CaseEditor({
                   <Field label="方法" value={a.method} onChange={(v) => setAssertion(i, { method: v })} placeholder="POST" />
                   {spec?.needs_value ? (
                     <Field
-                      label={spec.needs_value === "number" ? "值（数字）" : "值（文本）"}
+                      label={VALUE_LABEL[spec.needs_value] ?? "值"}
                       value={a.value}
                       onChange={(v) => setAssertion(i, { value: v })}
-                      placeholder={spec.needs_value === "number" ? "200" : "success"}
+                      placeholder={VALUE_PLACEHOLDER[spec.needs_value] ?? ""}
+                      mono={spec.needs_value === "json"}
                     />
                   ) : (
                     <div>
@@ -303,6 +352,17 @@ function CaseEditor({
                     </div>
                   )}
                 </div>
+                {NEEDS_SECOND_URL.has(a.kind) && (
+                  <div className="mt-2">
+                    <Field
+                      label="后置接口（必须晚于上面的 URL 出现）"
+                      value={a.secondUrl}
+                      onChange={(v) => setAssertion(i, { secondUrl: v })}
+                      placeholder="*/api/profile*"
+                      mono
+                    />
+                  </div>
+                )}
                 {spec && <p className="m-0 mt-1.5 text-[10.5px] text-text-soft-400">{spec.hint}</p>}
               </div>
             );
@@ -314,7 +374,15 @@ function CaseEditor({
             mode="stroke"
             size="small"
             leftIcon={<AddIcon className="size-3.5" />}
-            onClick={() => setDraft((d) => ({ ...d, assertions: [...d.assertions, { kind: "url_present", url: "", method: "", value: "", label: "" }] }))}
+            onClick={() =>
+              setDraft((d) => ({
+                ...d,
+                assertions: [
+                  ...d.assertions,
+                  { kind: "url_present", url: "", method: "", secondUrl: "", value: "", label: "" },
+                ],
+              }))
+            }
           >
             添加断言
           </Button>
@@ -690,6 +758,12 @@ export function TestCasesPage() {
                       <div className="mt-2 ml-1 flex flex-col gap-1 border-l-2 border-stroke-soft-200 pl-3">
                         {c.last_run.note && (
                           <div className="text-[10.5px] text-warning-base">{c.last_run.note}</div>
+                        )}
+                        {c.last_run.archive && (
+                          <div className="text-[10.5px] text-text-sub-600">
+                            失败现场已归档：<span className="font-mono text-text-strong-950">{c.last_run.archive}</span>
+                            <span className="text-text-soft-400"> — 抓包台 → 归档 → 装载即可复盘</span>
+                          </div>
                         )}
                         {c.last_run.results.map((r, i) => (
                           <div key={i} className="flex items-start gap-2 text-[11px]">

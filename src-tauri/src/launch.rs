@@ -360,12 +360,16 @@ async fn launch_profile_synced_inner(
         Err(e) => eprintln!("[launcher] bookmarks skipped: {e}"),
     }
 
-    // Disable WebGPU when profile omits `webgpu` (matches real Linux Chrome).
-    let webgpu_present = raw
+    // WebGPU：真实 Windows/macOS Chrome 恒有 `navigator.gpu`，缺了就是一行
+    // JS 探针即中的破绽。旧逻辑是「档案没写 `webgpu` 字段就禁用」，等于让
+    // 几乎所有档案默认带上这个破绽。现在改成**只有显式写了 `webgpu: false`
+    // 才禁用**；字段缺失一律按「有 WebGPU」处理。
+    let webgpu_disabled = raw
         .get("webgpu")
-        .map(|v| !v.is_null())
+        .and_then(|v| v.as_bool())
+        .map(|on| !on)
         .unwrap_or(false);
-    if !webgpu_present {
+    if webgpu_disabled {
         cmd.arg("--disable-features=WebGPU");
     }
 

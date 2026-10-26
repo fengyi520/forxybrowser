@@ -28,6 +28,49 @@ const TIMING_ROWS: { key: keyof NonNullable<PacketRecord["timings"]>; label: str
   { key: "receive", label: "接收数据", color: "#378add" },
 ];
 
+/** 缓存命中来源。与 `cached`（有没有走真实网络）是两个口径：这条是"哪一层"。 */
+const CACHE_SOURCE_LABEL: Record<string, string> = {
+  "public-cache": "公共缓存命中",
+  disk: "磁盘缓存",
+  memory: "内存缓存",
+  revalidated: "304 复用",
+};
+
+/** 按名字取头（CDP 给的大小写不保证一致）。 */
+function headerOf(headers: Record<string, string> | undefined, name: string): string | undefined {
+  if (!headers) return undefined;
+  const hit = Object.keys(headers).find((k) => k.toLowerCase() === name.toLowerCase());
+  return hit ? headers[hit] : undefined;
+}
+
+/** 请求头 Cookie：`a=1; b=2` → 名字/值列表。 */
+function cookiePairs(raw: string | undefined): { name: string; value: string }[] {
+  if (!raw) return [];
+  return raw
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+      const i = s.indexOf("=");
+      return i < 0 ? { name: s, value: "" } : { name: s.slice(0, i).trim(), value: s.slice(i + 1) };
+    });
+}
+
+/** Set-Cookie：首段是 name=value，其余是 Domain/Path/Expires 等属性。 */
+function setCookieParts(raw: string): { name: string; value: string; attrs: string } {
+  const segs = raw
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const head = segs[0] ?? "";
+  const i = head.indexOf("=");
+  return {
+    name: i < 0 ? head : head.slice(0, i),
+    value: i < 0 ? "" : head.slice(i + 1),
+    attrs: segs.slice(1).join("; "),
+  };
+}
+
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="min-w-0">
@@ -47,6 +90,105 @@ function Block({ label, text, empty }: { label: string; text: string; empty: str
         </pre>
       ) : (
         <p className="m-0 mt-1 rounded-lg bg-bg-weak-50 p-2.5 text-paragraph-xs text-text-soft-400">{empty}</p>
+      )}
+    </div>
+  );
+}
+
+/// 请求发起者。回答「这个请求为什么会出现」——风控排查上报源时，光有 URL 判不出
+/// 是页面业务发的还是第三方 SDK 发的，栈才是证据。
+function InitiatorBlock({ initiator }: { initiator: NonNullable<PacketRecord["initiator"]> }) {
+  if (!initiator.type && !initiator.url && !initiator.stack?.length) return null;
+  return (
+    <div className="rounded-lg bg-bg-weak-50 p-2.5">
+      <div className="flex items-center gap-1.5">
+        <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">发起者</div>
+        {initiator.type && (
+          <span className="rounded-[4px] bg-bg-soft-200 px-1.5 py-px font-mono text-[10.5px] text-text-sub-600">
+            {initiator.type}
+          </span>
+        )}
+      </div>
+      {initiator.url && (
+        <code className="mono mt-1 block break-all text-[10.5px] text-text-sub-600">{initiator.url}</code>
+      )}
+      {!!initiator.stack?.length && (
+        <div className="mt-1 flex flex-col gap-0.5">
+          {initiator.stack.map((f, i) => (
+            <code key={i} className="mono block break-all text-[10.5px] text-text-soft-400">
+              {f}
+            </code>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/// Cookie 视图：请求带去了什么、响应改写了什么。
+///
+/// 多 profile 场景下这是"session 有没有串"的第一现场 —— 同一个 URL 在两个
+/// profile 里带的 Cookie 不同才是正常的，相同才说明隔离没生效。
+function CookieBlock({ record }: { record: PacketRecord }) {
+  const sent = cookiePairs(headerOf(record.request_headers, "cookie"));
+  const raw = headerOf(record.response_headers, "set-cookie");
+  const setList = raw
+    ? raw
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map(setCookieParts)
+    : [];
+  if (!sent.length && !setList.length) {
+    return (
+      <div className="rounded-lg bg-bg-weak-50 p-2.5">
+        <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">Cookie</div>
+        <div className="mt-1 text-[10.5px] text-text-soft-400">
+          本次请求未带 Cookie，响应也没有 Set-Cookie
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-2 rounded-lg bg-bg-weak-50 p-2.5">
+      <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">Cookie</div>
+      {sent.length > 0 && (
+        <div className="flex flex-col gap-0.5">
+          <div className="text-[10.5px] text-text-sub-600">请求带去 {sent.length} 个</div>
+          {sent.map((c) => (
+            <code key={c.name} className="mono block break-all text-[10.5px] text-text-sub-600">
+              <span className="text-text-strong-950">{c.name}</span>
+              <span className="text-text-soft-400">=</span>
+              {c.value}
+            </code>
+          ))}
+        </div>
+      )}
+      {setList.length > 0 && (
+        <div className="flex flex-col gap-0.5">
+          <div className="text-[10.5px] text-text-sub-600">响应下发 {setList.length} 个</div>
+          {setList.map((c) => {
+            const before = sent.find((s) => s.name === c.name);
+            const tag = !before ? "新增" : before.value === c.value ? "未变" : "改写";
+            const cls =
+              tag === "新增"
+                ? "bg-success-alpha-10 text-success-base"
+                : tag === "改写"
+                  ? "bg-warning-alpha-10 text-warning-base"
+                  : "bg-bg-soft-200 text-text-soft-400";
+            return (
+              <div key={c.name} className="flex items-start gap-1.5">
+                <span className={`shrink-0 rounded-[4px] px-1 py-px text-[10px] ${cls}`}>{tag}</span>
+                <code className="mono min-w-0 break-all text-[10.5px] text-text-sub-600">
+                  <span className="text-text-strong-950">{c.name}</span>
+                  <span className="text-text-soft-400">=</span>
+                  {c.value}
+                  {c.attrs && <span className="text-text-soft-400"> · {c.attrs}</span>}
+                </code>
+              </div>
+            );
+          })}
+        </div>
       )}
     </div>
   );
@@ -413,6 +555,11 @@ export function PacketDetailPanel({
                   {record.protocol}
                 </span>
               )}
+              {record.cache_source && (
+                <span className="rounded-[4px] bg-success-alpha-10 px-1.5 py-px text-[10.5px] font-medium text-success-base ring-1 ring-inset ring-success-alpha-24">
+                  {CACHE_SOURCE_LABEL[record.cache_source] ?? record.cache_source}
+                </span>
+              )}
               {record.error && (
                 <span className="rounded-[4px] bg-error-alpha-10 px-1.5 py-px text-[10.5px] font-medium text-error-base ring-1 ring-inset ring-error-alpha-24">
                   {record.error}
@@ -442,6 +589,9 @@ export function PacketDetailPanel({
                 <Field label="来源">{record.target_title || `tab:${record.target_id?.slice(0, 8)}`}</Field>
               )}
             </div>
+
+            {record.initiator && <InitiatorBlock initiator={record.initiator} />}
+            <CookieBlock record={record} />
 
             <div className="flex items-center gap-2">
               <Button

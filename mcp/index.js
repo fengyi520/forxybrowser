@@ -492,6 +492,28 @@ server.tool(
 );
 
 server.tool(
+  "unblock_openai_signal_rules",
+  "Remove every interception rule that blocks OpenAI's risk signals (Statsig event reporting / AB experiment assignment / telemetry / sentinel) across all profiles. Those rules save a few KB of traffic but leave the server with a blank behavioural profile for the account, which is a strong bot signal and commonly gets a registration blocked at the email step. Run this before a registration attempt that is being rejected.",
+  {},
+  async () => text(await api(`/net-rules/unblock-signals`, { method: "POST" })),
+);
+
+server.tool(
+  "set_public_cache_scope",
+  "Configure the shared public-asset cache. `scope: \"profile\"` reuses cached assets only inside one profile (cross-account reuse of ChatGPT bundles is a clustering signal); `scope: \"global\"` shares them across every profile. `enabled: false` turns the public cache off entirely, which also stops the CDP interception of those assets so they load concurrently again like a real browser.",
+  { scope: z.enum(["global", "profile"]).optional(), enabled: z.boolean().optional() },
+  async ({ scope, enabled }) => {
+    if (scope) {
+      await api(`/cache-whitelist/scope`, { method: "PUT", body: { scope } });
+    }
+    if (typeof enabled === "boolean") {
+      await api(`/cache-whitelist/enabled`, { method: "PUT", body: { enabled } });
+    }
+    return text(await api(`/cache-whitelist`));
+  },
+);
+
+server.tool(
   "list_network_rule_sets",
   "List saved network rule sets (named bundles of interception rules that can be applied to any profile). Rule sets are persisted, so a fault-injection or mocking setup can be reused across environments and runs.",
   {},
@@ -985,7 +1007,7 @@ server.tool(
 
 server.tool(
   "save_test_case",
-  "Create or update a test case. Body: { id? (omit to create), name, description?, rule_set? (name of a saved network rule set), throttle? {latency_ms,download_bps,upload_bps,offline}, window_ms? (1000-600000, default 10000), script_id? (automation script that drives the flow), clear_before? (default true), assertions: [{kind, url?, method?, value?, label?}] }. Assertion kinds: status_is, no_server_errors, no_request_failures, url_present, url_absent, body_contains, max_duration_ms, min_requests, max_requests.",
+  "Create or update a test case. Body: { id? (omit to create), name, description?, rule_set? (name of a saved network rule set), throttle? {latency_ms,download_bps,upload_bps,offline}, window_ms? (1000-600000, default 10000), script_id? (automation script that drives the flow), clear_before? (default true), archive_on_failure? (default true: on failure the captured traffic is archived under a name carried in the run result and the HTML report), assertions: [{kind, url?, method?, second_url?, value?, label?}] }. Assertion kinds: status_is, no_server_errors, no_request_failures, url_present, url_absent, body_contains, max_duration_ms, min_requests, max_requests, count_equals (exact count — catches duplicate submits), order_before (url must appear before second_url), json_path (value = {path: \"$.data.token\", op: \"exists\"|\"eq\"|\"neq\"|\"contains\"|\"type\", expect?}).",
   { input: z.record(z.string(), z.any()) },
   async ({ input }) => text(await api(`/test-cases`, { method: "POST", body: input })),
 );

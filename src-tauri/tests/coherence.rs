@@ -4,11 +4,12 @@
 //! via build.rs `rustc-link-arg-tests`.
 
 use forxybrowser_lib::coherence::{
-    check_static, normalize_plat, platform_matches, platform_value_matches, score, CoherenceIssue,
+    check_anti_detection, check_static, normalize_plat, platform_matches, platform_value_matches,
+    score, CoherenceIssue,
 };
 use forxybrowser_lib::{
-    agent_media as am, http_cache_stats as hcs, packet_ai as pai, packet_store as ps,
-    public_cache as pc, set_config_root_for_test, set_data_root,
+    agent_media as am, fetch_intercept as fi, http_cache_stats as hcs, packet_ai as pai,
+    packet_store as ps, public_cache as pc, set_config_root_for_test, set_data_root,
 };
 use serde_json::{json, Map, Value};
 
@@ -1679,6 +1680,7 @@ fn test_case_assertions_pass_and_fail_as_expected() {
             id: "p1".into(),
             method: "POST".into(),
             url: "https://api.example.com/v1/login".into(),
+            ts: "2026-01-01T00:00:01.000Z".into(),
             status: Some(200),
             error: None,
             duration_ms: Some(310),
@@ -1687,6 +1689,7 @@ fn test_case_assertions_pass_and_fail_as_expected() {
             id: "p2".into(),
             method: "GET".into(),
             url: "https://api.example.com/v1/profile".into(),
+            ts: "2026-01-01T00:00:02.000Z".into(),
             status: Some(500),
             error: None,
             duration_ms: Some(1400),
@@ -1695,6 +1698,7 @@ fn test_case_assertions_pass_and_fail_as_expected() {
             id: "p3".into(),
             method: "POST".into(),
             url: "https://api.example.com/v1/track".into(),
+            ts: "2026-01-01T00:00:03.000Z".into(),
             status: None,
             error: Some("Failed".into()),
             duration_ms: None,
@@ -1710,7 +1714,18 @@ fn test_case_assertions_pass_and_fail_as_expected() {
         kind: kind.into(),
         url: url.map(str::to_string),
         method: None,
+        second_url: None,
         value,
+        label: None,
+    };
+    /// `order_before` 需要后置接口，单独一条构造入口 —— 它和 `mk` 唯一的差别
+    /// 就是 second_url，混进 mk 反而会让每个调用点都要多写一个 None。
+    let order = |before: &str, after: &str| Assertion {
+        kind: "order_before".into(),
+        url: Some(before.into()),
+        method: None,
+        second_url: Some(after.into()),
+        value: None,
         label: None,
     };
     let run = |a: &Assertion| tc::evaluate(a, &obs, &body);
@@ -1740,6 +1755,25 @@ fn test_case_assertions_pass_and_fail_as_expected() {
     let r = run(&mk("no_server_errors", None, None));
     assert!(!r.passed && !r.label.is_empty());
     assert!(r.detail.contains("500"), "detail: {}", r.detail);
+
+    // ---- 本次新增的判定深度 ----
+    // 幂等：login 恰好 1 次通过，要求 2 次失败
+    assert!(run(&mk("count_equals", Some("*/v1/login"), Some(json!(1)))).passed);
+    assert!(!run(&mk("count_equals", Some("*/v1/login"), Some(json!(2)))).passed);
+    // 顺序：login(第1条) 先于 profile(第2条)；反过来则失败
+    assert!(run(&order("*/v1/login", "*/v1/profile")).passed);
+    assert!(!run(&order("*/v1/profile", "*/v1/login")).passed);
+    // 缺 second_url / 缺 url 都要判失败并说明，不能默默当成通过
+    let bad = run(&mk("order_before", Some("*/v1/login"), None));
+    assert!(!bad.passed && bad.detail.contains("second_url"), "detail: {}", bad.detail);
+    // JSON 路径：p1 的响应体 {"ok":true,"token":"abc"}
+    assert!(run(&mk("json_path", Some("*/v1/login"), Some(json!({"path": "$.token"})))).passed);
+    assert!(run(&mk("json_path", Some("*/v1/login"), Some(json!({"path": "$.token", "op": "eq", "expect": "abc"})))).passed);
+    assert!(!run(&mk("json_path", Some("*/v1/login"), Some(json!({"path": "$.token", "op": "eq", "expect": "zzz"})))).passed);
+    assert!(!run(&mk("json_path", Some("*/v1/login"), Some(json!({"path": "$.nope"})))).passed);
+    assert!(run(&mk("json_path", Some("*/v1/login"), Some(json!({"path": "$.ok", "op": "type", "expect": "boolean"})))).passed);
+    // 响应体不是 JSON 的（p2/p3 没有 body）→ 一条都解析不出来 = 失败
+    assert!(!run(&mk("json_path", Some("*/v1/track"), Some(json!({"path": "$.a"})))).passed);
 }
 
 /// 用例 CRUD 与校验。
@@ -1760,10 +1794,12 @@ fn test_case_crud_and_validation() {
         window_ms: None,
         script_id: None,
         clear_before: None,
+        archive_on_failure: None,
         assertions: vec![tc::Assertion {
             kind: kind.into(),
             url: None,
             method: None,
+            second_url: None,
             value,
             label: None,
         }],
@@ -1796,7 +1832,31 @@ fn test_case_crud_and_validation() {
 
     assert!(tc::delete(&saved.id).unwrap()["removed"] == true);
     assert_eq!(tc::list().unwrap().len(), 0);
-    assert_eq!(tc::kinds()["kinds"].as_array().unwrap().len(), 9);
+    // 断言种类清单。原来这里只断言了数量（9），后来新增 count_equals /
+    // order_before / json_path 三种却没改数字，门禁一直红着。改成逐个断言
+    // 存在 —— 种类清单才是这份数据真正要守的东西。
+    let kinds: Vec<String> = tc::kinds()["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["kind"].as_str().unwrap_or_default().to_string())
+        .collect();
+    for k in [
+        "status_is",
+        "no_server_errors",
+        "no_request_failures",
+        "url_present",
+        "url_absent",
+        "body_contains",
+        "max_duration_ms",
+        "min_requests",
+        "max_requests",
+        "count_equals",
+        "order_before",
+        "json_path",
+    ] {
+        assert!(kinds.iter().any(|x| x == k), "缺少断言种类 {k}：{kinds:?}");
+    }
 
     set_config_root_for_test(None);
     let _ = fs::remove_dir_all(&root);
@@ -3396,6 +3456,7 @@ fn test_case_evaluation_is_served_by_one_snapshot() {
             id: p["id"].as_str().unwrap().to_string(),
             method: p["method"].as_str().unwrap().to_string(),
             url: p["url"].as_str().unwrap().to_string(),
+            ts: p["ts"].as_str().unwrap_or("").to_string(),
             status: p["status"].as_u64().map(|s| s as u16),
             error: p["error"].as_str().map(str::to_string),
             duration_ms: p["duration_ms"].as_i64(),
@@ -3407,6 +3468,7 @@ fn test_case_evaluation_is_served_by_one_snapshot() {
         kind: "body_contains".into(),
         url: Some("*/v1/item/3".into()),
         method: None,
+        second_url: None,
         value: Some(json!("\"n\":3")),
         label: None,
     };
@@ -4224,4 +4286,163 @@ fn device_memory_must_be_chrome_quantised() {
     assert!(check_live(&cfg8, &live, false, None)
         .iter()
         .all(|i| i.field != "device_memory.live"));
+}
+
+// ---------------------------------------------------------------------------
+// 反检测专项（2026-10-27）：内部一致 ≠ 不会被风控识别
+// ---------------------------------------------------------------------------
+
+/// 公共缓存的 profile 作用域：同一条 URL 在不同 profile 下落到不同条目，
+/// 跨账号不再复用同一份 bundle。ChatGPT 的 bundle 按 AB 实验组编译、hash
+/// 编码实验版本，跨账号复用 = 服务端一眼看出这是同一批账号。
+#[test]
+fn public_cache_profile_scope_isolates_accounts() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("scope");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    pc::reset_whitelist().expect("defaults");
+
+    let url = "https://cdn.openai.com/common/fonts/openai-sans/v3/OpenAISans-Medium.woff2";
+    let hdrs = [
+        json!({ "name": "Content-Type", "value": "application/octet-stream" }),
+        json!({ "name": "Cache-Control", "value": "public, max-age=3600" }),
+    ];
+    let body = b"/* font */".to_vec();
+
+    // global 作用域：跨 profile 共享（旧行为）
+    pc::set_cache_scope("global").expect("scope");
+    assert!(pc::store(url, 200, &hdrs, &body, Some("p1"), "profileA").expect("store"));
+    assert!(
+        pc::lookup_scoped(url, "profileB").is_some(),
+        "global 作用域下应当跨 profile 共享"
+    );
+
+    // profile 作用域：同 profile 复用，跨 profile 隔离
+    pc::set_cache_scope("profile").expect("scope");
+    assert!(pc::store(url, 200, &hdrs, &body, Some("p1"), "profileA").expect("store"));
+    assert!(pc::lookup_scoped(url, "profileA").is_some(), "同 profile 内应当命中");
+    assert!(
+        pc::lookup_scoped(url, "profileB").is_none(),
+        "跨 profile 绝不能命中同一份 bundle"
+    );
+
+    let _ = pc::reset_whitelist();
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 公共缓存总开关：关掉之后白名单为空、eligible 全拒，CDP 侧一个 pattern
+/// 都不挂 —— 静态资源因此恢复 Chromium 的并发预取与 HTTP 缓存查找。
+#[test]
+fn public_cache_master_switch_disables_everything() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("switch");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    pc::reset_whitelist().expect("defaults");
+    assert!(!pc::whitelist_prefixes().is_empty(), "默认应当有白名单");
+
+    pc::set_cache_enabled(false).expect("disable");
+    assert!(pc::whitelist_prefixes().is_empty(), "总开关关闭后白名单必须为空");
+    assert!(!pc::eligible("https://cdn.openai.com/x.woff2", "GET", "Font"));
+    assert!(!pc::eligible("https://chatgpt.com/cdn/assets/x.js", "GET", "Script"));
+
+    pc::set_cache_enabled(true).expect("enable");
+    assert!(!pc::whitelist_prefixes().is_empty(), "重新打开后白名单要回来");
+    assert!(pc::eligible("https://cdn.openai.com/x.woff2", "GET", "Font"));
+
+    let _ = pc::reset_whitelist();
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 风控信号线守卫：Statsig 事件上报 / AB 实验分流 / 遥测 / sentinel 被本地
+/// block 时，服务端收不到这个客户端的任何行为事件 —— 这是 2026-10-26 风控
+/// 归因里权重最高的一条主因。识别要准，解除要能一键做完且不误伤别的规则。
+#[test]
+fn openai_signal_line_blocks_are_detected_and_removable() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("signals");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+
+    let mk = |id: &str, url: &str| fi::NetRule {
+        id: id.into(),
+        url: url.into(),
+        method: None,
+        block: Some("BlockedByClient".into()),
+        request: None,
+        response: None,
+        fault: None,
+    };
+    fi::set_rule("prof-sig", &mk("lite-statsig", "*://chatgpt.com/ces/v1/*")).expect("rule");
+    fi::set_rule("prof-sig", &mk("lite-ab", "*://ab.chatgpt.com/*")).expect("rule");
+    fi::set_rule("prof-sig", &mk("lite-ok", "*://chatgpt.com/cdn/*")).expect("rule");
+
+    let blocked = fi::blocked_signal_domains("prof-sig");
+    assert_eq!(blocked.len(), 2, "两条信号线规则应被识别：{blocked:?}");
+    assert!(blocked.iter().any(|u| u.contains("ces/v1")));
+    assert!(blocked.iter().any(|u| u.contains("ab.chatgpt.com")));
+
+    let out = fi::unblock_signal_domains("prof-sig").expect("unblock");
+    assert_eq!(out.get("count").and_then(|v| v.as_u64()), Some(2));
+    assert!(fi::blocked_signal_domains("prof-sig").is_empty());
+    assert_eq!(
+        fi::list_rules("prof-sig").expect("list").get("count").and_then(|v| v.as_u64()),
+        Some(1),
+        "无关规则必须保留"
+    );
+
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 反检测专项自检：WebGPU 缺失、软件渲染这两条必须报 error；
+/// 非安全上下文（data:/about: 页面）不判 WebGPU —— 那里 `navigator.gpu`
+/// 本来就不存在，判了是误报。
+#[test]
+fn anti_detection_flags_webgpu_and_software_renderer() {
+    let cfg = obj(json!({
+        "navigator": { "platform": "Windows", "user_agent": UA_WIN }
+    }));
+    let actual = json!({
+        "context": { "secure": true },
+        "webgpu": { "present": false },
+        "webgl": {
+            "renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))",
+            "software": true
+        }
+    });
+    let issues = check_anti_detection(&cfg, &actual, "prof-none");
+    assert!(
+        issues.iter().any(|i| i.field == "webgpu.present"),
+        "WebGPU 缺失必须报：{issues:?}"
+    );
+    assert!(
+        issues.iter().any(|i| i.field == "webgl.software_renderer"),
+        "软件渲染必须报：{issues:?}"
+    );
+
+    // 非安全上下文不判 WebGPU
+    let insecure = json!({ "context": { "secure": false }, "webgpu": { "present": false } });
+    let issues2 = check_anti_detection(&cfg, &insecure, "prof-none");
+    assert!(
+        !issues2.iter().any(|i| i.field == "webgpu.present"),
+        "非安全上下文不该误报 WebGPU"
+    );
+
+    // 档案显式声明 webgpu=false 才允许缺失
+    let cfg_off = obj(json!({
+        "navigator": { "platform": "Windows", "user_agent": UA_WIN },
+        "webgpu": false
+    }));
+    let issues3 = check_anti_detection(&cfg_off, &actual, "prof-none");
+    assert!(
+        !issues3.iter().any(|i| i.field == "webgpu.present"),
+        "显式关掉 WebGPU 不该报错"
+    );
 }

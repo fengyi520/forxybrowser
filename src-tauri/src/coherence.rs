@@ -105,6 +105,9 @@ pub async fn run_for(profile_id: &str) -> Result<CoherenceReport> {
                     }
                 }
                 issues.extend(check_live(&cfg, &actual, proxy_bound, proxy_exit_ip.as_deref()));
+                // 反检测专项：内部一致 ≠ 不会被风控识别（WebGPU / 软件渲染 /
+                // UA 与内核版本 / 信号线被掐，四条盲区）。
+                issues.extend(check_anti_detection(&cfg, &actual, profile_id));
             }
             Err(e) => issues.push(CoherenceIssue::info(
                 "live",
@@ -993,6 +996,144 @@ fn check_fonts_live(
             None,
         ));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Anti-detection: the checks a self-consistent fingerprint still fails
+// ---------------------------------------------------------------------------
+
+/// 反检测专项检查。
+///
+/// 现有自检验的是**内部一致性**（"JS 说的和配置写的是否一致"），所以一份
+/// 自洽的档案照样会被风控识别 —— 2026-10-26 的评估里，六个主因有四个正好
+/// 落在自检的盲区。这一组专门补那四个盲区：
+///
+/// 1. `webgpu.present` — 真实 Windows/macOS Chrome 恒有 `navigator.gpu`，
+///    缺失是一行 JS 探针即中的破绽。
+/// 2. `webgl.software_renderer` — SwiftShader / llvmpipe 等软件渲染等于自曝
+///    "这台机器没有 GPU"，与桌面档案的画像自相矛盾。
+/// 3. `browser.version.engine` — UA 声明的 Chrome 主版本必须等于引擎实际
+///    版本；不等就说明 UA 是假的（内核升级后最容易单边漂移）。
+/// 4. `net_rules.signal_block` — 网络规则掐断了 OpenAI 的 Statsig / AB /
+///    遥测三条信号线，服务端因此收不到任何行为事件。
+pub fn check_anti_detection(
+    cfg: &Map<String, Value>,
+    actual: &Value,
+    profile_id: &str,
+) -> Vec<CoherenceIssue> {
+    let mut out = Vec::new();
+    let a = actual.as_object();
+    check_webgpu_live(cfg, a, &mut out);
+    check_software_renderer(a, &mut out);
+    check_engine_version_match(cfg, &mut out);
+    check_signal_rules(profile_id, &mut out);
+    out
+}
+
+/// WebGPU 存在性。旧版启动逻辑在档案没写 `webgpu` 字段时就加
+/// `--disable-features=WebGPU`，等于默认给所有档案留一个「这台机器没有
+/// WebGPU」的破绽，一行 JS 探针即可命中。
+fn check_webgpu_live(
+    cfg: &Map<String, Value>,
+    a: Option<&Map<String, Value>>,
+    out: &mut Vec<CoherenceIssue>,
+) {
+    let Some(a) = a else { return };
+    // `navigator.gpu` 是 [SecureContext] 属性：data:/about: 页面里本来就不
+    // 存在，在那里判定等于误报。只在安全上下文下判。
+    let secure = a
+        .get("context")
+        .and_then(|c| c.get("secure"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !secure {
+        return;
+    }
+    let Some(gpu) = a.get("webgpu").and_then(|v| v.as_object()) else { return };
+    if gpu.get("error").is_some() {
+        return;
+    }
+    if gpu.get("present").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return;
+    }
+    // 档案显式声明 webgpu=false 才允许没有（少数平台确实没有）。
+    if cfg.get("webgpu").and_then(|v| v.as_bool()) == Some(false) {
+        return;
+    }
+    let platform = str_at(cfg.get("navigator").and_then(|v| v.as_object()), "platform").unwrap_or("桌面");
+    out.push(CoherenceIssue::error(
+        "webgpu.present",
+        format!("档案平台是 {platform}，真实浏览器该平台恒有 navigator.gpu，但实测探测不到——启动参数禁用了 WebGPU，一行 JS 探针即可识别"),
+        Some("navigator.gpu 存在".to_string()),
+        Some("navigator.gpu 缺失".to_string()),
+    ));
+}
+
+/// WebGL 是不是软件渲染。桌面档案内核目录里带着 `vk_swiftshader.dll`，
+/// WebGPU 一被禁，WebGL 就可能回落到 SwiftShader —— 那等于自曝无 GPU。
+fn check_software_renderer(
+    a: Option<&Map<String, Value>>,
+    out: &mut Vec<CoherenceIssue>,
+) {
+    let Some(a) = a else { return };
+    let Some(webgl) = a.get("webgl").and_then(|v| v.as_object()) else { return };
+    if webgl.get("error").is_some() {
+        return;
+    }
+    if !webgl.get("software").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return;
+    }
+    let renderer = webgl.get("renderer").and_then(|v| v.as_str()).unwrap_or("(未知)");
+    out.push(CoherenceIssue::error(
+        "webgl.software_renderer",
+        format!("WebGL 渲染器是 {renderer}（软件渲染）——等于自曝这台机器没有 GPU，与桌面档案的平台族伪装自相矛盾"),
+        Some("硬件 GPU 渲染器".to_string()),
+        Some(renderer.to_string()),
+    ));
+}
+
+/// UA 声明的 Chrome 主版本必须与引擎实际版本一致。内核升级后如果档案还写着
+/// 旧版本号，请求头里的 `Sec-CH-UA` 与 TLS 指纹 / HTTP2 行为就会对不上 ——
+/// 服务端一眼就能看出「UA 是假的」，这正是 UA 双写（内核伪装 + CDP override）
+/// 最脆的地方。
+fn check_engine_version_match(
+    cfg: &Map<String, Value>,
+    out: &mut Vec<CoherenceIssue>,
+) {
+    let ua = str_at(cfg.get("navigator").and_then(|v| v.as_object()), "user_agent").unwrap_or("");
+    let Some(major) = ua
+        .split("Chrome/")
+        .nth(1)
+        .and_then(|v| v.split('.').next())
+        .map(|v| v.to_string())
+    else {
+        return;
+    };
+    let engine = crate::runtime::chromium_version();
+    let Some(engine_major) = engine.split('.').next().map(|v| v.to_string()) else { return };
+    if engine_major.is_empty() || major == engine_major {
+        return;
+    }
+    out.push(CoherenceIssue::error(
+        "browser.version.engine",
+        format!("档案 UA 声明 Chrome/{major}，但引擎实际是 {engine}——UA 与内核版本不一致，Sec-CH-UA 与 TLS/HTTP2 指纹会对不上"),
+        Some(format!("Chrome/{engine_major}")),
+        Some(format!("Chrome/{major}")),
+    ));
+}
+
+/// 网络规则是否掐断了 OpenAI 的风控信号线。
+fn check_signal_rules(profile_id: &str, out: &mut Vec<CoherenceIssue>) {
+    let blocked = crate::fetch_intercept::blocked_signal_domains(profile_id);
+    if blocked.is_empty() {
+        return;
+    }
+    out.push(CoherenceIssue::error(
+        "net_rules.signal_block",
+        format!("网络规则掐断了 OpenAI 的信号线 [{}]——服务端收不到这个客户端的任何行为事件（Statsig 上报 / AB 分流 / 遥测），账号画像全空；真人 100% 会发这些请求", blocked.join(", ")),
+        Some("不拦截风控信号线".to_string()),
+        Some(blocked.join(", ")),
+    ));
 }
 
 /// Which platform's proprietary fonts must be absent, for the issue's

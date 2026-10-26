@@ -58,51 +58,135 @@ pub static DEFAULT_WHITELIST_PREFIXES: &[&str] = &[
     "https://cdn.openai.com/",
 ];
 
-/// 运行时白名单（懒加载：首次读取时载入 `cache-whitelist.json`）。
-/// 语义是**整体替换**而不是合并：配置文件里存了非空列表就用它，否则回落默认值。
-/// 设置页从默认值起步编辑，所以正常路径下默认前缀不会丢；用户删掉某条默认
-/// 前缀是明确表达「不要它」，合并语义反而会把它复活。
-static WHITELIST: std::sync::LazyLock<Mutex<Option<Vec<String>>>> =
+/// 公共缓存的运行时配置（懒加载：首次读取时载入 `cache-whitelist.json`）。
+///
+/// 三个字段，缺省时一律取**安全档**：
+/// - `enabled`：总开关。false 时公共缓存整体停用 —— 不缓存、不回放，而且
+///   `fetch_enable_patterns` 一个 pattern 都不挂，静态资源因此恢复 Chromium
+///   的并发预取与 HTTP 缓存查找。被 CDP 拦截的请求会跳过 HTTP 缓存查找，
+///   资源也会被逐个串行化，这两点都与原生 Chrome 的行为不一致。
+/// - `scope`：`global` = 跨 profile 共享同一份缓存；`profile` = 只在同一个
+///   profile 内复用。**ChatGPT 的 bundle 按 AB 实验组编译、hash 编码实验版本，
+///   跨账号复用等于把不同账号聚成同一个簇** —— 批量注册场景必须用 `profile`。
+/// - `prefixes`：手填前缀，语义是**整体替换**而不是合并：配置文件里存了
+///   非空列表就用它，否则回落默认值。设置页从默认值起步编辑，所以正常路径下
+///   默认前缀不会丢；用户删掉某条默认前缀是明确表达「不要它」，合并语义
+///   反而会把它复活。
+#[derive(Clone, Debug)]
+struct CacheConfig {
+    enabled: bool,
+    scope: String,
+    prefixes: Vec<String>,
+}
+
+static WHITELIST: std::sync::LazyLock<Mutex<Option<CacheConfig>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 
 fn whitelist_path() -> Result<PathBuf> {
     Ok(store::config_root()?.join("cache-whitelist.json"))
 }
 
-/// 手填/默认那部分前缀（`cache-whitelist.json` 的 `prefixes`）。
-/// 语义是**整体替换**：文件里有非空列表就用它，否则回落默认值。
-fn base_whitelist() -> Vec<String> {
+/// 读配置并缓存到进程内存。文件缺失或字段缺失时的默认值取安全档：
+/// **公共缓存默认关闭、作用域默认按 profile 隔离**。显式设置白名单
+/// （`set_whitelist` / `reset_whitelist`）视为用户主动开启，会把 `enabled`
+/// 置回 true。
+fn load_config() -> CacheConfig {
     let mut g = WHITELIST.lock().unwrap_or_else(|p| p.into_inner());
     if g.is_none() {
-        let mut saved: Vec<String> = Vec::new();
+        let mut cfg = CacheConfig {
+            enabled: false,
+            scope: "profile".to_string(),
+            prefixes: DEFAULT_WHITELIST_PREFIXES.iter().map(|s| s.to_string()).collect(),
+        };
         if let Ok(p) = whitelist_path() {
             if let Ok(body) = fs::read_to_string(&p) {
                 if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    if let Some(e) = v.get("enabled").and_then(|x| x.as_bool()) {
+                        cfg.enabled = e;
+                    }
+                    if let Some(s) = v.get("scope").and_then(|x| x.as_str()) {
+                        if s == "global" || s == "profile" {
+                            cfg.scope = s.to_string();
+                        }
+                    }
                     if let Some(arr) = v.get("prefixes").and_then(|x| x.as_array()) {
-                        saved = arr
-                            .iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect();
+                        let saved: Vec<String> =
+                            arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+                        if !saved.is_empty() {
+                            cfg.prefixes = saved;
+                        }
                     }
                 }
             }
         }
-        *g = Some(if saved.is_empty() {
-            DEFAULT_WHITELIST_PREFIXES
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            saved
-        });
+        *g = Some(cfg);
     }
-    g.clone().unwrap_or_default()
+    g.clone().unwrap_or_else(|| CacheConfig {
+        enabled: false,
+        scope: "profile".to_string(),
+        prefixes: Vec::new(),
+    })
+}
+
+/// 手填/默认那部分前缀（`cache-whitelist.json` 的 `prefixes`）。
+/// 语义是**整体替换**：文件里有非空列表就用它，否则回落默认值。
+fn base_whitelist() -> Vec<String> {
+    load_config().prefixes
+}
+
+/// 公共缓存总开关。false 时 `whitelist_prefixes()` 返回空 → `eligible()`
+/// 全部拒绝 → 既不缓存也不回放，CDP 侧一个 pattern 都不挂。
+pub fn cache_enabled() -> bool {
+    load_config().enabled
+}
+
+/// 缓存作用域：`global`（跨 profile 共享）或 `profile`（profile 内复用）。
+pub fn cache_scope() -> String {
+    load_config().scope
+}
+
+/// 打开/关闭公共缓存总开关（不影响已落盘的条目）。
+pub fn set_cache_enabled(on: bool) -> Result<Value> {
+    // 先单独加载一次再取锁：`load_config()` 自己也要锁 WHITELIST，而 Mutex
+    // 不可重入 —— 持有锁时再调它就是自死锁（整个 public_cache 测试组会一起挂起）。
+    load_config();
+    {
+        let mut g = WHITELIST.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cfg) = g.as_mut() {
+            cfg.enabled = on;
+        }
+    }
+    save_whitelist_file()?;
+    Ok(json!({ "ok": true, "enabled": on }))
+}
+
+/// 切换缓存作用域。`profile` = 同一个 profile 内复用、跨 profile 隔离
+/// （批量注册场景的正确值）；`global` = 回到跨 profile 共享。
+pub fn set_cache_scope(scope: &str) -> Result<Value> {
+    let scope = scope.trim().to_ascii_lowercase();
+    if scope != "global" && scope != "profile" {
+        return Err(anyhow!("缓存作用域只能是 global 或 profile：{scope}"));
+    }
+    // 同上：先加载再取锁，Mutex 不可重入。
+    load_config();
+    {
+        let mut g = WHITELIST.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cfg) = g.as_mut() {
+            cfg.scope = scope.clone();
+        }
+    }
+    save_whitelist_file()?;
+    Ok(json!({ "ok": true, "scope": scope }))
 }
 
 /// 当前生效的白名单 = 手填/默认 ∪ 自动学习到的目录。
 /// 两者共用同一套缓存逻辑：学习只是把「这个目录里的静态资源是公开的」这条结论
 /// 写下来，真正落盘仍要过 `store()` 的全部闸门。
+/// 总开关关闭时返回空 —— 上游 `eligible()` / `fetch_enable_patterns()` 都靠它。
 pub fn whitelist_prefixes() -> Vec<String> {
+    if !cache_enabled() {
+        return Vec::new();
+    }
     let mut out = base_whitelist();
     for p in learned_prefixes() {
         if !out.contains(&p) {
@@ -159,15 +243,19 @@ fn load_learn_state(st: &mut LearnState) {
 }
 
 /// 落盘：手填列表 + 已学习 + 开关一起写。任何一处变更都走这里，避免互相覆盖。
+/// `enabled` / `scope` 也在这里落盘 —— 少了这两个字段，下次任何一次白名单
+/// 编辑都会把总开关和作用域打回默认值。
 fn save_whitelist_file() -> Result<()> {
-    let prefixes = base_whitelist();
+    let cfg = load_config();
     let (learned, auto) = {
         let mut g = LEARN.lock().unwrap_or_else(|p| p.into_inner());
         load_learn_state(&mut g);
         (g.learned.clone(), g.auto)
     };
     let body = serde_json::to_string_pretty(&json!({
-        "prefixes": prefixes,
+        "enabled": cfg.enabled,
+        "scope": cfg.scope,
+        "prefixes": cfg.prefixes,
         "learned": learned,
         "auto_learn": auto,
     }))?;
@@ -404,6 +492,8 @@ fn validate_prefix(p: &str) -> Result<()> {
 }
 
 /// 整体设置白名单（去空、去重、校验），持久化并刷新内存。
+/// 显式设置白名单 = 用户主动要开公共缓存，所以 `enabled` 置回 true；
+/// `scope` 原样保留（隔离与共享是两件事，不该被白名单编辑顺带改掉）。
 pub fn set_whitelist(prefixes: Vec<String>) -> Result<Value> {
     let mut cleaned: Vec<String> = Vec::new();
     for raw in prefixes {
@@ -416,15 +506,24 @@ pub fn set_whitelist(prefixes: Vec<String>) -> Result<Value> {
             cleaned.push(p);
         }
     }
-    *WHITELIST.lock().unwrap_or_else(|p| p.into_inner()) = Some(cleaned.clone());
+    // 同上：先加载再取锁，Mutex 不可重入。
+    load_config();
+    {
+        let mut g = WHITELIST.lock().unwrap_or_else(|p| p.into_inner());
+        let scope = g.as_ref().map(|c| c.scope.clone()).unwrap_or_else(|| "profile".into());
+        *g = Some(CacheConfig { enabled: true, scope, prefixes: cleaned.clone() });
+    }
     // 走统一落盘入口，别把 learned / auto_learn 覆盖掉
     save_whitelist_file()?;
     Ok(json!({ "ok": true, "count": cleaned.len(), "prefixes": cleaned }))
 }
 
-/// 恢复默认白名单。
+/// 恢复默认白名单。作用域一并回到 `global`（旧的跨 profile 共享语义），
+/// 需要隔离时用 `set_cache_scope("profile")` 单独切。
 pub fn reset_whitelist() -> Result<Value> {
-    set_whitelist(DEFAULT_WHITELIST_PREFIXES.iter().map(|s| s.to_string()).collect())
+    let out = set_whitelist(DEFAULT_WHITELIST_PREFIXES.iter().map(|s| s.to_string()).collect())?;
+    set_cache_scope("global")?;
+    Ok(out)
 }
 
 /// 这些技术性 cookie 不含账号/会话数据，带它们的响应仍可缓存。
@@ -820,6 +919,33 @@ pub fn cache_key(url: &str) -> String {
     hex(&h.finalize())
 }
 
+/// 作用域隔离后的缓存键。`scope` 为空串时等价于 `cache_key(url)`（全局共享）。
+///
+/// `profile` 作用域把 profile id 掺进摘要：同一条 URL 在不同 profile 下落到
+/// 不同条目，**跨账号不再复用同一份 bundle** —— 这是「ChatGPT 的 bundle 按
+/// AB 实验组编译、hash 编码实验版本」这类聚类证据的根治点。key 长度仍是 64
+/// 位十六进制，分片目录结构与旧的全局条目完全一致，`entries()` / `clear()`
+/// 因此不需要改。
+pub fn scoped_cache_key(url: &str, scope: &str) -> String {
+    if scope.is_empty() {
+        return cache_key(url);
+    }
+    let mut h = Sha256::new();
+    h.update(url.as_bytes());
+    h.update([0u8]);
+    h.update(scope.as_bytes());
+    hex(&h.finalize())
+}
+
+/// 当前作用域下应当使用的 key 片段：`global` 作用域为空串（全局共享），
+/// `profile` 作用域为 profile id（profile 内复用、跨 profile 隔离）。
+fn scope_key(profile: &str) -> String {
+    match cache_scope().as_str() {
+        "profile" => profile.to_string(),
+        _ => String::new(),
+    }
+}
+
 fn entry_paths(key: &str) -> (PathBuf, PathBuf) {
     let base = store::data_root()
         .map(|r| r.join("global-cache"))
@@ -852,10 +978,21 @@ fn now_secs() -> u64 {
 }
 
 /// 命中缓存：返回合成响应所需的状态码/白名单头/body。过期条目顺手清理。
+/// 不看作用域 —— 这是全局键上的旧条目入口，供存量数据与测试使用。
 pub fn lookup(url: &str) -> Option<CachedResponse> {
-    let key = cache_key(url);
-    let _guard = entry_lock(&key);
-    let (meta_path, body_path) = entry_paths(&key);
+    lookup_by_key(url, &cache_key(url))
+}
+
+/// 按当前作用域查找。`profile` 作用域下只有同一个 profile 写入的条目会命中，
+/// 跨账号复用被彻底切断。
+pub fn lookup_scoped(url: &str, profile: &str) -> Option<CachedResponse> {
+    let sk = scope_key(profile);
+    lookup_by_key(url, &scoped_cache_key(url, &sk))
+}
+
+fn lookup_by_key(url: &str, key: &str) -> Option<CachedResponse> {
+    let _guard = entry_lock(key);
+    let (meta_path, body_path) = entry_paths(key);
     let meta_str = fs::read_to_string(&meta_path).ok()?;
     let entry: CachedEntry = serde_json::from_str(&meta_str).ok()?;
     // Earlier versions discarded Vary, so their entries cannot prove they
@@ -1002,7 +1139,10 @@ pub fn store(
         body_sha256: Some(body_digest(body)),
         headers,
     };
-    let key = cache_key(url);
+    // 作用域隔离：`profile` 作用域下同一条 URL 在不同 profile 落到不同条目，
+    // 跨账号不再复用同一份 bundle —— ChatGPT 的 bundle 按 AB 实验组编译、
+    // hash 编码实验版本，共享它等于把不同账号聚成同一个簇。
+    let key = scoped_cache_key(url, &scope_key(profile));
     let _guard = entry_lock(&key);
     let (meta_path, body_path) = entry_paths(&key);
     if let Some(dir) = meta_path.parent() {

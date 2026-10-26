@@ -221,6 +221,10 @@ pub fn brief(v: &Value) -> Value {
         "duration_ms": v.get("duration_ms"),
         "error": v.get("error"),
         "cached": v.get("cached"),
+        "cache_source": v.get("cache_source"),
+        // 发起者是"这个请求为什么会在这儿"的直接证据，AI 分析上报源时
+        // 比 URL 有用得多；栈已在前段裁到 5 帧，不会撑爆 prompt。
+        "initiator": v.get("initiator"),
     })
 }
 

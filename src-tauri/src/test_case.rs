@@ -30,7 +30,12 @@ const WINDOW_MAX_MS: u64 = 600_000;
 const MAX_OBSERVED: usize = 5_000;
 
 /// Every assertion kind the runner understands.
-pub const ASSERT_KINDS: [&str; 9] = [
+///
+/// 前 9 条是「存在性 / 计数 / 内容」——它们只看得见"有没有"。
+/// 后 3 条是本次补的**判定深度**：`count_equals` 抓重复提交（幂等），
+/// `order_before` 抓流程顺序（A 必须先于 B），`json_path` 抓响应契约里的
+/// 具体字段——注册/登录这类流程真正会坏的就是这三处。
+pub const ASSERT_KINDS: [&str; 12] = [
     "status_is",
     "no_server_errors",
     "no_request_failures",
@@ -40,6 +45,9 @@ pub const ASSERT_KINDS: [&str; 9] = [
     "max_duration_ms",
     "min_requests",
     "max_requests",
+    "count_equals",
+    "order_before",
+    "json_path",
 ];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -52,6 +60,11 @@ pub struct Assertion {
     /// Optional method filter (GET/POST/...).
     #[serde(default)]
     pub method: Option<String>,
+    /// `order_before` 的**后一个** URL：本断言要求 `url` 先出现、`second_url`
+    /// 后出现。只有 `order_before` 读它，其余断言留空（"先于谁"这个问题对
+    /// 计数 / 内容类断言没有意义）。
+    #[serde(default)]
+    pub second_url: Option<String>,
     /// Expected value: status code, substring, threshold or count.
     #[serde(default)]
     pub value: Option<Value>,
@@ -82,6 +95,10 @@ pub struct TestCase {
     /// should only see this run's traffic).
     #[serde(default = "default_true")]
     pub clear_before: bool,
+    /// 失败时自动归档本次抓包（默认开）。断言判完就清缓冲，判失败了却没有
+    /// 现场，等于只能看着一条 FAIL 猜原因 —— 归档把"判定"闭环成"留证"。
+    #[serde(default = "default_true")]
+    pub archive_on_failure: bool,
     pub assertions: Vec<Assertion>,
     #[serde(default)]
     pub created_at: String,
@@ -116,6 +133,10 @@ pub struct RunResult {
     pub duration_ms: u64,
     /// Packets seen in the observation window.
     pub observed: usize,
+    /// 失败时自动归档的抓包名（`packet-archives/<name>`）。有它就能把这次运行
+    /// 的完整流量原样捞回来复盘，不用再复现一次。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
     /// Setup/teardown notes (script did not finish, script failed to start, ...).
     #[serde(default)]
     pub note: String,
@@ -185,6 +206,8 @@ pub struct CaseInput {
     #[serde(default)]
     pub clear_before: Option<bool>,
     #[serde(default)]
+    pub archive_on_failure: Option<bool>,
+    #[serde(default)]
     pub assertions: Vec<Assertion>,
 }
 
@@ -209,9 +232,31 @@ fn validate(input: &CaseInput) -> Result<()> {
             ));
         }
         match a.kind.as_str() {
-            "body_contains" | "status_is" | "max_duration_ms" | "min_requests" | "max_requests" => {
+            // `json_path` 的 value 是 {path, op, expect} 对象，缺 path 就等于
+            // 什么都没断言 —— 在保存时拦住，别等跑完才在报告里看到一句"缺 path"。
+            "body_contains" | "status_is" | "max_duration_ms" | "min_requests" | "max_requests"
+            | "count_equals" => {
                 if a.value.is_none() {
                     return Err(anyhow!("断言 `{}` 需要 value", a.kind));
+                }
+            }
+            "json_path" => {
+                let path = a
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.get("path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if path.is_empty() {
+                    return Err(anyhow!("断言 json_path 的 value 需要 path（如 $.data.token）"));
+                }
+            }
+            "order_before" => {
+                let before = a.url.as_deref().map(str::trim).unwrap_or("");
+                let after = a.second_url.as_deref().map(str::trim).unwrap_or("");
+                if before.is_empty() || after.is_empty() {
+                    return Err(anyhow!("断言 order_before 需要 url（前置）和 second_url（后置）"));
                 }
             }
             _ => {}
@@ -251,6 +296,7 @@ pub fn save(input: CaseInput) -> Result<TestCase> {
         window_ms: input.window_ms.unwrap_or(WINDOW_DEFAULT_MS),
         script_id: input.script_id.filter(|s| !s.trim().is_empty()),
         clear_before: input.clear_before.unwrap_or(true),
+        archive_on_failure: input.archive_on_failure.unwrap_or(true),
         assertions: input.assertions,
         created_at,
         updated_at: now,
@@ -281,6 +327,10 @@ pub struct ObservedPacket {
     pub id: String,
     pub method: String,
     pub url: String,
+    /// RFC3339 时间戳。顺序类断言（`order_before`）靠它排序 —— 抓包列表是
+    /// 新的在前，直接用列表下标会把顺序整个反过来。旧 JSONL 没有 ts 时是空串，
+    /// 排序时统一沉到最前（见 `collect_observed`）。
+    pub ts: String,
     pub status: Option<u16>,
     pub error: Option<String>,
     pub duration_ms: Option<i64>,
@@ -293,7 +343,7 @@ pub struct ObservedPacket {
 /// 锁 + 全量反序列化 = O(n²)，还会和采集 worker 抢锁。
 fn collect_observed(profile_id: &str) -> (Vec<ObservedPacket>, HashMap<String, String>) {
     let (list, bodies) = crate::packet_capture::observe(profile_id, MAX_OBSERVED);
-    let observed = list
+    let mut observed: Vec<ObservedPacket> = list
         .get("packets")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -302,6 +352,7 @@ fn collect_observed(profile_id: &str) -> (Vec<ObservedPacket>, HashMap<String, S
                     id: p.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     method: p.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_string(),
                     url: p.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    ts: p.get("ts").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     status: p.get("status").and_then(|v| v.as_u64()).map(|s| s as u16),
                     error: p.get("error").and_then(|v| v.as_str()).map(str::to_string),
                     duration_ms: p.get("duration_ms").and_then(|v| v.as_i64()),
@@ -309,6 +360,14 @@ fn collect_observed(profile_id: &str) -> (Vec<ObservedPacket>, HashMap<String, S
                 .collect()
         })
         .unwrap_or_default();
+    // 抓包列表是「新的在前」，顺序断言要的是时间正序。缺 ts 的记录（旧 JSONL）
+    // 统一排在最前，不会把有时间戳的记录挤到后面去。
+    observed.sort_by(|a, b| match (a.ts.is_empty(), b.ts.is_empty()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => a.ts.cmp(&b.ts),
+    });
     (observed, bodies)
 }
 
@@ -354,6 +413,22 @@ fn default_label(a: &Assertion) -> String {
         "max_duration_ms" => format!("{sc} 最慢不超过 {}ms", a.value.as_ref().and_then(|v| v.as_i64()).unwrap_or(0)),
         "min_requests" => format!("{sc} 请求数 ≥ {}", a.value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0)),
         "max_requests" => format!("{sc} 请求数 ≤ {}", a.value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0)),
+        "count_equals" => format!(
+            "{sc} 恰好出现 {} 次",
+            a.value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0)
+        ),
+        "order_before" => format!(
+            "{sc} 先于 {}",
+            a.second_url.as_deref().unwrap_or("(未指定后置接口)")
+        ),
+        "json_path" => format!(
+            "{sc} 响应 {}",
+            a.value
+                .as_ref()
+                .and_then(|v| v.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("(未指定路径)")
+        ),
         other => format!("{sc} {other}"),
     }
 }
@@ -499,8 +574,201 @@ pub fn evaluate(
             let op = if a.kind == "min_requests" { "≥" } else { "≤" };
             result(a, ok, format!("实际 {count} 条，要求 {op} {want}"))
         }
+        // 幂等：重复提交是最常见也最难靠肉眼发现的回归（表单被点了两次、
+        // 重试逻辑没收敛）。`min/max_requests` 只能给出区间，判不出"恰好一次"。
+        "count_equals" => {
+            let want = a.value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if count == want {
+                result(a, true, format!("实际 {count} 次，与期望一致"))
+            } else {
+                result(
+                    a,
+                    false,
+                    format!("实际 {count} 次，期望恰好 {want} 次：{}", sample(&matched, 4)),
+                )
+            }
+        }
+        "order_before" => {
+            let before = a.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+            let after = a.second_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+            let (Some(_), Some(after)) = (before, after) else {
+                return result(
+                    a,
+                    false,
+                    "order_before 需要 url（前置接口）和 second_url（后置接口）".to_string(),
+                );
+            };
+            // `observed` 已按 ts 升序排过（见 collect_observed），下标即时间顺序。
+            let first_pos = observed.iter().position(|o| matches(a, o));
+            let after_pos = observed
+                .iter()
+                .position(|o| crate::fetch_intercept::url_match(after, &o.url));
+            match (first_pos, after_pos) {
+                (None, _) => result(a, false, format!("{} 没有出现，无法判断顺序", scope(a))),
+                (_, None) => result(a, false, format!("后置接口 `{after}` 没有出现，无法判断顺序")),
+                (Some(i), Some(j)) if i < j => result(
+                    a,
+                    true,
+                    format!("{} 首次出现在第 {} 条，早于 `{after}` 的第 {} 条", scope(a), i + 1, j + 1),
+                ),
+                (Some(i), Some(j)) => result(
+                    a,
+                    false,
+                    format!(
+                        "顺序颠倒：`{after}` 在第 {} 条，{} 在第 {} 条",
+                        j + 1,
+                        scope(a),
+                        i + 1
+                    ),
+                ),
+            }
+        }
+        "json_path" => evaluate_json_path(a, &matched, body_lookup),
         other => result(a, false, format!("未知断言类型 `{other}`")),
     }
+}
+
+/// 极简 JSON 路径求值：`$.a.b[0].c` / `a.b.c`。
+///
+/// 刻意不支持通配与过滤表达式 —— 断言要回答的是"这个字段在不在、等于什么"，
+/// 不是把它做成一门查询语言。够用且不会在用户手里长出歧义。
+fn json_path_lookup<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut rest = path
+        .trim()
+        .trim_start_matches('$')
+        .trim_start_matches('.')
+        .to_string();
+    if rest.is_empty() {
+        return Some(root);
+    }
+    let mut cur = root;
+    while !rest.is_empty() {
+        if rest.starts_with('[') {
+            let inner = &rest[1..];
+            let end = inner.find(']')?;
+            let idx: usize = inner[..end].trim().parse().ok()?;
+            cur = cur.get(idx)?;
+            rest = inner[end + 1..].trim_start_matches('.').to_string();
+        } else {
+            let end = rest.find(|c| c == '.' || c == '[').unwrap_or(rest.len());
+            let key = &rest[..end];
+            if key.is_empty() {
+                return None;
+            }
+            cur = cur.get(key)?;
+            let tail = &rest[end..];
+            rest = tail.strip_prefix('.').unwrap_or(tail).to_string();
+        }
+    }
+    Some(cur)
+}
+
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// `json_path` 的求值独立成函数：它是唯一需要「解析响应体 + 路径寻址 +
+/// 操作符比较」三步的断言，塞进 `evaluate` 的 match 会把那个函数撑得没法读。
+///
+/// 口径是「**每一条**可解析的匹配响应都要满足」（与 `status_is` 一致），
+/// 至少有一条被解析才算通过；一条都没解析出来 = 失败（多半是没开响应体抓取）。
+fn evaluate_json_path(
+    a: &Assertion,
+    matched: &[&ObservedPacket],
+    body_lookup: &dyn Fn(&str) -> Option<String>,
+) -> AssertionResult {
+    let Some(path) = a
+        .value
+        .as_ref()
+        .and_then(|v| v.get("path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return result(a, false, "json_path 需要 value.path（如 $.data.token）".to_string());
+    };
+    let op = a
+        .value
+        .as_ref()
+        .and_then(|v| v.get("op"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("exists");
+    if !matches!(op, "exists" | "eq" | "neq" | "contains" | "type") {
+        return result(
+            a,
+            false,
+            format!("未知操作符 `{op}`，可用：exists / eq / neq / contains / type"),
+        );
+    }
+    let expect = a
+        .value
+        .as_ref()
+        .and_then(|v| v.get("expect"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if matched.is_empty() {
+        return result(a, false, format!("{} 没有出现，无法检查响应体", scope(a)));
+    }
+
+    let mut parsed = 0usize;
+    for o in matched {
+        let Some(body) = body_lookup(&o.id) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        parsed += 1;
+        let got = match json_path_lookup(&v, path) {
+            Some(g) => g,
+            None => {
+                return result(
+                    a,
+                    false,
+                    format!("{} 的响应里没有 `{path}`", o.url),
+                )
+            }
+        };
+        let ok = match op {
+            "exists" => !got.is_null(),
+            "eq" => got == &expect,
+            "neq" => got != &expect,
+            "contains" => match (got.as_str(), expect.as_str()) {
+                (Some(s), Some(n)) => s.contains(n),
+                _ => false,
+            },
+            _ => json_type_name(got) == expect.as_str().unwrap_or(""),
+        };
+        if !ok {
+            let shown = if got.is_string() {
+                format!("\"{}\"", got.as_str().unwrap_or(""))
+            } else {
+                got.to_string()
+            };
+            return result(
+                a,
+                false,
+                format!("{} 的 `{path}` = {shown}，不满足 {op} {}", o.url, expect),
+            );
+        }
+    }
+    if parsed == 0 {
+        return result(
+            a,
+            false,
+            "匹配请求的响应体都不是合法 JSON（可能未开启响应体抓取）".to_string(),
+        );
+    }
+    result(
+        a,
+        true,
+        format!("{parsed} 条匹配响应的 `{path}` 都满足 {op}"),
+    )
 }
 
 // ======================= runner =======================
@@ -567,18 +835,38 @@ pub async fn run(profile_id: &str, case_id: &str) -> Result<Value> {
         let _ = crate::fetch_intercept::clear_rules(profile_id);
     }
 
+    // 5) 失败留证：把本次抓包原样归档，报告里挂上名字。
+    //
+    // 断言判完缓冲就被下一次运行清掉了，判失败却没有现场 = 只能对着一条 FAIL
+    // 猜。归档失败**不能**让整次运行判失败（成败只由断言决定），所以只记进
+    // note —— 否则"归档目录不可写"会把所有用例变成红的。
+    let passed = failed == 0;
+    let mut archive: Option<String> = None;
+    if !passed && case.archive_on_failure {
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let name = format!("case-{}-{stamp}", case.id);
+        match crate::packet_capture::archive_save(profile_id, &name) {
+            Ok(_) => archive = Some(name),
+            Err(e) => {
+                let msg = format!("失败抓包归档失败：{e}");
+                note = if note.is_empty() { msg } else { format!("{note}；{msg}") };
+            }
+        }
+    }
+
     let run = RunResult {
         at: chrono::Utc::now().to_rfc3339(),
-        passed: failed == 0,
+        passed,
         total: results.len(),
         failed,
         duration_ms: started.elapsed().as_millis() as u64,
         observed: observed.len(),
+        archive,
         note,
         results,
     };
 
-    // 5) remember the outcome on the case
+    // 6) remember the outcome on the case
     case.last_run = Some(run.clone());
     case.updated_at = chrono::Utc::now().to_rfc3339();
     let mut st = load();
@@ -668,6 +956,9 @@ pub fn kinds() -> Value {
             { "kind": "max_duration_ms", "label": "最慢不超过 (ms)", "needs_value": "number", "hint": "匹配范围内最大耗时不超过该值" },
             { "kind": "min_requests", "label": "请求数不少于", "needs_value": "number", "hint": "匹配请求条数下限" },
             { "kind": "max_requests", "label": "请求数不多于", "needs_value": "number", "hint": "匹配请求条数上限，用来抓重试风暴" },
+            { "kind": "count_equals", "label": "恰好出现 N 次", "needs_value": "number", "hint": "幂等检查：多一次是重复提交，少一次是没发出" },
+            { "kind": "order_before", "label": "A 先于 B", "needs_value": null, "hint": "URL 是前置接口，「后置接口」填 B；按抓包时间正序比较首次出现" },
+            { "kind": "json_path", "label": "响应字段 (JSON)", "needs_value": "json", "hint": "值填 {\"path\":\"$.data.token\",\"op\":\"exists\",\"expect\":...}" },
         ]
     })
 }
@@ -710,8 +1001,16 @@ fn render_run_block(run: &RunResult) -> String {
     } else {
         format!("<div class=\"note\">{}</div>", esc(&run.note))
     };
+    // 失败现场：归档名直接写进报告，拿到报告的人不用再问"当时抓到什么"。
+    let archive = match run.archive.as_deref() {
+        Some(a) => format!(
+            "<div class=\"note\">失败现场已归档：<code>{}</code> — 抓包台 → 归档 → 装载，即可复盘本次流量</div>",
+            esc(a)
+        ),
+        None => String::new(),
+    };
     format!(
-        "<p class=\"meta\">{} · 断言 {} 条（失败 {}）· 观测 {} 条请求 · 用时 {} ms · {}</p>{note}\
+        "<p class=\"meta\">{} · 断言 {} 条（失败 {}）· 观测 {} 条请求 · 用时 {} ms · {}</p>{note}{archive}\
          <table><tr><th style=\"width:70px\">结果</th><th style=\"width:38%\">断言</th><th>说明</th></tr>{rows}</table>",
         if run.passed { "<span class=\"badge pass\">通过</span>" } else { "<span class=\"badge fail\">失败</span>" },
         run.total,
@@ -745,6 +1044,10 @@ fn render_matrix_block(matrix: &Value) -> String {
                         esc(a.get("detail").and_then(|v| v.as_str()).unwrap_or("")),
                     ));
                 }
+            }
+            // 失败环境的归档名一并列出，矩阵里可以直接跳到对应现场。
+            if let Some(a) = r.pointer("/run/archive").and_then(|v| v.as_str()) {
+                detail.push_str(&format!("<div class=\"small\">归档：{}</div>", esc(a)));
             }
         }
         let cls = if ok { "pass" } else { "fail" };

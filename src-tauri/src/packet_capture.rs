@@ -675,6 +675,18 @@ fn har_entry_to_record(e: &Value) -> Option<PacketRecord> {
             })
             .unwrap_or(json!({}))
     };
+    // 导入的 HAR 只带得动"公共缓存命中"这一个缓存信号（X-Forxy-Cache: HIT）；
+    // 磁盘/内存缓存 Chromium 不写进 HAR，所以来源最多只能归因到 public-cache。
+    let cached_public = e
+        .pointer("/response/headers")
+        .and_then(|h| h.as_object())
+        .map(|h| {
+            h.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-forxy-cache")
+                    && v.as_str().map(|s| s.eq_ignore_ascii_case("HIT")).unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
     Some(PacketRecord {
         // Assigned by the store on insert; placeholder here.
         seq: 0,
@@ -709,16 +721,7 @@ fn har_entry_to_record(e: &Value) -> Option<PacketRecord> {
         body_truncated: false,
         error: None,
         encoded_data_length: e.pointer("/response/_transferSize").and_then(|v| v.as_i64()),
-        cached: e
-            .pointer("/response/headers")
-            .and_then(|h| h.as_object())
-            .map(|h| {
-                h.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("x-forxy-cache")
-                        && v.as_str().map(|s| s.eq_ignore_ascii_case("HIT")).unwrap_or(false)
-                })
-            })
-            .unwrap_or(false),
+        cached: cached_public,
         duration_ms: e.get("time").and_then(|v| v.as_i64()).filter(|t| *t >= 0),
         ttfb_ms: None,
         timings: None,
@@ -727,6 +730,9 @@ fn har_entry_to_record(e: &Value) -> Option<PacketRecord> {
         remote_port: None,
         ws_id: None,
         redirect_of: None,
+        // HAR 里没有 initiator 的概念（它只记"谁发的 URL"，不记调用栈）。
+        initiator: None,
+        cache_source: if cached_public { Some("public-cache".into()) } else { None },
     })
 }
 
@@ -1608,6 +1614,13 @@ struct Inflight {
     /// 命中缓存（公共缓存 X-Forxy-Cache: HIT，或 Chromium 磁盘/内存缓存）。
     /// 命中的请求没有走真实网络，字节不应计入"网络流量"。
     cached: bool,
+    /// 缓存命中来源（见 `PacketRecord::cache_source`）：`public-cache` /
+    /// `disk` / `memory` / `revalidated`。只在最终记录里落地，重定向的
+    /// 中间跳没有响应头可判 → `None`。
+    cache_source: Option<String>,
+    /// 请求发起者（见 `PacketRecord::initiator`），`requestWillBeSent` 时抓到
+    /// 就定下来，之后不再变。
+    initiator: Option<Value>,
     /// `Network.requestWillBeSent` monotonic timestamp (seconds).
     start_ts: Option<f64>,
     /// `Network.responseReceived` monotonic timestamp (seconds) — with
@@ -2042,6 +2055,56 @@ async fn worker_once(
 
 // ---- event folding ----
 
+/// 调用栈最多保留几帧。CDP 的 `initiator.stack.callFrames` 能到几十帧，
+/// 全存下来一条记录就几 KB —— 5000 条缓冲下是几十 MB，而"谁发的"这个问题
+/// 看前 5 帧就够了。
+const INITIATOR_STACK_FRAMES: usize = 5;
+
+/// 从 `Network.requestWillBeSent` 的 params 里裁出请求发起者。
+///
+/// 回答的是「这个请求为什么会出现」：风控排查上报源时，只有 URL 判不出是页面
+/// 业务发的还是第三方 SDK 发的。输出形态刻意压成
+/// `{ type, url, stack: ["fn@file:line:col", ...] }`，UI 竖着排就行。
+fn initiator_of(p: &Value) -> Option<Value> {
+    let ini = p.get("initiator")?;
+    if !ini.is_object() {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(t) = ini.get("type").and_then(|v| v.as_str()) {
+        out.insert("type".into(), json!(t));
+    }
+    if let Some(u) = ini.get("url").and_then(|v| v.as_str()) {
+        out.insert("url".into(), json!(u));
+    }
+    if let Some(frames) = ini.pointer("/stack/callFrames").and_then(|v| v.as_array()) {
+        let rows: Vec<Value> = frames
+            .iter()
+            .take(INITIATOR_STACK_FRAMES)
+            .map(|f| {
+                let name = f
+                    .get("functionName")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(anonymous)");
+                let file = f.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                // CDP 的 line/column 从 0 起，编辑器和人都是从 1 起。
+                let line = f.get("lineNumber").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+                let col = f.get("columnNumber").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+                json!(format!("{name}@{file}:{line}:{col}"))
+            })
+            .collect();
+        if !rows.is_empty() {
+            out.insert("stack".into(), Value::Array(rows));
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
 fn should_skip(cfg: &PacketCaptureConfig, url: &str, r#type: &str) -> bool {
     if cfg.skip_data && (url.starts_with("data:") || url.starts_with("blob:")) {
         return true;
@@ -2238,6 +2301,8 @@ fn on_request_will_be_sent(
             error: None,
             encoded_data_length: None,
             cached: false,
+            cache_source: None,
+            initiator: initiator_of(p),
             start_ts: p.get("timestamp").and_then(|x| x.as_f64()),
             resp_ts: None,
             timing: None,
@@ -2339,6 +2404,11 @@ pub fn redirect_hop_record(
         remote_port,
         ws_id,
         redirect_of: snap.redirect_of,
+        // hop 记录是重定向那一刻的快照：`HopSnapshot` 不带 initiator（请求
+        // 发起者属于"这一整条请求"，不属于某一跳），缓存来源也无从判起 ——
+        // 3xx 响应头里没有 X-Forxy-Cache，Chromium 也不给它 fromDiskCache。
+        initiator: None,
+        cache_source: None,
     }
 }
 
@@ -2367,30 +2437,40 @@ fn on_response_received(inflight: &mut HashMap<String, Inflight>, session: &str,
             .and_then(|x| x.as_str())
             .map(str::to_string);
         inf.remote_port = resp.get("remotePort").and_then(|x| x.as_i64());
+        let public_hit = resp
+            .get("headers")
+            .and_then(|x| x.as_object())
+            .map(|h| {
+                h.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("x-forxy-cache")
+                        && v.as_str().map(|s| s.eq_ignore_ascii_case("HIT")).unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        let from_disk = resp.get("fromDiskCache").and_then(|x| x.as_bool()).unwrap_or(false);
+        let served_from_cache = resp
+            .get("requestServedFromCache")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         // 缓存命中信号：公共缓存合成响应（X-Forxy-Cache: HIT）或 Chromium
         // 磁盘/内存缓存（fromDiskCache / requestServedFromCache）。命中的
         // 请求没有真实网络传输，聚合时归入 cache_bytes 而非网络流量。
-        let mut cached = resp
-            .get("fromDiskCache")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false)
-            || resp
-                .get("requestServedFromCache")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
-        if !cached {
-            if let Some(h) = resp.get("headers").and_then(|x| x.as_object()) {
-                for (k, v) in h {
-                    if k.eq_ignore_ascii_case("x-forxy-cache")
-                        && v.as_str().map(|s| s.eq_ignore_ascii_case("HIT")).unwrap_or(false)
-                    {
-                        cached = true;
-                        break;
-                    }
-                }
-            }
-        }
+        let cached = from_disk || served_from_cache || public_hit;
         inf.cached = cached;
+        // 归因口径：本引擎（Chromium 152）实测不发 fromDiskCache /
+        // requestServedFromCache，所以真正稳定的两个来源是 public-cache 和
+        // 304；磁盘/内存两个分支留着是为了在能拿到信号的构建上不丢信息。
+        inf.cache_source = if public_hit {
+            Some("public-cache".to_string())
+        } else if from_disk {
+            Some("disk".to_string())
+        } else if served_from_cache {
+            Some("memory".to_string())
+        } else if inf.status == Some(304) {
+            Some("revalidated".to_string())
+        } else {
+            None
+        };
     }
 }
 
@@ -2505,6 +2585,8 @@ async fn finalize(
             remote_port: inf.remote_port,
             ws_id,
             redirect_of: inf.redirect_of,
+            initiator: inf.initiator,
+            cache_source: inf.cache_source,
         },
     );
 }

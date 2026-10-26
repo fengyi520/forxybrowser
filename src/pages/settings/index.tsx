@@ -93,6 +93,10 @@ function CacheWhitelistCard() {
   /// 自动学习到的目录（与手填那部分分开显示，可单条忘掉/整体清空）。
   const [learned, setLearned] = useState<string[]>([]);
   const [autoLearn, setAutoLearn] = useState(true);
+  /// 公共缓存总开关 + 共享作用域。跨账号共享同一份 bundle = 聚类信号，
+  /// 批量注册场景必须用 per-profile 作用域。
+  const [cacheEnabled, setCacheEnabled] = useState(true);
+  const [scope, setScope] = useState<"global" | "profile">("profile");
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState("");
 
@@ -103,11 +107,15 @@ function CacheWhitelistCard() {
         defaults: string[];
         learned_prefixes?: string[];
         auto_learn?: boolean;
+        enabled?: boolean;
+        scope?: "global" | "profile";
       }>("cache_whitelist_list");
       setPrefixes(r.prefixes ?? []);
       setDefaults(r.defaults ?? []);
       setLearned(r.learned_prefixes ?? []);
       setAutoLearn(r.auto_learn ?? true);
+      setCacheEnabled(r.enabled ?? true);
+      setScope(r.scope ?? "profile");
     } catch (e) {
       toast.err(String(e));
     }
@@ -154,6 +162,37 @@ function CacheWhitelistCard() {
       toast.ok(on ? t("Auto-learn enabled") : t("Auto-learn disabled"));
     } catch (e) {
       setAutoLearn(!on);
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /// 公共缓存总开关。关掉之后静态资源恢复并发预取与浏览器自身的 HTTP 缓存
+  /// 查找 —— 与原生 Chrome 一致，代价是每个环境都要重下资源。
+  const toggleCacheEnabled = async (on: boolean) => {
+    setBusy(true);
+    setCacheEnabled(on);
+    try {
+      await invoke("cache_whitelist_enabled", { enabled: on });
+      toast.ok(on ? t("Public cache enabled") : t("Public cache disabled"));
+    } catch (e) {
+      setCacheEnabled(!on);
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /// 共享作用域。ChatGPT 的 bundle 按 A/B 实验组编译，跨账号共用一份 =
+  /// 服务端一眼看出是同一批账号，所以批量注册必须用 per profile。
+  const changeScope = async (next: "global" | "profile") => {
+    setBusy(true);
+    try {
+      await invoke("cache_whitelist_scope", { scope: next });
+      setScope(next);
+      toast.ok(t("Cache sharing scope updated"));
+    } catch (e) {
       toast.err(String(e));
     } finally {
       setBusy(false);
@@ -261,6 +300,47 @@ function CacheWhitelistCard() {
         >
           {t("Restore defaults")}
         </Button>
+      </div>
+
+      {/* ---- 总开关 + 共享作用域：省流与「不被识别」之间的取舍 ---- */}
+      <div className="mt-1 border-t border-stroke-soft-200 pt-3">
+        <Switch
+          label={t("Enable public cache")}
+          checked={cacheEnabled}
+          onChange={(on) => void toggleCacheEnabled(on)}
+        />
+        <p className="m-0 mt-1 text-[10.5px] leading-relaxed text-text-soft-400">
+          {t("When off, nothing is cached or replayed and no interception is attached to those assets — static resources load concurrently again and hit the browser's own HTTP cache, exactly like a real browser. It costs traffic (every environment re-downloads the assets) but removes every difference the cache introduced.")}
+        </p>
+
+        <div className="mt-2 flex flex-col gap-1.5">
+          <span className="text-subheading-2xs font-medium text-text-soft-400">
+            {t("Sharing scope")}
+          </span>
+          <div className="flex gap-2">
+            <Button
+              variant={scope === "profile" ? "primary" : "neutral"}
+              mode={scope === "profile" ? "filled" : "stroke"}
+              size="xsmall"
+              disabled={busy || !cacheEnabled}
+              onClick={() => void changeScope("profile")}
+            >
+              {t("Per profile")}
+            </Button>
+            <Button
+              variant={scope === "global" ? "primary" : "neutral"}
+              mode={scope === "global" ? "filled" : "stroke"}
+              size="xsmall"
+              disabled={busy || !cacheEnabled}
+              onClick={() => void changeScope("global")}
+            >
+              {t("Shared across profiles")}
+            </Button>
+          </div>
+          <p className="m-0 mt-1 text-[10.5px] leading-relaxed text-text-soft-400">
+            {t("ChatGPT bundles are compiled per A/B experiment, so the file hash encodes the experiment version. Sharing one copy across accounts is a clustering signal — pick per profile for bulk registration.")}
+          </p>
+        </div>
       </div>
 
       {/* ---- 自动学习：程序自己把「公开静态目录」收进白名单 ---- */}

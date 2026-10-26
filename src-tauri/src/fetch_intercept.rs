@@ -487,6 +487,83 @@ fn ua_override_of(profile_id: &str) -> Option<Value> {
         .cloned()
 }
 
+/// OpenAI 的风控信号线：Statsig 事件上报 / AB 实验分流 / 遥测 / sentinel。
+///
+/// 真人 100% 会发这些请求，服务端靠它们建立账号的行为画像；本地一旦掐断，
+/// 账号画像就是空的 —— 这比任何伪造的指纹都显眼。
+const SIGNAL_MARKERS: &[&str] = &[
+    "chatgpt.com/ces/",
+    "ab.chatgpt.com",
+    "awe/api/v2/rum",
+    "sentinel.openai.com",
+    "backend-api/sentinel",
+    "statsig",
+];
+
+/// 当前 profile 的网络规则里，哪些「风控信号域」被 block 了。
+///
+/// 只看 `block` 字段：规则带 block 就是掐断，不管它挂在哪个域上。
+pub fn blocked_signal_domains(profile_id: &str) -> Vec<String> {
+    rules_snapshot(profile_id)
+        .iter()
+        .filter(|r| r.block.is_some())
+        .filter(|r| {
+            let url = r.url.to_ascii_lowercase();
+            SIGNAL_MARKERS.iter().any(|m| url.contains(m))
+        })
+        .map(|r| r.url.clone())
+        .collect()
+}
+
+/// 一键解除当前 profile 里所有「风控信号线」的拦截（直接删掉这些 block 规则）。
+///
+/// 这类规则省下的流量只有几 KB，代价是服务端完全看不到这个客户端的行为
+/// 事件 —— 账号画像全空，邮箱注册环节往往直接被放行策略拦掉。这是最快的
+/// 止血口：不用改代码、不用删缓存，改完立刻重发 `Fetch.enable`。
+pub fn unblock_signal_domains(profile_id: &str) -> Result<Value> {
+    ensure_loaded();
+    let targets: Vec<String> = rules_snapshot(profile_id)
+        .iter()
+        .filter(|r| r.block.is_some())
+        .filter(|r| {
+            let url = r.url.to_ascii_lowercase();
+            SIGNAL_MARKERS.iter().any(|m| url.contains(m))
+        })
+        .map(|r| r.id.clone())
+        .collect();
+    let mut removed: Vec<String> = Vec::new();
+    for id in targets {
+        if remove_rule(profile_id, &id).is_ok() {
+            removed.push(id);
+        }
+    }
+    Ok(json!({ "ok": true, "removed": removed, "count": removed.len() }))
+}
+
+/// 所有 profile 一并解除信号线拦截。规则表是 per-profile 存的，要逐个清。
+pub fn unblock_signal_domains_all() -> Result<Value> {
+    ensure_loaded();
+    let profiles: Vec<String> = STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .rules
+        .keys()
+        .cloned()
+        .collect();
+    let mut total = 0u64;
+    let mut detail: Vec<Value> = Vec::new();
+    for pid in profiles {
+        if let Ok(out) = unblock_signal_domains(&pid) {
+            let n = out.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+            if n > 0 {
+                total += n;
+                detail.push(json!({ "profile_id": pid, "removed": n }));
+            }
+        }
+    }
+    Ok(json!({ "ok": true, "removed": total, "profiles": detail }))
+}
+
 fn rules_snapshot(profile_id: &str) -> Vec<NetRule> {    STATE
         .lock()
         .unwrap()
@@ -2688,7 +2765,9 @@ async fn handle_public_cache(
             .await;
         return;
     }
-    match crate::public_cache::lookup(url) {
+    // 按当前作用域查找：`profile` 作用域下只有同一个 profile 写入的条目会
+    // 命中，跨账号复用（聚类证据）被切断。
+    match crate::public_cache::lookup_scoped(url, &w.profile_id) {
         Some(resp) => {
             let saved = resp.body.len() as u64;
             if let Err(e) = fulfill_from_cache(w, request_id, &resp).await {

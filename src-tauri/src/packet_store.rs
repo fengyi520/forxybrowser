@@ -93,6 +93,23 @@ pub struct PacketRecord {
     /// 这是语义的一部分，不做补偿）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_of: Option<String>,
+    /// 请求是谁发起的（CDP `Network.requestWillBeSent.initiator`）。
+    ///
+    /// 回答的是「这个请求为什么会出现」——风控排查上报源时，光有 URL 判不出
+    /// 是页面业务发的还是第三方 SDK 发的。只保留裁剪后的形态：
+    /// `{ "type": "script"|"parser"|..., "url": ..., "stack": ["fn@file:line:col", ...] }`，
+    /// 栈最多 5 帧（CDP 原始栈能到几十帧，全存下来会吃掉半个缓冲预算）。
+    /// 旧 JSONL / HAR 导入没有 → `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator: Option<Value>,
+    /// 缓存命中来源。与 `cached` 的关系：`cached` 是「有没有走真实网络」的
+    /// 布尔口径（聚合用它分流量），`cache_source` 是「走的哪一层缓存」的
+    /// 归因口径（排查用它定位）。两者同源、一起写，不互相推导。
+    ///
+    /// 取值：`public-cache`（公共缓存 X-Forxy-Cache: HIT）、`disk`、
+    /// `memory`、`revalidated`（304，走了网络但没传体）。`None` = 未命中。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_source: Option<String>,
 }
 
 /// One row in the capture list (no body payload). Deliberately without `seq`:

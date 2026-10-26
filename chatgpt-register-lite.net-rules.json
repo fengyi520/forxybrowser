@@ -1,24 +1,9 @@
 {
   "type": "forxybrowser/net-rules",
   "version": 1,
-  "name": "ChatGPT 注册省流",
-  "exported_at": "2026-09-21T00:00:00.000Z",
-  "count": 3,
-  "rules": [
-    {
-      "id": "lite-rum",
-      "url": "*://auth.openai.com/awe/api/v2/rum*",
-      "block": "BlockedByClient"
-    },
-    {
-      "id": "lite-statsig",
-      "url": "*://chatgpt.com/ces/v1/*",
-      "block": "BlockedByClient"
-    },
-    {
-      "id": "lite-ab",
-      "url": "*://ab.chatgpt.com/*",
-      "block": "BlockedByClient"
-    }
-  ]
+  "name": "ChatGPT 注册（不掐信号线）",
+  "exported_at": "2026-10-27T00:00:00.000Z",
+  "count": 0,
+  "rules": [],
+  "_note": "旧模板的三条 block 规则（auth.openai.com/awe/api/v2/rum、chatgpt.com/ces/v1/*、ab.chatgpt.com/*）已全部移除：它们掐断了 OpenAI 的遥测 / Statsig 事件上报 / A-B 实验分流，服务端因此收不到这个客户端的任何行为事件，账号画像全空 —— 这是 2026-10-26 风控归因里权重最高的一条主因，省下的流量只有几 KB。若确实需要拦某个域，请单独建规则，并在应用内「指纹一致性」自检里确认没有误伤信号线。"
 }

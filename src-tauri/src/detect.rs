@@ -91,11 +91,17 @@ const SNIFF_JS: &str = r##"(async () => {
       if (!gl) return null;
       const dbg = gl.getExtension("WEBGL_debug_renderer_info");
       const param = (p) => { try { const v = gl.getParameter(p); return v ? String(v) : null; } catch (e) { return null; } };
+      const vendor = dbg ? param(dbg.UNMASKED_VENDOR_WEBGL) : param(gl.VENDOR);
+      const renderer = dbg ? param(dbg.UNMASKED_RENDERER_WEBGL) : param(gl.RENDERER);
       return {
-        vendor: dbg ? param(dbg.UNMASKED_VENDOR_WEBGL) : param(gl.VENDOR),
-        renderer: dbg ? param(dbg.UNMASKED_RENDERER_WEBGL) : param(gl.RENDERER),
+        vendor,
+        renderer,
         version: param(gl.VERSION),
         shadingLanguageVersion: param(gl.SHADING_LANGUAGE_VERSION),
+        // Software rasteriser (SwiftShader / llvmpipe / Basic Render) means
+        // "this machine has no GPU" — the loudest renderer tell there is, and
+        // it contradicts any desktop-platform claim.
+        software: /swiftshader|llvmpipe|softpipe|basic render|software rasterizer/i.test(String(renderer || "")),
       };
     } catch (e) { return { error: e && e.message }; }
   })();
