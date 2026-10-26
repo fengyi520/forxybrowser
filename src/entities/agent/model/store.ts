@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { listen } from "@tauri-apps/api/event";
+import { buildUserContent, messageText, type Attachment } from "./media";
 import {
   agentChatStream,
   agentConfirm,
@@ -65,7 +66,10 @@ type AgentState = {
   /** The session owning the current in-flight turn (null = idle). */
   turnSessionId: string | null;
 
-  send: (text: string, opts?: { history?: AgentMessage[] }) => Promise<void>;
+  send: (
+    text: string,
+    opts?: { history?: AgentMessage[]; attachments?: Attachment[] },
+  ) => Promise<void>;
   /** Last user message whose turn failed (network / upstream error), for
    *  the UI's one-click retry. Cleared on the next successful send. */
   retryable: { sessionId: string | null; text: string } | null;
@@ -197,10 +201,15 @@ export const useAgent = create<AgentState>((set, get) => ({
     applyAgentView();
   },
 
-  send: async (text, opts?: { history?: AgentMessage[] }) => {
+  send: async (text, opts?: { history?: AgentMessage[]; attachments?: Attachment[] }) => {
     const trimmed = text.trim();
-    if (!trimmed || get().turnSessionId) return;
-    const userMsg: AgentMessage = { role: "user", content: trimmed };
+    const attachments = opts?.attachments ?? [];
+    // 只有附件没有文字也是合法的一轮（"这张图是什么？"可以直接只发图）。
+    if ((!trimmed && attachments.length === 0) || get().turnSessionId) return;
+    const userMsg: AgentMessage = {
+      role: "user",
+      content: buildUserContent(trimmed, attachments),
+    };
     // One-click retry passes the committed history (already contains the failed
     // user message) so the user text is not appended twice.
     const history = opts?.history ?? [...get().messages, userMsg];
@@ -267,12 +276,11 @@ export const useAgent = create<AgentState>((set, get) => ({
       });
 
       const partial = get().messagesBySession[key]?.at(-1);
+      const partialText = partial?.role === "assistant" ? messageText(partial.content) : "";
       const content =
         typeof reply === "string" && reply.trim()
           ? reply
-          : partial && partial.role === "assistant" && partial.content
-            ? partial.content
-            : "No reply.";
+          : partialText || "No reply.";
       const { clean, env } = extractConfirmEnvelope(content);
 
       set((s) => {

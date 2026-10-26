@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
-import { Topbar } from "../../shared/ui/Topbar";
+import { Topbar, PageHead, StatsRow, Panel } from "../../shared/ui";
 import { Metric } from "../../shared/ui/Metric";
 import Badge from "../../shared/ui/Badge";
 import { AddIcon, DeleteIcon, EditIcon, PlayIcon, StopIcon, RecordIcon } from "../../shared/icons";
@@ -146,17 +146,14 @@ export function ScriptsPage() {
   return (
     <section className="flex flex-col">
       <Topbar crumbs={["Workspace", "Scripts"]} search={search} onSearch={setSearch} />
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Scripts")}</h1>
-        <ScriptsToolbar />
-      </div>
-      <div className="mb-4 grid grid-cols-3 gap-[10px]">
+      <PageHead title={t("Scripts")} actions={<ScriptsToolbar />} />
+      <StatsRow cols={3}>
         <Metric label={t("Scripts")} value={String(scripts.length)} />
         <Metric label={t("Total steps")} value={String(totalSteps)} />
         <Metric label={t("Running now")} value={String(runningCount)} accent pulse={runningCount > 0} />
-      </div>
+      </StatsRow>
 
-      <div className="overflow-hidden rounded-12 bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+      <Panel>
         <div className="sc-cols w-full border-b border-stroke-soft-200 bg-bg-weak-50 text-subheading-2xs text-text-soft-400">
           <div>{t("Script")}</div>
           <div>{t("Steps")}</div>
@@ -181,7 +178,7 @@ export function ScriptsPage() {
             {t("No scripts match the current filters.")}
           </div>
         )}
-      </div>
+      </Panel>
 
       {editing && <ScriptEditor initial={editing} onClose={() => setEditing(null)} />}
       {recordingOpen && <RecordDialog onDone={onRecorded} onClose={() => setRecordingOpen(false)} />}

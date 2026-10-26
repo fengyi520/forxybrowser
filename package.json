@@ -1,7 +1,7 @@
 {
   "name": "forxybrowser",
   "private": true,
-  "version": "2.0.8",
+  "version": "2.0.13",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -32,9 +32,11 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
+    "@testing-library/react": "^16.3.3",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^4.6.0",
+    "jsdom": "^29.1.1",
     "typescript": "~5.8.3",
     "vite": "^5.4.10",
     "vitest": "^2.1.9"

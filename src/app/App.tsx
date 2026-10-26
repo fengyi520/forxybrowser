@@ -23,6 +23,9 @@ import { PacketsPage } from "../pages/packets";
 import { ReplaysPage } from "../pages/replays";
 import { UiReplaysPage } from "../pages/ui-replays";
 import { SmsPage } from "../pages/sms";
+import { EmailPage } from "../pages/email";
+import { ProxySourcesPage } from "../pages/proxy-sources";
+import { WorkflowsPage } from "../pages/workflows";
 import { ProxyPoolPage } from "../pages/proxy-pool";
 import { SyncPage } from "../pages/sync";
 import { FingerprintsPage } from "../pages/fingerprints";
@@ -81,19 +84,22 @@ export function App() {
               out of flow instead. `relative` is the overlay's containing
               block. */}
           <div className="relative flex min-w-0 overflow-hidden">
-            <main className="min-w-0 flex-1 overflow-y-auto px-7 py-6">
+            <main className="min-w-0 flex-1 overflow-y-auto px-8 py-6">
               {section === "browsers" && <BrowsersPage />}
               {section === "runtime" && <RuntimePage />}
               {section === "accounts" && <AccountsPage />}
               {section === "scripts" && <ScriptsPage />}
               {section === "proxies" && <ProxiesPage />}
               {section === "proxy-pool" && <ProxyPoolPage />}
+              {section === "proxy-sources" && <ProxySourcesPage />}
               {section === "network-hooks" && <NetworkHooksPage />}
               {section === "test-cases" && <TestCasesPage />}
               {section === "packets" && <PacketsPage />}
               {section === "replays" && <ReplaysPage />}
               {section === "ui-replays" && <UiReplaysPage />}
               {section === "sms" && <SmsPage />}
+              {section === "email" && <EmailPage />}
+              {section === "workflows" && <WorkflowsPage />}
               {section === "sync" && <SyncPage />}
               {section === "fingerprints" && <FingerprintsPage />}
               {section === "fingerprint-templates" && <FingerprintTemplatesPage />}

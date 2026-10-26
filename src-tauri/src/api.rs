@@ -466,6 +466,47 @@ async fn health() -> Json<Value> {
     }))
 }
 
+/// Reflect the request headers that decide fingerprint consistency.
+///
+/// Public on purpose (like `/health`): the browser has to reach it from an
+/// arbitrary page with no token. Only a whitelist is reflected — never cookies
+/// or authorization — and the response is CORS-open so a page can read it.
+///
+/// Why it exists: `Sec-CH-UA-*` are produced in the network stack, so nothing
+/// running in JS can observe them. A page that fetches this endpoint reports
+/// exactly what a server sees, which is the only way to verify that a spoofed
+/// platform/version also applies to HTTP.
+async fn echo_headers(headers: axum::http::HeaderMap) -> Response {
+    const KEEP_PREFIXES: &[&str] = &["sec-ch-", "sec-fetch-"];
+    const KEEP_EXACT: &[&str] = &[
+        "user-agent",
+        "accept",
+        "accept-language",
+        "accept-encoding",
+        "host",
+        "referer",
+        "origin",
+        "dnt",
+        "sec-gpc",
+    ];
+    let mut m = serde_json::Map::new();
+    for (k, v) in headers.iter() {
+        let name = k.as_str().to_lowercase();
+        let kept = KEEP_EXACT.iter().any(|x| *x == name)
+            || KEEP_PREFIXES.iter().any(|p| name.starts_with(p));
+        if !kept {
+            continue;
+        }
+        m.insert(name, Value::String(v.to_str().unwrap_or("").to_string()));
+    }
+    let mut resp = Json(json!({ "ok": true, "headers": m })).into_response();
+    resp.headers_mut().insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        axum::http::HeaderValue::from_static("*"),
+    );
+    resp
+}
+
 async fn list_profiles() -> ApiResult {
     let metas = crate::profile::list_all().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let running = crate::process::Tracker::shared().running();
@@ -1756,6 +1797,7 @@ async fn add_proxy(Json(body): Json<AddProxyReq>) -> ApiResult {
             country: String::new(),
             notes: String::new(),
             use_upstream: false,
+            source_id: String::new(),
         }
     };
     // metadata overrides (applied to parsed entries too).
@@ -3575,6 +3617,73 @@ async fn global_cache_entries_ep(
     Ok(Json(json!({ "count": entries.len(), "entries": entries })))
 }
 
+/// DELETE /projects/:id/traffic-stats — 只重置流量统计（累计 + 最近一次快照），
+/// 不动项目的磁盘缓存。
+async fn reset_traffic_stats_ep(Path(id): Path<String>) -> ApiResult {
+    Ok(Json(crate::http_cache_stats::reset_stats(&id)))
+}
+
+/// GET /cache-whitelist — 当前全局公共缓存白名单（手填/默认 + 自动学习）。
+async fn cache_whitelist_list_ep() -> ApiResult {
+    Ok(Json(json!({
+        "prefixes": crate::public_cache::whitelist_prefixes(),
+        "defaults": crate::public_cache::DEFAULT_WHITELIST_PREFIXES,
+        "learned_prefixes": crate::public_cache::learned_prefixes(),
+        "auto_learn": crate::public_cache::auto_learn_enabled(),
+    })))
+}
+
+/// PUT /cache-whitelist/auto-learn — 打开/关闭自动学习。Body: { enabled: bool }。
+async fn cache_whitelist_auto_learn_ep(Json(body): Json<Value>) -> ApiResult {
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "body needs enabled: true|false"))?;
+    Ok(Json(crate::public_cache::set_auto_learn(enabled).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?))
+}
+
+/// POST /cache-whitelist/learned/forget — 忘掉一条已学习前缀。Body: { prefix }。
+async fn cache_whitelist_forget_ep(Json(body): Json<Value>) -> ApiResult {
+    let prefix = body
+        .get("prefix")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "body needs prefix"))?;
+    let out = crate::public_cache::forget_learned(prefix)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(Json(out))
+}
+
+/// DELETE /cache-whitelist/learned — 清空全部已学习前缀。
+async fn cache_whitelist_clear_learned_ep() -> ApiResult {
+    let out = crate::public_cache::clear_learned()
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(Json(out))
+}
+
+/// PUT /cache-whitelist — 整体设置白名单（校验 + 持久化 + 刷新 worker）。
+/// Body: { "prefixes": ["https://cdn.example.com/", ...] }。
+async fn cache_whitelist_set_ep(Json(body): Json<Value>) -> ApiResult {
+    let prefixes: Vec<String> = body
+        .get("prefixes")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "body needs prefixes: [...]"))?;
+    let out = crate::public_cache::set_whitelist(prefixes)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(Json(out))
+}
+
+/// POST /cache-whitelist/reset — 恢复默认白名单。
+async fn cache_whitelist_reset_ep() -> ApiResult {
+    let out = crate::public_cache::reset_whitelist()
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(Json(out))
+}
+
 /// DELETE /projects/:id/cache — wipe a project's shared HTTP cache (shard
 /// directories recreated empty). Refused with 409 while any profile of the
 /// project is running.
@@ -4161,6 +4270,12 @@ fn api_router() -> Router {
         .route("/projects/cache-stats", get(global_cache_stats_ep))
         .route("/projects/cache-entries", get(global_cache_entries_ep))
         .route("/projects/cache", delete(clear_global_cache_ep))
+        .route("/cache-whitelist", get(cache_whitelist_list_ep).put(cache_whitelist_set_ep))
+        .route("/cache-whitelist/reset", post(cache_whitelist_reset_ep))
+        .route("/cache-whitelist/auto-learn", put(cache_whitelist_auto_learn_ep))
+        .route("/projects/:id/traffic-stats", delete(reset_traffic_stats_ep))
+        .route("/cache-whitelist/learned/forget", post(cache_whitelist_forget_ep))
+        .route("/cache-whitelist/learned", delete(cache_whitelist_clear_learned_ep))
         .route("/projects/:id", get(get_project_ep).patch(update_project_ep).delete(delete_project_ep))
         .route("/projects/:id/profiles", post(create_project_profiles_ep))
         .route("/projects/:id/clone", post(clone_project_ep))
@@ -4227,6 +4342,7 @@ pub async fn serve(secret: String, port: u16) {
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/__echo_headers", get(echo_headers))
         .merge(protected)
         .layer(middleware::from_fn(host_guard))
         .layer(middleware::from_fn(request_logger));

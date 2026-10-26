@@ -3,6 +3,7 @@ import { Alert, Button, DialogModal, Input, Select, Switch, Textarea } from "@pr
 import { Topbar } from "../../shared/ui/Topbar";
 import { Metric } from "../../shared/ui/Metric";
 import { CSSelect } from "../../shared/ui/CSSelect";
+import { PageHead, StatsRow, Panel } from "../../shared/ui";
 import { confirmModal } from "../../shared/model/confirm";
 import { toast } from "../../shared/lib/toast";
 import { saveTextAs } from "../../shared/lib/utils";
@@ -989,32 +990,40 @@ export function ReplaysPage() {
   return (
     <section className="flex flex-col">
       <Topbar crumbs={["Workspace", "Replays"]} search={search} onSearch={setSearch} />
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <div>
-          <h2 className="m-0 text-title-h6 text-text-strong-950">协议重放器</h2>
-          <p className="m-0 mt-1 max-w-3xl text-paragraph-xs text-text-soft-400">
-            把抓包变成可复用模板，在环境自己的页面会话内重放 —— 请求走该环境真实 Chromium 网络栈，
-            自动带指纹 / TLS / 代理 / 登录态 cookie（三件套护城河），支持签名参数、验证码、断言重试、批量与导出。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="neutral" mode="stroke" size="small" leftIcon={<RefreshIcon className="size-4" />} onClick={() => void refresh()}>
-            刷新
-          </Button>
-          <Button variant="neutral" mode="stroke" size="small" leftIcon={<NavPacketsIcon className="size-4" />} onClick={() => setImportOpen(true)}>
-            从抓包导入
-          </Button>
-          <Button variant="primary" mode="filled" size="small" leftIcon={<AddIcon className="size-4" />} onClick={() => setEditing("new")}>
-            新建模板
-          </Button>
-        </div>
-      </div>
+      <PageHead
+        title="协议重放器"
+        description="把抓包变成可复用模板，在环境自己的页面会话内重放 —— 请求走该环境真实 Chromium 网络栈，自动带指纹 / TLS / 代理 / 登录态 cookie（三件套护城河），支持签名参数、验证码、断言重试、批量与导出。"
+        actions={
+          <>
+            <Button variant="neutral" mode="stroke" size="small" leftIcon={<RefreshIcon className="size-4" />} onClick={() => void refresh()}>
+              刷新
+            </Button>
+            <Button variant="neutral" mode="stroke" size="small" leftIcon={<NavPacketsIcon className="size-4" />} onClick={() => setImportOpen(true)}>
+              从抓包导入
+            </Button>
+            <Button variant="primary" mode="filled" size="small" leftIcon={<AddIcon className="size-4" />} onClick={() => setEditing("new")}>
+              新建模板
+            </Button>
+          </>
+        }
+      />
 
-      <div className="mb-4 grid grid-cols-3 gap-[10px]">
+      <StatsRow cols={3}>
         <Metric label="模板" value={String(templates.length)} />
         <Metric label="累计运行" value={String(stats.runs)} />
-        <Metric label="最近失败" value={String(stats.failed)} accent pulse={stats.failed > 0} />
-      </div>
+        <div
+          className={
+            stats.failed > 0
+              ? "relative [&>div]:ring-error-alpha-24 [&>div>div:nth-child(2)]:text-error-base"
+              : "relative"
+          }
+        >
+          <Metric label="最近失败" value={String(stats.failed)} />
+          {stats.failed > 0 && (
+            <span className="absolute right-3 top-3 size-2 animate-pulse rounded-full bg-error-base" />
+          )}
+        </div>
+      </StatsRow>
 
       {error && (
         <div className="mb-4">
@@ -1022,7 +1031,7 @@ export function ReplaysPage() {
         </div>
       )}
 
-      <div className="overflow-hidden rounded-12 bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+      <Panel>
         <div className="grid grid-cols-[minmax(0,1fr)_64px_72px_150px_auto] items-center gap-3 border-b border-stroke-soft-200 bg-bg-weak-50 px-4 py-2.5 text-subheading-2xs text-text-soft-400">
           <div>模板</div>
           <div>方法</div>
@@ -1099,7 +1108,7 @@ export function ReplaysPage() {
             ))}
           </div>
         )}
-      </div>
+      </Panel>
 
       {editing !== null && (
         <TemplateEditor initial={editing === "new" ? null : editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); void refresh(); }} />

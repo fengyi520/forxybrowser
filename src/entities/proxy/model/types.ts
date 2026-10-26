@@ -10,6 +10,9 @@ export type ProxyEntry = {
   notes: string;
   /// Chain: use Settings → Network environment as a prepend hop before this proxy.
   use_upstream: boolean;
+  /// Owning subscription source, when a source imported this node; empty for
+  /// hand-added entries. Only that source's refresh may retire the node.
+  source_id: string;
 };
 
 export type UpstreamProxy = {

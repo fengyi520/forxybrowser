@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { Topbar } from "../../shared/ui/Topbar";
+import { PageHead, ToolbarRow } from "../../shared/ui";
 import { useT } from "../../shared/i18n";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
 import { useProxy } from "../../entities/proxy";
@@ -31,10 +32,8 @@ export function ProxiesPage() {
   return (
     <section className="flex flex-col">
       <Topbar crumbs={["Workspace", "Proxies"]} search={search} onSearch={setSearch} />
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Proxies")}</h1>
-        <ProxyToolbar />
-      </div>
+      <PageHead title={t("Proxies")} />
+      <ToolbarRow><ProxyToolbar /></ToolbarRow>
       <ProxyTable />
       {editing && (
         <ProxyEditor

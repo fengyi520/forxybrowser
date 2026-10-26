@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Alert, Button, DialogModal, Select, Switch, Textarea } from "@proxyshard/shardx-ui-kit";
-import { Topbar } from "../../shared/ui/Topbar";
-import { Field } from "../../shared/ui/Field";
+import { Topbar, Field, PageHead, Panel, CardHead, Badge } from "../../shared/ui";
 import { AddIcon, CheckCircleIcon, DeleteIcon, EditIcon, InfoIcon, RefreshIcon } from "../../shared/icons";
 import { profileList } from "../../entities/profile/model/api";
 import type { ProfileMeta } from "../../entities/profile/model/types";
@@ -524,47 +523,43 @@ export function TestCasesPage() {
     <div>
       <Topbar crumbs={["Workspace", "Test cases"]} />
 
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <div>
-          <h2 className="m-0 text-title-h6 text-text-strong-950">测试用例 / 基线回归</h2>
-          <p className="m-0 mt-1 text-paragraph-xs text-text-soft-400">
-            用例把「规则集 + 观测窗口 + 断言」固定下来，跑一次就给出通过/失败；基线用来锁住接口契约，
-            重跑后 diff 出新增/消失的接口、状态码变化与字段增删。
-          </p>
-        </div>
-      </div>
-
-      <div className="mb-4 flex max-w-xl items-end gap-3">
-        <div className="min-w-0 flex-1">
-          <Select
-            label="选择环境"
-            size="small"
-            isSearchable
-            searchPlaceholder="搜索环境名称…"
-            value={profileId}
-            onChange={(v) => {
-              setProfileId(v);
-              setDiff(null);
-              void loadBaselines(v);
-            }}
-            placeholder="选择一个环境"
-            options={profileOptions}
-          />
-        </div>
-        <Button
-          variant="neutral"
-          mode="ghost"
-          size="small"
-          leftIcon={<RefreshIcon className="size-4" />}
-          onClick={() => {
-            void loadCases();
-            void loadRuleSets();
-            if (profileId) void loadBaselines(profileId);
-          }}
-        >
-          刷新
-        </Button>
-      </div>
+      <PageHead
+        title="测试用例 / 基线回归"
+        description="用例把「规则集 + 观测窗口 + 断言」固定下来，跑一次就给出通过/失败；基线用来锁住接口契约，重跑后 diff 出新增/消失的接口、状态码变化与字段增删。"
+        actions={
+          <>
+            <div className="w-60">
+              <Select
+                label="选择环境"
+                size="small"
+                isSearchable
+                searchPlaceholder="搜索环境名称…"
+                value={profileId}
+                onChange={(v) => {
+                  setProfileId(v);
+                  setDiff(null);
+                  void loadBaselines(v);
+                }}
+                placeholder="选择一个环境"
+                options={profileOptions}
+              />
+            </div>
+            <Button
+              variant="neutral"
+              mode="ghost"
+              size="small"
+              leftIcon={<RefreshIcon className="size-4" />}
+              onClick={() => {
+                void loadCases();
+                void loadRuleSets();
+                if (profileId) void loadBaselines(profileId);
+              }}
+            >
+              刷新
+            </Button>
+          </>
+        }
+      />
 
       {error && (
         <div className="mb-3 max-w-xl">
@@ -574,41 +569,39 @@ export function TestCasesPage() {
 
       <div className="grid items-start gap-4 [grid-template-columns:1.5fr_1fr]">
         {/* ---- test cases ---- */}
-        <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
-          <div className="mb-3 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5 text-label-xs text-text-strong-950">
-              <CheckCircleIcon className="size-4 text-primary-base" />
-              测试用例
-              <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">
-                {cases.length}
-              </span>
-            </div>
-            <Button
-              variant="primary"
-              mode="filled"
-              size="2xsmall"
-              leftIcon={<AddIcon className="size-3.5" />}
-              onClick={() => {
-                setEditing(null);
-                setCreating(true);
-              }}
-            >
-              新建用例
-            </Button>
-          </div>
+        <Panel>
+          <CardHead
+            icon={<CheckCircleIcon className="size-4 text-success-base" />}
+            title="测试用例"
+            count={cases.length}
+            actions={
+              <Button
+                variant="primary"
+                mode="filled"
+                size="2xsmall"
+                leftIcon={<AddIcon className="size-3.5" />}
+                onClick={() => {
+                  setEditing(null);
+                  setCreating(true);
+                }}
+              >
+                新建用例
+              </Button>
+            }
+          />
 
-          <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
+          <p className="m-0 mb-3 flex items-start gap-1.5 px-4 pt-3 text-paragraph-xs text-text-soft-400">
             <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
             运行时先套用规则集与弱网、清空抓包，然后等满观测窗口（这段时间由人工操作 / 脚本 / API 触发流量），
             再对抓到的请求逐条断言，最后自动还原环境。
           </p>
 
           {cases.length === 0 ? (
-            <div className="rounded-lg bg-bg-weak-50 p-6 text-center text-paragraph-xs text-text-soft-400">
+            <div className="mx-4 mb-4 rounded-lg bg-bg-weak-50 p-6 text-center text-paragraph-xs text-text-soft-400">
               还没有用例。点「新建用例」，选几条断言（例如「无 5xx」+「登录接口出现」）就能开始。
             </div>
           ) : (
-            <div className="flex flex-col divide-y divide-stroke-soft-200">
+            <div className="flex flex-col divide-y divide-stroke-soft-200 px-4 pb-4">
               {cases.map((c) => {
                 const isSel = c.id === selectedId;
                 return (
@@ -621,28 +614,14 @@ export function TestCasesPage() {
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-label-xs text-text-strong-950">{c.name}</span>
                           {c.last_run ? (
-                            <span
-                              className={`rounded-[4px] px-1.5 py-px text-[10.5px] font-medium ring-1 ring-inset ${
-                                c.last_run.passed
-                                  ? "bg-success-alpha-10 text-success-base ring-success-alpha-24"
-                                  : "bg-error-alpha-10 text-error-base ring-error-alpha-24"
-                              }`}
-                            >
+                            <Badge color={c.last_run.passed ? "success" : "error"}>
                               {c.last_run.passed ? "通过" : `${c.last_run.failed} 条失败`}
-                            </span>
+                            </Badge>
                           ) : (
-                            <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px text-[10.5px] text-text-soft-400 ring-1 ring-inset ring-stroke-soft-200">
-                              未运行
-                            </span>
+                            <Badge color="gray">未运行</Badge>
                           )}
-                          <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">
-                            {c.assertions.length} 断言 · {Math.round(c.window_ms / 1000)}s
-                          </span>
-                          {c.rule_set && (
-                            <span className="rounded-[4px] bg-primary-alpha-10 px-1.5 py-px text-[10.5px] text-primary-base ring-1 ring-inset ring-primary-alpha-24">
-                              规则集 {c.rule_set}
-                            </span>
-                          )}
+                          <Badge color="gray">{c.assertions.length} 断言 · {Math.round(c.window_ms / 1000)}s</Badge>
+                          {c.rule_set && <Badge color="primary">规则集 {c.rule_set}</Badge>}
                         </div>
                         {c.last_run && (
                           <div className="mt-0.5 text-[10.5px] text-text-soft-400">
@@ -714,15 +693,9 @@ export function TestCasesPage() {
                         )}
                         {c.last_run.results.map((r, i) => (
                           <div key={i} className="flex items-start gap-2 text-[11px]">
-                            <span
-                              className={`mt-0.5 shrink-0 rounded-[4px] px-1 py-px text-[10px] font-medium ring-1 ring-inset ${
-                                r.passed
-                                  ? "bg-success-alpha-10 text-success-base ring-success-alpha-24"
-                                  : "bg-error-alpha-10 text-error-base ring-error-alpha-24"
-                              }`}
-                            >
+                            <Badge color={r.passed ? "success" : "error"} size="small">
                               {r.passed ? "PASS" : "FAIL"}
-                            </span>
+                            </Badge>
                             <span className="min-w-0 text-text-sub-600">
                               <span className="text-text-strong-950">{r.label}</span>
                               <span className="text-text-soft-400"> — {r.detail}</span>
@@ -736,29 +709,24 @@ export function TestCasesPage() {
               })}
             </div>
           )}
-        </section>
+        </Panel>
 
         {/* ---- HAR baselines ---- */}
         <div className="flex flex-col gap-4">
-          <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
-            <div className="mb-3 flex items-center gap-1.5 text-label-xs text-text-strong-950">
-              <CheckCircleIcon className="size-4 text-primary-base" />
-              HAR 基线（接口契约回归）
-              <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">
-                {baselines.length}
-              </span>
-            </div>
-            <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
-              <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
-              基线只记结构：接口路径、参数名、响应字段、状态码与耗时。值已脱敏，因此动态 token 不会造成误报。
-            </p>
+          <Panel>
+            <CardHead icon={<CheckCircleIcon className="size-4 text-primary-base" />} title="HAR 基线（接口契约回归）" count={baselines.length} />
+            <div className="px-4 pb-4">
+              <p className="m-0 mb-3 flex items-start gap-1.5 pt-3 text-paragraph-xs text-text-soft-400">
+                <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
+                基线只记结构：接口路径、参数名、响应字段、状态码与耗时。值已脱敏，因此动态 token 不会造成误报。
+              </p>
 
-            <div className="mb-3 flex items-end gap-2">
-              <div className="min-w-0 flex-1">
-                <Field
-                  label="用当前抓包建立基线"
-                  value={baselineName}
-                  onChange={setBaselineName}
+              <div className="mb-3 flex items-end gap-2">
+                <div className="min-w-0 flex-1">
+                  <Field
+                    label="用当前抓包建立基线"
+                    value={baselineName}
+                    onChange={setBaselineName}
                   placeholder="例如：登录链路 v2.0.6"
                 />
               </div>
@@ -805,22 +773,18 @@ export function TestCasesPage() {
                 ))}
               </div>
             )}
-          </section>
+            </div>
+          </Panel>
 
           {diff && (
-            <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
-              <div className="mb-2 flex items-center gap-2">
-                <span
-                  className={`rounded-[4px] px-1.5 py-px text-[10.5px] font-medium ring-1 ring-inset ${
-                    diff.ok
-                      ? "bg-success-alpha-10 text-success-base ring-success-alpha-24"
-                      : "bg-error-alpha-10 text-error-base ring-error-alpha-24"
-                  }`}
-                >
-                  {diff.ok ? "无变化" : "有差异"}
-                </span>
-                <span className="text-label-xs text-text-strong-950">对比「{diff.name}」</span>
-              </div>
+            <Panel>
+              <div className="p-4">
+                <div className="mb-2 flex items-center gap-2">
+                  <Badge color={diff.ok ? "success" : "error"} size="small">
+                    {diff.ok ? "无变化" : "有差异"}
+                  </Badge>
+                  <span className="text-label-xs text-text-strong-950">对比「{diff.name}」</span>
+                </div>
               <div className="mb-3 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-text-sub-600">
                 <span>基线 {diff.summary.baseline_endpoints} 个接口</span>
                 <span>当前 {diff.summary.current_endpoints} 个</span>
@@ -871,7 +835,8 @@ export function TestCasesPage() {
                   ))}
                 </div>
               )}
-            </section>
+            </div>
+          </Panel>
           )}
         </div>
       </div>
@@ -937,15 +902,9 @@ export function TestCasesPage() {
             {matrixResult && (
               <div className="flex flex-col gap-1.5 border-t border-stroke-soft-200 pt-3">
                 <div className="flex items-center gap-2">
-                  <span
-                    className={`rounded-[4px] px-1.5 py-px text-[10.5px] font-medium ring-1 ring-inset ${
-                      matrixResult.all_passed
-                        ? "bg-success-alpha-10 text-success-base ring-success-alpha-24"
-                        : "bg-error-alpha-10 text-error-base ring-error-alpha-24"
-                    }`}
-                  >
+                  <Badge color={matrixResult.all_passed ? "success" : "error"}>
                     {matrixResult.all_passed ? "全部通过" : `${matrixResult.failed} 个环境失败`}
-                  </span>
+                  </Badge>
                   <span className="text-[10.5px] text-text-soft-400">
                     {matrixResult.passed}/{matrixResult.total} 个环境
                   </span>
@@ -956,15 +915,9 @@ export function TestCasesPage() {
                   return (
                     <div key={r.profile_id} className="flex flex-col gap-1 rounded-lg bg-bg-weak-50 p-2">
                       <div className="flex items-center gap-2">
-                        <span
-                          className={`rounded-[4px] px-1 py-px text-[10px] font-medium ring-1 ring-inset ${
-                            r.ok
-                              ? "bg-success-alpha-10 text-success-base ring-success-alpha-24"
-                              : "bg-error-alpha-10 text-error-base ring-error-alpha-24"
-                          }`}
-                        >
+                        <Badge color={r.ok ? "success" : "error"} size="small">
                           {r.ok ? "PASS" : "FAIL"}
-                        </span>
+                        </Badge>
                         <span className="text-label-xs text-text-strong-950">{prof?.name ?? r.profile_id}</span>
                         <span className="ml-auto text-[10.5px] tabular-nums text-text-soft-400">
                           {fmtMs(r.duration_ms)}

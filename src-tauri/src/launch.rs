@@ -322,6 +322,22 @@ async fn launch_profile_synced_inner(
     }
     cmd.arg("--no-first-run");
 
+    // The engine's own background fetches. A user-data-dir built from scratch
+    // holds no CRX cache, so anything force-installed through a machine-level
+    // registry entry (Google\Chrome\Extensions) is pulled from the store again
+    // on every launch — one third-party extension alone measures ~21-27 MiB.
+    // The switch stops the fetch, not the install: the extension still unpacks
+    // from the CRX file already on disk.
+    if s.trim_background_traffic {
+        cmd.arg("--disable-background-networking");
+    }
+    // Heavier hammer, off by default: it also drops the component-update
+    // registration, which is how the Widevine CDM reaches the renderer — DRM
+    // pages then report the key system as unsupported.
+    if s.disable_component_update {
+        cmd.arg("--disable-component-update");
+    }
+
     // Extensions from the library. Chromium loads only what
     // --disable-extensions-except allows, so the two lists have to match.
     let ext_paths: Vec<String> = stored
@@ -593,16 +609,44 @@ async fn launch_profile_synced_inner(
                 // re-install them (best-effort; the page target may need a moment).
                 let replay_profile = profile_id.to_string();
                 let replay_save_data = stored.meta.save_data.clone();
+                // Automation may open registration tabs as soon as /start
+                // returns. Install auto-attach before returning, otherwise
+                // their first static requests escape both cache and stats.
+                if let Some(m) = replay_save_data.as_deref() {
+                    let _ = crate::fetch_intercept::set_save_data(&replay_profile, m);
+                } else {
+                    let _ = crate::fetch_intercept::set_save_data(&replay_profile, "off");
+                }
+                // Push the resolved UA/UA-CH snapshot (the very JSON written to
+                // fingerprint.json above) into the interception worker, which
+                // replays it onto every page session. The engine applies the
+                // same file on its own; this is the belt to that suspender —
+                // if the engine forgets the network layer, HTTP still matches.
+                crate::fetch_intercept::set_ua_override(
+                    &replay_profile,
+                    crate::fetch_intercept::build_ua_override(&raw),
+                );
+                crate::fetch_intercept::maybe_spawn_worker(&replay_profile);
+                if let Err(e) = crate::fetch_intercept::wait_worker_ready(
+                    &replay_profile,
+                    std::time::Duration::from_secs(5),
+                ).await {
+                    eprintln!("[launcher] cache worker not ready for {replay_profile}: {e}");
+                }
+                // Lightweight traffic observer (started by `set_cdp` above). Same
+                // race as the cache worker: the automation navigates as soon as
+                // /start returns, so wait for its auto-attach or the registration
+                // page's first requests escape the statistics. No-op when the
+                // observer is switched off for this launcher run.
+                if let Err(e) = crate::traffic_stats::wait_worker_ready(
+                    &replay_profile,
+                    std::time::Duration::from_secs(5),
+                ).await {
+                    eprintln!("[launcher] traffic observer not ready for {replay_profile}: {e}");
+                }
                 tokio::spawn(async move {
                     // Protocol-level Fetch interception worker (方案B): rules live
                     // in backend memory, so re-spawn on every fresh launch.
-                    // Re-apply the persisted data-saver (省流) mode for this session.
-                    if let Some(m) = replay_save_data.as_deref() {
-                        let _ = crate::fetch_intercept::set_save_data(&replay_profile, m);
-                    } else {
-                        let _ = crate::fetch_intercept::set_save_data(&replay_profile, "off");
-                    }
-                    crate::fetch_intercept::maybe_spawn_worker(&replay_profile);
                     crate::packet_capture::maybe_spawn_worker(&replay_profile);
                     for _ in 0..10 {
                         match crate::cdp_min::replay_init_scripts(&replay_profile).await {
@@ -744,7 +788,7 @@ async fn build_first_screen(
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "host": host,
-            "engine_version": crate::runtime::CHROMIUM_VERSION,
+            "engine_version": crate::runtime::chromium_version(),
         },
         "accounts": accounts,
         "accounts_total_cookies": total_cookies,
@@ -1131,6 +1175,7 @@ async fn resolve_exit_geo(
         country: String::new(),
         notes: String::new(),
         use_upstream: false,
+        source_id: String::new(),
     });
     let custom_entry = if bound_proxy.is_none() && s.network_mode == "custom" {
         s.network_proxy.as_ref().map(|u| proxy::ProxyEntry {
@@ -1148,6 +1193,7 @@ async fn resolve_exit_geo(
             country: String::new(),
             notes: String::new(),
             use_upstream: false,
+            source_id: String::new(),
         })
     } else {
         None

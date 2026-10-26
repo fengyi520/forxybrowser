@@ -2,7 +2,8 @@ import { useMemo } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import Badge from "../../shared/ui/Badge";
 import { CountryFlag } from "../../shared/ui/CountryFlag";
-import { DeleteIcon, EditIcon, EyeIcon } from "../../shared/icons";
+import { Panel } from "../../shared/ui";
+import { DeleteIcon, EditIcon, EyeIcon, SendIcon } from "../../shared/icons";
 import { useT } from "../../shared/i18n";
 import { useProxyPools, strategyCountry, type ProxyPoolEntry } from "../../entities/proxy-pool";
 
@@ -14,6 +15,9 @@ export function PoolStrategyBadge({ pool }: { pool: ProxyPoolEntry }) {
   }
   if (pool.strategy.type === "random") {
     return <Badge color="primary" variant="filled" size="small">{t("Random")}</Badge>;
+  }
+  if (pool.strategy.type === "fastest") {
+    return <Badge color="success" variant="filled" size="small">{t("Fastest")}</Badge>;
   }
   return (
     <span className="inline-flex items-center gap-1.5">
@@ -31,6 +35,7 @@ function PoolRow({ pool }: { pool: ProxyPoolEntry }) {
   const setPreviewOpen = useProxyPools((s) => s.setPreviewOpen);
   const remove = useProxyPools((s) => s.remove);
   const proxyName = useProxyPools((s) => s.proxyName);
+  const setAssigning = useProxyPools((s) => s.setAssigning);
 
   const members = useMemo(() => pool.proxy_ids.slice(0, 3).map((id) => proxyName(id)), [pool.proxy_ids, proxyName]);
 
@@ -49,6 +54,7 @@ function PoolRow({ pool }: { pool: ProxyPoolEntry }) {
               {members.join(", ")}{pool.proxy_ids.length > 3 ? ` +${pool.proxy_ids.length - 3}` : ""}
             </div>
           )}
+          <PoolHealthLine poolId={pool.id} />
         </div>
         <div>
           <Badge color={pool.rotate_on_failure ? "success" : "gray"} variant={pool.rotate_on_failure ? "light" : "lighter"} size="small">
@@ -57,6 +63,7 @@ function PoolRow({ pool }: { pool: ProxyPoolEntry }) {
         </div>
         <div className="flex justify-end gap-1">
           <Button variant="neutral" mode="stroke" size="xsmall" onlyIcon onClick={() => setPreviewOpen(pool)} title={t("Next proxy")} leftIcon={<EyeIcon />} />
+          <Button variant="neutral" mode="stroke" size="xsmall" onlyIcon onClick={() => setAssigning(pool)} title={t("Assign to environments")} leftIcon={<SendIcon />} />
           <Button variant="neutral" mode="stroke" size="xsmall" onlyIcon onClick={() => setEditing(pool)} title={t("Edit")} leftIcon={<EditIcon />} />
           <Button variant="error" mode="filled" size="xsmall" onlyIcon onClick={() => remove(pool.id)} title={t("Delete")} leftIcon={<DeleteIcon />} />
         </div>
@@ -77,7 +84,7 @@ export function PoolTable() {
   }, [pools, search]);
 
   return (
-    <div className="overflow-hidden rounded-12 bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+    <Panel>
       <div className="pool-cols w-full border-b border-stroke-soft-200 bg-bg-weak-50 text-subheading-2xs text-text-soft-400">
         <div>{t("Pool")}</div>
         <div>{t("Strategy")}</div>
@@ -102,6 +109,43 @@ export function PoolTable() {
           {t("No pools match the current search.")}
         </div>
       )}
-    </div>
+    </Panel>
+  );
+}
+
+/// `eligible / total` for a pool, or a warning when everything is parked.
+///
+/// Loaded lazily on hover: the breakdown costs a store read plus the health
+/// records, which is not worth paying for every row on every render.
+function PoolHealthLine({ poolId }: { poolId: string }) {
+  const t = useT();
+  const stats = useProxyPools((s) => s.poolStats[poolId]);
+  const inspectPool = useProxyPools((s) => s.inspectPool);
+
+  if (!stats) {
+    return (
+      <button
+        type="button"
+        className="mt-0.5 text-paragraph-xs text-text-soft-400 hover:text-text-strong-950"
+        onMouseEnter={() => void inspectPool(poolId)}
+        onFocus={() => void inspectPool(poolId)}
+        onClick={() => void inspectPool(poolId)}
+      >
+        {t("check health")}
+      </button>
+    );
+  }
+  if (stats.eligible === 0) {
+    return (
+      <span className="mt-0.5 block text-paragraph-xs text-[var(--color-error)]">
+        {t("no eligible exit — every member is parked")}
+      </span>
+    );
+  }
+  return (
+    <span className="mt-0.5 block text-paragraph-xs text-text-soft-400">
+      {t("{n} of {total} eligible", { n: stats.eligible, total: stats.total })}
+      {stats.avg_latency_ms != null ? ` · ${Math.round(stats.avg_latency_ms)} ms` : ""}
+    </span>
   );
 }

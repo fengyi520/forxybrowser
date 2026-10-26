@@ -709,6 +709,16 @@ fn har_entry_to_record(e: &Value) -> Option<PacketRecord> {
         body_truncated: false,
         error: None,
         encoded_data_length: e.pointer("/response/_transferSize").and_then(|v| v.as_i64()),
+        cached: e
+            .pointer("/response/headers")
+            .and_then(|h| h.as_object())
+            .map(|h| {
+                h.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("x-forxy-cache")
+                        && v.as_str().map(|s| s.eq_ignore_ascii_case("HIT")).unwrap_or(false)
+                })
+            })
+            .unwrap_or(false),
         duration_ms: e.get("time").and_then(|v| v.as_i64()).filter(|t| *t >= 0),
         ttfb_ms: None,
         timings: None,
@@ -1368,6 +1378,8 @@ pub fn aggregate(profile_id: &str, by: &str) -> Result<Value> {
         /// 都留着：`errors` 是网络失败，`problems` 才是界面上那个「N 个错误」。
         problems: u64,
         bytes: u64,
+        /// 缓存命中请求的字节（未走真实网络）。
+        cache_bytes: u64,
         total_ms: i64,
         max_ms: i64,
         /// 有 duration 的记录数 —— avg 的分母（error/未完成的记录没有 duration，
@@ -1420,7 +1432,12 @@ pub fn aggregate(profile_id: &str, by: &str) -> Result<Value> {
             .encoded_data_length
             .map(|n| n as u64)
             .unwrap_or_else(|| body_size(rec));
-        bump(buckets.entry(key).or_default(), err, problem, bytes, rec.duration_ms);
+        let b = buckets.entry(key).or_default();
+        if rec.cached {
+            b.cache_bytes += bytes;
+            g.cache_bytes += bytes;
+        }
+        bump(b, err, problem, bytes, rec.duration_ms);
         bump(&mut g, err, problem, bytes, rec.duration_ms);
     }
     let total: u64 = buckets.values().map(|b| b.count).sum();
@@ -1433,6 +1450,7 @@ pub fn aggregate(profile_id: &str, by: &str) -> Result<Value> {
                 "errors": b.errors,
                 "problems": b.problems,
                 "bytes": b.bytes,
+                "cache_bytes": b.cache_bytes,
                 "total_ms": b.total_ms,
                 "avg_ms": avg_of(&b),
                 "max_ms": b.max_ms,
@@ -1458,6 +1476,8 @@ pub fn aggregate(profile_id: &str, by: &str) -> Result<Value> {
             "errors": g.errors,
             "problems": g.problems,
             "bytes": g.bytes,
+            "cache_bytes": g.cache_bytes,
+            "net_bytes": g.bytes.saturating_sub(g.cache_bytes),
             "total_ms": g.total_ms,
             "avg_ms": avg_of(&g),
             "max_ms": g.max_ms,
@@ -1585,6 +1605,9 @@ struct Inflight {
     response_headers: Value,
     error: Option<String>,
     encoded_data_length: Option<i64>,
+    /// 命中缓存（公共缓存 X-Forxy-Cache: HIT，或 Chromium 磁盘/内存缓存）。
+    /// 命中的请求没有走真实网络，字节不应计入"网络流量"。
+    cached: bool,
     /// `Network.requestWillBeSent` monotonic timestamp (seconds).
     start_ts: Option<f64>,
     /// `Network.responseReceived` monotonic timestamp (seconds) — with
@@ -1703,6 +1726,10 @@ async fn worker_once(
 
     let mut inflight: HashMap<String, Inflight> = HashMap::new();
     let mut sessions: HashMap<String, TargetMeta> = HashMap::new();
+    // `Network.requestWillBeSentExtraInfo` 先到时的暂存（完整请求头，key 同
+    // inflight："{session}::{requestId}"）。正常时序下它总在 requestWillBeSent
+    // 之后，所以这里几乎始终为空。
+    let mut extra_headers: HashMap<String, Value> = HashMap::new();
     // requestId → url ("{session}::{requestId}"): WebSocket / SSE frame events
     // only carry the connection id, so this is what lets a frame show up under
     // the URL it belongs to. The handshake request finishes (101) while the
@@ -1764,6 +1791,7 @@ async fn worker_once(
                         // Drain any requests that never finished in that window.
                         let prefix = format!("{session}::");
                         inflight.retain(|k, _| !k.starts_with(&prefix));
+                        extra_headers.retain(|k, _| !k.starts_with(&prefix));
                     }
                     "Network.requestWillBeSent" => {
                         if let Some(p) = ev.get("params") {
@@ -1781,7 +1809,41 @@ async fn worker_once(
                                 req_urls.insert(format!("{session}::{rid}"), u.to_string());
                             }
                             let meta = sessions.get(session).cloned();
-                            on_request_will_be_sent(profile_id, &mut inflight, &cfg, session, meta, p);
+                            on_request_will_be_sent(
+                                profile_id,
+                                &mut inflight,
+                                &mut extra_headers,
+                                &cfg,
+                                session,
+                                meta,
+                                p,
+                            );
+                        }
+                    }
+                    // P5.1：完整请求头事件。`requestWillBeSent.request.headers` 只含页面
+                    // 显式设置的头，浏览器自动附加的 accept-encoding / accept-language /
+                    // sec-fetch-* / cookie 等只在这里出现。事件在对应 requestWillBeSent
+                    // 之后到达（CDP 保证顺序），直接合并进 inflight；若因竞态先到则暂存，
+                    // 等 requestWillBeSent 建好记录后再合并。
+                    "Network.requestWillBeSentExtraInfo" => {
+                        if let Some(p) = ev.get("params") {
+                            let session = ev.get("sessionId").and_then(|x| x.as_str()).unwrap_or("");
+                            let Some(rid) = p.get("requestId").and_then(|x| x.as_str()) else { continue };
+                            let Some(headers) = p.get("headers").cloned() else { continue };
+                            let key = format!("{session}::{rid}");
+                            match inflight.get_mut(&key) {
+                                Some(inf) => {
+                                    // extraInfo.headers 是最终发出的完整集合（页面设置 + 浏览器
+                                    // 自动附加），整体替换比逐键合并更准确。
+                                    inf.request_headers = headers;
+                                }
+                                None => {
+                                    if extra_headers.len() > 4096 {
+                                        extra_headers.clear();
+                                    }
+                                    extra_headers.insert(key, headers);
+                                }
+                            }
                         }
                     }
                     // ---- WebSocket / SSE frames ----
@@ -1955,6 +2017,9 @@ async fn worker_once(
                         let pid = profile_id.to_string();
                         if let Some(p) = ev.get("params").cloned() {
                             let session = ev.get("sessionId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            if let Some(rid) = p.get("requestId").and_then(|x| x.as_str()) {
+                                extra_headers.remove(&format!("{session}::{rid}"));
+                            }
                             finalize(&worker, &mut inflight, &cfg, &pid, session, &p, false).await;
                         }
                     }
@@ -1962,6 +2027,9 @@ async fn worker_once(
                         let pid = profile_id.to_string();
                         if let Some(p) = ev.get("params").cloned() {
                             let session = ev.get("sessionId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            if let Some(rid) = p.get("requestId").and_then(|x| x.as_str()) {
+                                extra_headers.remove(&format!("{session}::{rid}"));
+                            }
                             finalize(&worker, &mut inflight, &cfg, &pid, session, &p, true).await;
                         }
                     }
@@ -2072,6 +2140,10 @@ fn har_timings(timing: Option<&Value>, duration_ms: Option<i64>) -> Option<Value
 fn on_request_will_be_sent(
     profile_id: &str,
     inflight: &mut HashMap<String, Inflight>,
+    // `Network.requestWillBeSentExtraInfo` 先于 `requestWillBeSent` 到达时的
+    // 暂存区（key = "{session}::{requestId}"）。正常时序下 extraInfo 总在
+    // requestWillBeSent 之后，这个 map 几乎始终为空 —— 它只是兜底竞态。
+    extra_headers: &mut HashMap<String, Value>,
     cfg: &PacketCaptureConfig,
     session: &str,
     meta: Option<TargetMeta>,
@@ -2144,7 +2216,7 @@ fn on_request_will_be_sent(
     let target_id = meta.as_ref().map(|m| m.target_id.clone()).unwrap_or_default();
     let target_title = meta.and_then(|m| m.title);
     inflight.insert(
-        key,
+        key.clone(),
         Inflight {
             session: session.to_string(),
             request_id: request_id.to_string(),
@@ -2165,6 +2237,7 @@ fn on_request_will_be_sent(
             response_headers: json!({}),
             error: None,
             encoded_data_length: None,
+            cached: false,
             start_ts: p.get("timestamp").and_then(|x| x.as_f64()),
             resp_ts: None,
             timing: None,
@@ -2175,6 +2248,15 @@ fn on_request_will_be_sent(
             redirect_of: None,
         },
     );
+    // `requestWillBeSent.request.headers` 只含页面显式设置的头 —— 浏览器自动附加的
+    // accept-encoding / accept-language / sec-fetch-* / cookie 等只出现在
+    // `requestWillBeSentExtraInfo.headers`（完整发送头）。若 extraInfo 已先到
+    // （罕见竞态），把暂存的完整头合并进来。
+    if let Some(h) = extra_headers.remove(&key) {
+        if let Some(inf) = inflight.get_mut(&key) {
+            inf.request_headers = h;
+        }
+    }
 }
 
 /// P2：把一次 `redirectResponse` 折叠成"上一跳"的完整记录。
@@ -2247,6 +2329,8 @@ pub fn redirect_hop_record(
         body_truncated: false,
         error: None,
         encoded_data_length: None,
+        // hop 是 3xx 重定向快照，未走真实网络传输（无 body），不计入网络流量。
+        cached: true,
         duration_ms,
         ttfb_ms,
         timings,
@@ -2283,6 +2367,30 @@ fn on_response_received(inflight: &mut HashMap<String, Inflight>, session: &str,
             .and_then(|x| x.as_str())
             .map(str::to_string);
         inf.remote_port = resp.get("remotePort").and_then(|x| x.as_i64());
+        // 缓存命中信号：公共缓存合成响应（X-Forxy-Cache: HIT）或 Chromium
+        // 磁盘/内存缓存（fromDiskCache / requestServedFromCache）。命中的
+        // 请求没有真实网络传输，聚合时归入 cache_bytes 而非网络流量。
+        let mut cached = resp
+            .get("fromDiskCache")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+            || resp
+                .get("requestServedFromCache")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+        if !cached {
+            if let Some(h) = resp.get("headers").and_then(|x| x.as_object()) {
+                for (k, v) in h {
+                    if k.eq_ignore_ascii_case("x-forxy-cache")
+                        && v.as_str().map(|s| s.eq_ignore_ascii_case("HIT")).unwrap_or(false)
+                    {
+                        cached = true;
+                        break;
+                    }
+                }
+            }
+        }
+        inf.cached = cached;
     }
 }
 
@@ -2388,6 +2496,7 @@ async fn finalize(
             body_truncated,
             error: inf.error,
             encoded_data_length: inf.encoded_data_length,
+            cached: inf.cached,
             duration_ms,
             ttfb_ms,
             timings,

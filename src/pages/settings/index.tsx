@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Button, Input, Select, Switch, Textarea, Alert } from "@proxyshard/shardx-ui-kit";
@@ -6,6 +6,7 @@ import { RefreshIcon } from "../../shared/icons";
 import { SettingsCard } from "../../shared/ui/SettingsCard";
 import type { RtUpdate } from "../../shared/types";
 import { Topbar } from "../../shared/ui/Topbar";
+import { PageHead } from "../../shared/ui/PageHead";
 import { CopyField } from "../../shared/ui/CopyField";
 import { toast } from "../../shared/model/toast";
 import type { Settings, ApiInfo, WebhookTestResult, AiGatewayTestResult, SystemProxyGeo, AgentPrefs, SmsPrefs } from "../../entities/settings";
@@ -82,6 +83,244 @@ function VersionCard() {
   );
 }
 
+/// 全局公共缓存白名单：决定哪些 CDN 静态资源会被缓存并跨项目复用。
+/// 默认覆盖 ChatGPT 系 CDN；把其他网站的静态 CDN 域名加进来，即可让
+/// 那些网站的登录页/首页资源也跨项目复用（首次下载、后续命中）。
+function CacheWhitelistCard() {
+  const t = useT();
+  const [prefixes, setPrefixes] = useState<string[]>([]);
+  const [defaults, setDefaults] = useState<string[]>([]);
+  /// 自动学习到的目录（与手填那部分分开显示，可单条忘掉/整体清空）。
+  const [learned, setLearned] = useState<string[]>([]);
+  const [autoLearn, setAutoLearn] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [draft, setDraft] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const r = await invoke<{
+        prefixes: string[];
+        defaults: string[];
+        learned_prefixes?: string[];
+        auto_learn?: boolean;
+      }>("cache_whitelist_list");
+      setPrefixes(r.prefixes ?? []);
+      setDefaults(r.defaults ?? []);
+      setLearned(r.learned_prefixes ?? []);
+      setAutoLearn(r.auto_learn ?? true);
+    } catch (e) {
+      toast.err(String(e));
+    }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const apply = async (next: string[]) => {
+    setBusy(true);
+    try {
+      await invoke("cache_whitelist_set", { prefixes: next });
+      await load();
+      toast.ok(t("Cache whitelist updated"));
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addPrefix = async () => {
+    const p = draft.trim();
+    if (!p) return;
+    if (!p.startsWith("https://") || !p.slice("https://".length).split("/")[0].includes(".")) {
+      toast.err(t("Prefix must start with https:// and contain a valid domain"));
+      return;
+    }
+    if (prefixes.includes(p)) {
+      toast.err(t("Prefix already in the list"));
+      return;
+    }
+    setDraft("");
+    await apply([...prefixes, p]);
+  };
+
+  const removePrefix = async (p: string) => {
+    await apply(prefixes.filter((x) => x !== p));
+  };
+
+  const toggleAutoLearn = async (on: boolean) => {
+    setBusy(true);
+    setAutoLearn(on);
+    try {
+      await invoke("cache_whitelist_auto_learn", { enabled: on });
+      toast.ok(on ? t("Auto-learn enabled") : t("Auto-learn disabled"));
+    } catch (e) {
+      setAutoLearn(!on);
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const forgetLearned = async (p: string) => {
+    setBusy(true);
+    try {
+      await invoke("cache_whitelist_forget", { prefix: p });
+      await load();
+      toast.ok(t("Forgot learned prefix"));
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearLearned = async () => {
+    setBusy(true);
+    try {
+      await invoke("cache_whitelist_clear_learned");
+      await load();
+      toast.ok(t("Learned prefixes cleared"));
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /// 把自动学到的目录"转正"成手填条目（学习列表被清掉后仍然生效）。
+  const promoteLearned = async (p: string) => {
+    if (prefixes.includes(p)) return;
+    await apply([...prefixes, p]);
+    await forgetLearned(p);
+  };
+
+  const resetAll = async () => {
+    setBusy(true);
+    try {
+      await invoke("cache_whitelist_reset");
+      await load();
+      toast.ok(t("Cache whitelist restored to defaults"));
+    } catch (e) {
+      toast.err(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="m-0 text-paragraph-xs text-text-soft-400">
+        {t("Only GET requests under these prefixes are cached into the cross-project global cache and served without network on later visits. Add another website's static CDN prefix (e.g. https://cdn.example.com/) to reuse its login/home assets across projects. Login-state responses and dynamic APIs are never cached.")}
+      </p>
+
+      <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+        {prefixes.map((p) => (
+          <li key={p} className="flex items-center gap-2 rounded-lg bg-bg-weak-50 px-2.5 py-1.5 ring-1 ring-inset ring-stroke-soft-200">
+            <span className="min-w-0 flex-1 truncate font-mono text-paragraph-xs text-text-strong-900">{p}</span>
+            {defaults.includes(p) && (
+              <span className="shrink-0 rounded bg-bg-strong-900 px-1.5 py-0.5 text-[10px] font-medium text-text-soft-400">
+                {t("default")}
+              </span>
+            )}
+            <Button
+              variant="neutral" mode="ghost" size="xsmall"
+              disabled={busy}
+              onClick={() => void removePrefix(p)}
+            >
+              {t("Remove")}
+            </Button>
+          </li>
+        ))}
+        {prefixes.length === 0 && (
+          <li className="rounded-lg bg-bg-weak-50 px-2.5 py-2 text-paragraph-xs text-text-soft-400">
+            {t("No prefixes — global cache disabled.")}
+          </li>
+        )}
+      </ul>
+
+      <div className="flex items-end gap-2">
+        <div className="min-w-0 flex-1">
+          <Input
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") void addPrefix(); }}
+            placeholder="https://cdn.example.com/"
+          />
+        </div>
+        <Button
+          variant="primary" mode="filled" size="small"
+          isLoading={busy}
+          disabled={!draft.trim()}
+          onClick={() => void addPrefix()}
+        >
+          {t("Add")}
+        </Button>
+        <Button
+          variant="neutral" mode="stroke" size="small"
+          isLoading={busy}
+          onClick={() => void resetAll()}
+        >
+          {t("Restore defaults")}
+        </Button>
+      </div>
+
+      {/* ---- 自动学习：程序自己把「公开静态目录」收进白名单 ---- */}
+      <div className="mt-1 border-t border-stroke-soft-200 pt-3">
+        <Switch
+          label={t("Auto-learn new static CDN folders")}
+          checked={autoLearn}
+          onChange={(on) => void toggleAutoLearn(on)}
+        />
+        <p className="m-0 mt-1 text-[10.5px] leading-relaxed text-text-soft-400">
+          {t("On by default. A folder is learned only after two different profiles downloaded static files from it, and only when every response passed the cache gates (static MIME, no session cookie, no no-store, HTTP 200, no query string). Learned folders are cached exactly like the ones added by hand, and can be forgotten at any time — so a site changing its asset path (chatgpt.com/cdn → chatgpt.com/unauth-mweb/assets) is handled automatically instead of re-downloading every run.")}
+        </p>
+
+        {learned.length > 0 && (
+          <div className="mt-2 flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-subheading-2xs font-medium text-text-soft-400">
+                {t("Learned folders ({n})", { n: learned.length })}
+              </span>
+              <Button
+                variant="neutral" mode="ghost" size="xsmall"
+                disabled={busy}
+                onClick={() => void clearLearned()}
+              >
+                {t("Clear learned")}
+              </Button>
+            </div>
+            <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+              {learned.map((p) => (
+                <li
+                  key={p}
+                  className="flex items-center gap-2 rounded-lg bg-primary-alpha-10 px-2.5 py-1.5 ring-1 ring-inset ring-primary-alpha-24"
+                >
+                  <span className="min-w-0 flex-1 truncate font-mono text-paragraph-xs text-text-strong-900">
+                    {p}
+                  </span>
+                  <Button
+                    variant="neutral" mode="ghost" size="xsmall"
+                    disabled={busy}
+                    onClick={() => void promoteLearned(p)}
+                  >
+                    {t("Keep")}
+                  </Button>
+                  <Button
+                    variant="neutral" mode="ghost" size="xsmall"
+                    disabled={busy}
+                    onClick={() => void forgetLearned(p)}
+                  >
+                    {t("Forget")}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /// The settings page is long enough that one flat scroll stops being
 /// navigable, so the cards are grouped under a few categories and only one
 /// category renders at a time. The category is local state on purpose: it is
@@ -120,6 +359,8 @@ export function SettingsPage() {
     helper_enabled: true,
     helper_triggers: [],
     extra_args: "",
+    trim_background_traffic: true,
+    disable_component_update: false,
     api_enabled: true,
     api_port: 40325,
     api_log_enabled: true,
@@ -266,6 +507,7 @@ export function SettingsPage() {
   const changeSig = JSON.stringify([
     s.browser_path, s.theme, s.language, s.geo_checker, s.screen_resolution_mode,
     s.network_mode, s.network_proxy, s.helper_enabled, s.helper_triggers, s.extra_args,
+    s.trim_background_traffic, s.disable_component_update,
     s.api_enabled, s.api_port, s.api_log_enabled, s.first_screen_enabled,
     s.camera_enabled, s.ai_gateway, s.agent_prefs, s.report_schedule,
     // webhook and sms carry a secret, so compare them without it
@@ -292,9 +534,7 @@ export function SettingsPage() {
   return (
     <section className="flex min-h-0 flex-col">
       <Topbar crumbs={["System", "Settings"]} />
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Settings")}</h1>
-      </div>
+      <PageHead title={t("Settings")} />
 
       <div className="flex min-h-0 flex-1 gap-4">
         {/* Category rail. Local to this page — see SETTINGS_CATEGORIES. */}
@@ -1107,6 +1347,25 @@ export function SettingsPage() {
         />
       </SettingsCard>
 
+      <SettingsCard title={t("Browser background traffic")}>
+        <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("Switches off the engine's own update traffic. A profile window created from scratch carries no CRX cache, so an extension force-installed by a machine-level registry entry is pulled down again at every launch — one third-party extension measured 21-27 MiB per window. The local install is untouched: an extension still loads from the CRX file already on disk. Leave this on unless the profile is meant to update extensions like a normal browser.")}
+        </p>
+        <Switch
+          label={t("Skip background updates")}
+          checked={s.trim_background_traffic ?? true}
+          onChange={(checked) => setS({ ...s, trim_background_traffic: checked })}
+        />
+        <p className="m-0 mt-3 mb-2 text-paragraph-xs text-text-soft-400">
+          {t("Component updates are a separate channel and a separate cost: the Widevine CDM reaches the browser through it, so switching it off makes DRM video (Netflix, Spotify and the like) report the key system as unsupported. Only turn it on for automation profiles that never play protected media — it saves the per-launch component check and any component payload the store would push.")}
+        </p>
+        <Switch
+          label={t("Skip component updates too (no DRM)")}
+          checked={s.disable_component_update ?? false}
+          onChange={(checked) => setS({ ...s, disable_component_update: checked })}
+        />
+      </SettingsCard>
+
       <SettingsCard title={t("Extra launch arguments")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">
           {t("Appended to every profile launch, one per line or space-separated. They go on last, so a switch repeated here is the one the engine sees — which is also how you get to undo one of the launcher's own. Quote a value with spaces.")}
@@ -1128,6 +1387,9 @@ export function SettingsPage() {
             <>
       <SettingsCard title={t("Profile data location")}>
         <DataRootCard />
+      </SettingsCard>
+      <SettingsCard title={t("Global cache whitelist")}>
+        <CacheWhitelistCard />
       </SettingsCard>
             </>
           )}

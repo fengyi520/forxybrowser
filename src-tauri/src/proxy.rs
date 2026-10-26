@@ -40,6 +40,25 @@ pub struct ProxyEntry {
     /// setting the network environment to "Local (direct)" disables the hop.
     #[serde(default)]
     pub use_upstream: bool,
+    /// Owning subscription source, when this node was imported from one
+    /// (`proxy_sub::Subscription::id`). Empty for hand-added entries. The
+    /// subscription is the source of truth *only* for the nodes carrying its
+    /// id, so refreshing it can retire stale nodes without touching the rest
+    /// of the pool.
+    #[serde(default)]
+    pub source_id: String,
+}
+
+impl ProxyEntry {
+    /// Identity used for dedup and for matching a subscription refresh against
+    /// what is already stored: two entries with the same fingerprint are the
+    /// same exit, whatever they are called.
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.kind, self.host, self.port, self.username
+        )
+    }
 }
 
 impl std::fmt::Display for ProxyKind {
@@ -335,6 +354,7 @@ fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
         country,
         notes,
         use_upstream: false,
+        source_id: String::new(),
     })
 }
 
@@ -403,6 +423,25 @@ pub fn bulk_save(entries: Vec<ProxyEntry>) -> Result<usize> {
     }
     save(&store_data)?;
     Ok(added)
+}
+
+/// Replace the whole proxy table in one write.
+///
+/// Used by subscription reconciliation, which computes the new table itself:
+/// a node's `id` is its stable identity across refreshes (profile bindings,
+/// pool membership and test history all key on it), so the reconciler — not
+/// this function — decides which ids survive.
+pub fn replace_all(proxies: Vec<ProxyEntry>) -> Result<()> {
+    let mut ids = std::collections::HashSet::new();
+    for p in &proxies {
+        if p.id.is_empty() {
+            anyhow::bail!("refusing to write a proxy with no id");
+        }
+        if !ids.insert(p.id.clone()) {
+            anyhow::bail!("refusing to write duplicate proxy id {}", p.id);
+        }
+    }
+    save(&ProxyStore { proxies })
 }
 
 // ---- AI-assisted recognition ----
@@ -530,6 +569,7 @@ fn ai_parse_result(content: &str) -> Result<Vec<ProxyEntry>, String> {
             country,
             notes: String::new(),
             use_upstream: false,
+            source_id: String::new(),
         });
     }
     if out.is_empty() {
@@ -1347,6 +1387,7 @@ pub async fn full_test_chain(
         country: entry.country.clone(),
         notes: entry.notes.clone(),
         use_upstream: false,
+        source_id: String::new(),
     };
     let tcp_res = probe(&local).await;
     let geo_res = geo_check(&local, None).await;

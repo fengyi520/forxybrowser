@@ -261,4 +261,20 @@ pub async fn run(profile_id: &str) -> Result<Value> {
     cdp_min::evaluate(profile_id, SNIFF_JS).await
 }
 
+/// Ask the engine what it really sends on the wire.
+///
+/// Everything above runs inside the renderer, so it can never see the
+/// `Sec-CH-UA-*` request headers — those are produced by the network stack and
+/// are exactly what a server fingerprints first. This opens a background tab on
+/// the launcher's own echo endpoint (a loopback origin counts as a secure
+/// context, so client hints are attached) and returns the reflected headers.
+pub async fn probe_http_headers(profile_id: &str) -> Result<Value> {
+    let port = crate::settings::load().map(|s| s.api_port).unwrap_or(0);
+    if port == 0 {
+        anyhow::bail!("automation API port unknown");
+    }
+    let url = format!("http://127.0.0.1:{port}/__echo_headers");
+    cdp_min::probe_json_page(profile_id, &url).await
+}
+
 

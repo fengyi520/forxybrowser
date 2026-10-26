@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { Alert, Button, DialogModal, Input, Select } from "@proxyshard/shardx-ui-kit";
 import { Topbar } from "../../shared/ui/Topbar";
 import { CountryFlag } from "../../shared/ui/CountryFlag";
+import { Panel } from "../../shared/ui/Panel";
 import {
   CheckCircleIcon,
   CloseIcon,
@@ -860,7 +861,7 @@ export function SmsPage() {
       </div>
 
       {/* ---- orders table ---- */}
-      <div className="overflow-hidden rounded-xl bg-bg-white-0 ring-1 ring-inset ring-stroke-soft-200 shadow-[var(--shadow-xs)]">
+      <Panel>
         <div className="flex items-center justify-between gap-3 border-b border-stroke-soft-200 px-4 py-3">
           <h3 className="m-0 text-label-sm text-text-strong-950">订单记录</h3>
           <span className="text-paragraph-xs text-text-soft-400">{orders.length} 条</span>
@@ -1041,7 +1042,7 @@ export function SmsPage() {
             })}
           </div>
         )}
-      </div>
+      </Panel>
 
       {settingsOpen && (
         <SmsSettingsDialog

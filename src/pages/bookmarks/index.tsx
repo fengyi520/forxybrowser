@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, DialogModal, cn } from "@proxyshard/shardx-ui-kit";
-import { Topbar } from "../../shared/ui/Topbar";
+import { Topbar, PageHead, Panel, ToolbarRow } from "../../shared/ui";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
 import { Field } from "../../shared/ui/Field";
 import { CSSelect } from "../../shared/ui/CSSelect";
@@ -100,42 +100,38 @@ export function BookmarksPage() {
     <section className="flex flex-col">
       <Topbar crumbs={["Library", "Bookmarks"]} search={search} onSearch={setSearch} />
 
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <div className="flex min-w-0 flex-1 flex-col gap-3.5">
-          <div>
-            <h1 className="m-0 text-title-h5 text-text-strong-950">Bookmarks</h1>
-            <p className="m-0 mt-1 max-w-[70ch] text-paragraph-xs text-text-soft-400">
-              A site bound to a folder shows up in every profile in that folder.
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {tabs.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setFolder(t.id)}
-                className={cn(
-                  "rounded-6 px-2.5 py-1 text-label-xs ring-1 ring-inset transition-colors",
-                  folder === t.id
-                    ? "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24"
-                    : "text-text-sub-600 ring-stroke-soft-200 hover:bg-bg-weak-50",
-                )}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
-        </div>
-        <Button
-          variant="primary" mode="filled" size="small"
-          leftIcon={<AddIcon className="size-4" />}
-          onClick={() => setEditing(emptyBookmark(folder === "all" || folder === "__any__" ? "" : folder))}
-        >
-          New bookmark
-        </Button>
-      </div>
+      <PageHead
+        title="Bookmarks"
+        description="A site bound to a folder shows up in every profile in that folder."
+        actions={
+          <Button
+            variant="primary" mode="filled" size="small"
+            leftIcon={<AddIcon className="size-4" />}
+            onClick={() => setEditing(emptyBookmark(folder === "all" || folder === "__any__" ? "" : folder))}
+          >
+            New bookmark
+          </Button>
+        }
+      />
+      <ToolbarRow>
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setFolder(t.id)}
+            className={cn(
+              "rounded-6 px-2.5 py-1 text-label-xs ring-1 ring-inset transition-colors",
+              folder === t.id
+                ? "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24"
+                : "text-text-sub-600 ring-stroke-soft-200 hover:bg-bg-weak-50",
+            )}
+          >
+            {t.label}
+          </button>
+        ))}
+      </ToolbarRow>
 
-      <div className="overflow-hidden rounded-12 bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+      <Panel>
         {shown.map((b) => (
           <div
             key={b.id}
@@ -181,7 +177,7 @@ export function BookmarksPage() {
             </p>
           </div>
         )}
-      </div>
+      </Panel>
 
       {editing && (
         <Editor initial={editing} folders={folders} onClose={() => setEditing(null)} />

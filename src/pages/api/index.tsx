@@ -3,6 +3,7 @@ import { Button, Input, Switch } from "@proxyshard/shardx-ui-kit";
 import { Topbar } from "../../shared/ui/Topbar";
 import { CopyField } from "../../shared/ui/CopyField";
 import { SettingsCard } from "../../shared/ui/SettingsCard";
+import { PageHead } from "../../shared/ui";
 import { DocsIcon, DownloadIcon, RefreshIcon } from "../../shared/icons";
 import { toast } from "../../shared/model/toast";
 import { useT } from "../../shared/i18n";
@@ -78,18 +79,20 @@ export function ApiPage() {
     <section className="flex flex-col">
       <Topbar crumbs={["System", "API"]} />
 
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">{t("API")}</h1>
-        <Button
-          variant="neutral"
-          mode="stroke"
-          size="small"
-          leftIcon={<DocsIcon className="size-4" />}
-          onClick={() => setDocsOpen(true)}
-        >
-          {t("Documentation")}
-        </Button>
-      </div>
+      <PageHead
+        title={t("API")}
+        actions={
+          <Button
+            variant="neutral"
+            mode="stroke"
+            size="small"
+            leftIcon={<DocsIcon className="size-4" />}
+            onClick={() => setDocsOpen(true)}
+          >
+            {t("Documentation")}
+          </Button>
+        }
+      />
 
       <SettingsCard title={t("Local API server")}>
         <p className="m-0 mb-2 text-paragraph-xs text-text-soft-400">

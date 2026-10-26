@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { Topbar } from "../../shared/ui/Topbar";
+import { PageHead } from "../../shared/ui";
 import { useFingerprint } from "../../entities/fingerprint";
 import { FingerprintImporter } from "../../features/manage-fingerprints";
 import { FingerprintLibrary } from "../../widgets/FingerprintLibrary/FingerprintLibrary";
@@ -16,10 +17,10 @@ export function FingerprintsPage() {
   return (
     <section className="flex flex-col">
       <Topbar crumbs={["Library", "Fingerprints"]} />
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">Fingerprint Library</h1>
-        <FingerprintToolbar />
-      </div>
+      <PageHead
+        title="Fingerprint Library"
+        actions={<FingerprintToolbar />}
+      />
       <p className="m-0 mb-3.5 text-paragraph-xs text-text-soft-400">
         These FingerprintConfig snapshots populate the <strong>GPU</strong> select in the profile editor.
         Import your own from any working forxybrowser profile JSON to expand the list.

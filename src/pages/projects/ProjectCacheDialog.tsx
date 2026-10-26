@@ -4,6 +4,7 @@ import Badge from "../../shared/ui/Badge";
 import { useT } from "../../shared/i18n";
 import {
   projectsCacheClearProject,
+  projectTrafficStatsReset,
   projectsCacheFiles,
   type ProjectCacheFiles,
   type ProjectStats,
@@ -50,6 +51,23 @@ export function ProjectCacheDialog({
     void load();
   }, [load]);
 
+  /// 只重置流量统计（累计 + 最近一次快照），不动磁盘缓存 —— 口径修正后要一个
+  /// 干净基线时用它，代价为零（缓存全留着）。
+  const resetStats = async () => {
+    const confirmed = await confirmModal({
+      title: t("Reset traffic counters"),
+      message: t("Zero the cumulative and last-run traffic counters for this project? Cached files stay on disk, so the next runs keep hitting."),
+    });
+    if (confirmed !== true) return;
+    try {
+      await projectTrafficStatsReset(project.id);
+      toast.ok(t("Traffic counters reset"));
+      await load();
+    } catch (e) {
+      toast.err(String(e));
+    }
+  };
+
   const clear = async () => {
     const confirmed = await confirmModal({
       title: t("Clear project cache"),
@@ -72,6 +90,8 @@ export function ProjectCacheDialog({
   // 运行快照（backend 的 `current` 字段已做这件事）。没有运行记录时全 0。
   const cur = http?.current;
   const hasRun = !!cur && (cur.net_bytes > 0 || cur.saved_bytes > 0);
+  // 流量构成：大项在前（Script/CSS 能靠缓存压，Document/XHR 只能靠少请求）。
+  const typeRows = Object.entries(cur?.net_by_type ?? {}).sort((a, b) => b[1] - a[1]);
 
   return (
     <DialogModal
@@ -178,9 +198,36 @@ export function ProjectCacheDialog({
               </div>
             </div>
           </div>
+          {/* 流量构成：静态大头能靠缓存压，动态大头只能靠少请求——不分解
+              看不出下一步该往哪优化（谁在吃流量）。 */}
+          {hasRun && typeRows.length > 0 && (
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <span className="text-subheading-2xs text-text-soft-400">
+                {t("Traffic used by type")}:
+              </span>
+              {typeRows.map(([rt, bytes]) => (
+                <span
+                  key={rt}
+                  className="rounded-full bg-bg-white-0 px-2 py-0.5 text-[11px] tabular-nums text-text-sub-600 ring-1 ring-inset ring-stroke-soft-200"
+                >
+                  {rt} {fmtBytes(bytes)}
+                </span>
+              ))}
+            </div>
+          )}
           <p className="m-0 mt-2 text-paragraph-xs text-text-soft-400">
             {t("Traffic used = bytes that actually crossed the network this run. Traffic saved = bytes the caches kept off the wire (disk, memory and the global public cache). Without cache = the sum of the two.")}
           </p>
+        </div>
+
+        {/* 只重置统计（不动缓存） */}
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-bg-weak-50 p-3 ring-1 ring-inset ring-stroke-soft-200">
+          <div className="text-paragraph-xs text-text-sub-600">
+            {t("Counters only: zero the cumulative and last-run traffic numbers, keep every cached file.")}
+          </div>
+          <Button variant="neutral" mode="stroke" size="xsmall" onClick={() => void resetStats()}>
+            {t("Reset traffic counters")}
+          </Button>
         </div>
 
         {/* 清空 */}

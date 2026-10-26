@@ -8,7 +8,16 @@ export type ScheduleTrigger =
 /** What a schedule fires when due: the cookies robot, or an automation script. */
 export type TaskAction =
   | { kind: "robot" }
-  | { kind: "script"; script_id: string };
+  | { kind: "script"; script_id: string }
+  /// An RPA workflow. The timing lives here; the graph decides what happens.
+  | {
+      kind: "workflow";
+      workflow_id: string;
+      /** Block each slot until the run settles, instead of only starting it. */
+      wait: boolean;
+      /** Seconds to wait when `wait` is on. */
+      wait_timeout_secs: number;
+    };
 
 /**
  * Account-pool scope (账号池联动): when set, the task's environments are

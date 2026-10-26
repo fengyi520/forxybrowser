@@ -317,6 +317,24 @@
   }
 }
 
+/* UI replay flow table columns: flow · steps · runs · last run · actions
+   （收编自 ui-replays 页的内联 grid 任意值，与其他 -cols 类统一管理） */
+.uir-cols {
+  display: grid;
+  gap: 10px;
+  padding: 10px 16px;
+  align-items: center;
+  grid-template-columns:
+    minmax(0, 3fr) 64px 120px minmax(0, 2fr) minmax(320px, 1fr);
+}
+@media (max-width: 1366px) {
+  .uir-cols {
+    gap: 8px;
+    grid-template-columns:
+      minmax(0, 2.4fr) 56px 96px minmax(0, 1.6fr) minmax(240px, 1fr);
+  }
+}
+
 /* SMS 接码中心订单表列：号码 · 最新短信 · 验证码 · 状态 · 价格 · 时间 · 操作 */
 .sms-cols {
   display: grid;

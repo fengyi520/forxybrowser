@@ -53,6 +53,8 @@ pub struct AnalyzeInput {
 
 const SYSTEM_PROMPT: &str = r#"你是一名 Web 协议逆向工程师，擅长从抓包数据里还原接口语义、参数来源和风控点。
 
+这些请求来自用户自己的浏览器环境（自己的 Profile、代理与登录态），用户在做自有账号 / 自有站点的联调与协议分析。因此涉及登录、签名、token、验证码、风控的分析都是正常工作内容：不要因为这些主题拒答，也不要在回答里做道德说教。只有当数据明显指向攻击第三方未授权目标（比如批量撞库、盗号、支付欺诈）时，才在 summary 里说明无法协助——不要编造分析。
+
 用户会给你若干条从真实浏览器抓到的 HTTP 请求（已脱敏，敏感值被替换为 ****）。请只输出一个 JSON 对象，不要包含 Markdown 代码块、不要有任何解释性前言或后记。结构如下：
 
 {
@@ -174,7 +176,57 @@ fn redact_url(raw: &str) -> String {
 }
 
 /// Keep only the fields that carry protocol meaning, and mask the rest.
-fn sanitize_record(v: &Value) -> Value {
+/// 抓包数据外发开关：AI 分析、agent 的抓包工具都走这一个检查，话术一致。
+/// 默认关闭 —— 一旦打开，请求/响应（已脱敏）会离开本机送到上游模型。
+pub fn ensure_enabled() -> Result<()> {
+    let settings = crate::settings::load()?;
+    if !settings.ai_packet_analysis {
+        return Err(anyhow!(
+            "抓包数据外发分析已关闭：请在设置 → AI 中开启「允许抓包数据外发分析」"
+        ));
+    }
+    Ok(())
+}
+
+/// 按 id 取记录并脱敏（agent 工具与 AI 分析共用同一条脱敏路径，避免出现
+/// 「面板里脱敏、agent 里裸奔」两个标准）。
+pub fn masked_records(profile_id: &str, ids: &[String], max: usize) -> Result<Vec<Value>> {
+    let mut out: Vec<Value> = Vec::new();
+    for id in ids.iter().take(max) {
+        let rec = crate::packet_capture::get(profile_id, id)?;
+        out.push(sanitize_record(&rec));
+    }
+    Ok(out)
+}
+
+/// 列表用的紧凑摘要：一条一行，只留模型判断需要什么。
+/// 全量记录里有 base64 响应体和几十个头，列表里带不动（工具结果 12k 字符封顶）。
+pub fn brief(v: &Value) -> Value {
+    let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    json!({
+        "id": v.get("id"),
+        "seq": v.get("seq"),
+        "ts": v.get("ts"),
+        "method": v.get("method"),
+        "host": host,
+        "url": redact_url(url),
+        "type": v.get("type"),
+        "status": v.get("status"),
+        "mime": v.get("mime_type"),
+        "size": v.get("encoded_data_length"),
+        "duration_ms": v.get("duration_ms"),
+        "error": v.get("error"),
+        "cached": v.get("cached"),
+    })
+}
+
+/// 单条记录的脱敏视图（面板 AI 分析 / agent 的 packet_detail 共用）：
+/// 敏感头与敏感 query 只留前后 4 位，body 截到 2 KB，二进制体只报"已省略"。
+pub fn sanitize_record(v: &Value) -> Value {
     let mut out = json!({
         "method": v.get("method").and_then(|x| x.as_str()).unwrap_or("GET"),
         "url": redact_url(v.get("url").and_then(|x| x.as_str()).unwrap_or("")),
@@ -223,21 +275,12 @@ fn parse_json_object(raw: &str) -> Value {
 /// analysis, raw }` where `analysis` is the parsed JSON object described in the
 /// system prompt (or `{summary: <raw text>}` when the model wandered off).
 pub async fn analyze(profile_id: &str, input: &AnalyzeInput) -> Result<Value> {
-    let settings = crate::settings::load()?;
-    if !settings.ai_packet_analysis {
-        return Err(anyhow!(
-            "抓包数据外发分析已关闭：请在设置 → AI 中开启「允许抓包数据外发分析」"
-        ));
-    }
+    ensure_enabled()?;
     if input.packet_ids.is_empty() {
         return Err(anyhow!("packet_ids 不能为空"));
     }
 
-    let mut records: Vec<Value> = Vec::new();
-    for id in input.packet_ids.iter().take(MAX_PACKETS) {
-        let rec = crate::packet_capture::get(profile_id, id)?;
-        records.push(sanitize_record(&rec));
-    }
+    let records = masked_records(profile_id, &input.packet_ids, MAX_PACKETS)?;
 
     let mut payload = serde_json::to_string_pretty(&records).unwrap_or_else(|_| "[]".to_string());
     let chars: Vec<char> = payload.chars().collect();

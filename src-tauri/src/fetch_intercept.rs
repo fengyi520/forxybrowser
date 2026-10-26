@@ -27,14 +27,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::cdp_conn::{CdpConn, CdpHandle, Timeout};
@@ -312,6 +313,7 @@ pub struct NetRule {
 
 struct WorkerHandle {
     cancel: watch::Sender<bool>,
+    ready: watch::Receiver<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -339,13 +341,153 @@ struct State {
     holds: HashMap<String, Vec<BreakpointHold>>,
     bp_commands: HashMap<String, Vec<BpCommand>>,
     workers: HashMap<String, WorkerHandle>,
+    /// Per-profile UA override params (already shaped for
+    /// `Emulation.setUserAgentOverride`). Pushed at launch from the same
+    /// fingerprint.json the engine reads, then replayed onto every page session
+    /// so JS, HTTP and out-of-process iframes agree on UA/UA-CH.
+    ua_overrides: HashMap<String, Value>,
 }
 
 static STATE: std::sync::LazyLock<Mutex<State>> =
     std::sync::LazyLock::new(|| Mutex::new(State::default()));
 
-fn rules_snapshot(profile_id: &str) -> Vec<NetRule> {
+/// Build the `Emulation.setUserAgentOverride` payload for a profile.
+///
+/// Everything comes from the same `fingerprint.json` the engine loads, so the
+/// renderer (JS) and the network stack (Sec-CH-UA-*) are fed one source of
+/// truth. Returns None when the config carries no user_agent / brand_version —
+/// an incomplete override would make things worse, not better.
+pub fn build_ua_override(cfg: &serde_json::Map<String, Value>) -> Option<Value> {
+    let nav = cfg.get("navigator")?.as_object()?;
+    let ua = nav.get("user_agent")?.as_str()?.trim().to_string();
+    if ua.is_empty() {
+        return None;
+    }
+    let platform = nav.get("platform")?.as_str()?.to_string();
+    let ch = cfg.get("client_hints").and_then(|v| v.as_object());
+
+    // Refuse to guess a browser version: without brand_version the engine's own
+    // value stands and this override is skipped entirely.
+    let major = ch.and_then(|c| c.get("brand_version")).and_then(|v| v.as_str())?;
+    if major.is_empty() {
+        return None;
+    }
+    let full = ch
+        .and_then(|c| c.get("brand_full_version"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(major);
+    let brand = ch
+        .and_then(|c| c.get("brand"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Google Chrome");
+    let grease_brand = ch
+        .and_then(|c| c.get("grease_brand"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Not?A_Brand");
+    let grease_ver = ch
+        .and_then(|c| c.get("grease_version"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("24");
+    let grease_full = ch
+        .and_then(|c| c.get("grease_full_version"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("24.0.0.0");
+    let mobile = ch.and_then(|c| c.get("mobile")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let arch = ch
+        .and_then(|c| c.get("architecture"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("x86");
+    let bitness = ch
+        .and_then(|c| c.get("bitness"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("64");
+    let wow64 = ch.and_then(|c| c.get("wow64")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let pv = ch
+        .and_then(|c| c.get("platform_version"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let model = nav.get("model").and_then(|v| v.as_str()).unwrap_or("");
+
+    // navigator.platform is a different string from the UA-CH platform name:
+    // "MacIntel" vs "macOS", "Win32" vs "Windows".
+    let nav_platform = nav
+        .get("platform_value")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| match platform.as_str() {
+            "macOS" => "MacIntel".to_string(),
+            "Windows" => "Win32".to_string(),
+            "Linux" => "Linux x86_64".to_string(),
+            "Android" => "Linux armv81".to_string(),
+            "iOS" => "iPhone".to_string(),
+            _ => String::new(),
+        });
+
+    // Real Chrome order: GREASE first, then Chromium, then the branded entry.
+    Some(json!({
+        "userAgent": ua,
+        "platform": nav_platform,
+        "userAgentMetadata": {
+            "brands": [
+                { "brand": grease_brand, "version": grease_ver },
+                { "brand": "Chromium", "version": major },
+                { "brand": brand, "version": major }
+            ],
+            "fullVersionList": [
+                { "brand": grease_brand, "version": grease_full },
+                { "brand": "Chromium", "version": full },
+                { "brand": brand, "version": full }
+            ],
+            "fullVersion": full,
+            "platform": platform,
+            "platformVersion": pv,
+            "architecture": arch,
+            "model": model,
+            "mobile": mobile,
+            "bitness": bitness,
+            "wow64": wow64
+        }
+    }))
+}
+
+/// Remember (or clear) a profile's UA override. Called at launch with params
+/// built by [`build_ua_override`]; cleared when the profile stops.
+pub fn set_ua_override(profile_id: &str, params: Option<Value>) {
+    // Escape hatch for engines that already align UA-CH on their own: set
+    // FORXY_NO_UA_OVERRIDE=1 and the CDP layer stands down, no rebuild needed.
+    if std::env::var("FORXY_NO_UA_OVERRIDE").map(|v| v == "1").unwrap_or(false) {
+        return;
+    }
+    let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    match params {
+        Some(p) => {
+            st.ua_overrides.insert(profile_id.to_string(), p);
+        }
+        None => {
+            st.ua_overrides.remove(profile_id);
+        }
+    }
+}
+
+/// The UA override to replay onto a freshly attached page session.
+fn ua_override_of(profile_id: &str) -> Option<Value> {
     STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .ua_overrides
+        .get(profile_id)
+        .cloned()
+}
+
+fn rules_snapshot(profile_id: &str) -> Vec<NetRule> {    STATE
         .lock()
         .unwrap()
         .rules
@@ -799,31 +941,112 @@ pub fn reset_breakpoint_hits(profile_id: &str, rule_id: Option<String>) -> Resul
     Ok(json!({ "ok": true, "profile_id": profile_id, "rules": bp_view(profile_id) }))
 }
 
-/// 规则表 → CDP `Fetch.enable` patterns。
+/// 规则表 → CDP `Fetch.enable` patterns，按 stage 拆成（请求侧, 响应侧）。
 ///
-/// 请求侧的 `*` 本来就在；响应侧要额外挂 pattern，**且必须按 URL 收窄**：
-/// 挂一个 `*` 的 Response pattern 等于让每个响应都停下来问一句，代价全在
-/// 用户身上（while 一条响应侧规则都没有时，白名单那几条照旧）。
-pub fn bp_fetch_patterns(profile_id: &str) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+/// **请求侧 pattern 必须按规则 URL 收窄，不能挂通配**：请求一旦被 CDP 拦截，
+/// Chromium 就跳过 HTTP 缓存查找（Puppeteer 的已知行为——"enabling request
+/// interception disables page caching"）。曾经无条件挂 Request 阶段 `*`，
+/// 结果项目共享磁盘缓存只写不读（disk hits 恒 0），公共缓存白名单之外的
+/// 请求每次全量重下，单次注册流量从十几 MB 涨到 50+ MB（实测 2026-09-18）。
+/// 没有请求侧规则时就不给任何 Request pattern，让缓存照常工作。
+///
+/// 响应侧必须按 URL 收窄：挂一个 `*` 的 Response pattern 等于让每个响应都
+/// 停下来问一句，代价全在用户身上（while 一条响应侧规则都没有时，白名单
+/// 那几条照旧）。
+///
+/// CDP 的 `urlPattern` 是不带 `*` 就要求**完全相等**，而我们的规则语义是不
+/// 带 `*` 按子串匹配。两者差得很远，所以这里补成 `*x*`；带 `*` 的照原样交
+/// 给 CDP（它自己的首尾锚定和我们一致）。URL 为空/`*` 的规则语义是匹配一
+/// 切，只能老老实实给通配 —— 此时缓存失效是该规则自带的代价。
+pub fn rule_fetch_patterns(profile_id: &str) -> (Vec<Value>, Vec<Value>) {
+    let mut req: Vec<Value> = Vec::new();
+    let mut resp: Vec<Value> = Vec::new();
+    let mut seen_req: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_resp: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in bp_rules_of(profile_id) {
-        if !r.enabled || r.stage != "response" {
+        if !r.enabled {
             continue;
         }
         let pattern = match r.url.trim() {
-            "" => "*".to_string(),
-            // CDP 的 `urlPattern` 是不带 `*` 就要求**完全相等**，而我们的规则
-            // 语义是不带 `*` 按子串匹配。两者差得很远，所以这里补成 `*x*`；
-            // 带 `*` 的照原样交给 CDP（它自己的首尾锚定和我们一致）。
+            "" | "*" => "*".to_string(),
             p if p.contains('*') => p.to_string(),
             p => format!("*{p}*"),
         };
-        if seen.insert(pattern.clone()) {
-            out.push(json!({ "urlPattern": pattern, "requestStage": "Response" }));
+        if r.stage == "response" {
+            if seen_resp.insert(pattern.clone()) {
+                resp.push(json!({ "urlPattern": pattern, "requestStage": "Response" }));
+            }
+        } else if seen_req.insert(pattern.clone()) {
+            req.push(json!({ "urlPattern": pattern, "requestStage": "Request" }));
         }
     }
-    out
+    (req, resp)
+}
+
+/// 网络拦截规则（NetRule）→ patterns。请求侧按 URL 收窄；带响应侧改写
+/// （status/header，`needs_response_stage`）的规则额外补一条 Response
+/// pattern —— 引擎不认 `interceptResponse: true`，响应侧必须显式挂 pattern
+/// 才停得下来（mock/替换 body 在 Request 阶段就 fulfill，不需要）。
+fn net_rule_patterns(profile_id: &str) -> (Vec<Value>, Vec<Value>) {
+    ensure_loaded();
+    let list = rules_snapshot(profile_id);
+    let mut req: Vec<Value> = Vec::new();
+    let mut resp: Vec<Value> = Vec::new();
+    let mut seen_req: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_resp: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for r in list {
+        let pattern = match r.url.trim() {
+            "" | "*" => "*".to_string(),
+            p if p.contains('*') => p.to_string(),
+            p => format!("*{p}*"),
+        };
+        if seen_req.insert(pattern.clone()) {
+            req.push(json!({ "urlPattern": pattern, "requestStage": "Request" }));
+        }
+        let needs_resp_stage =
+            matches!(r.response.as_ref(), Some(rm) if rm.needs_response_stage());
+        if needs_resp_stage && seen_resp.insert(pattern.clone()) {
+            resp.push(json!({ "urlPattern": pattern, "requestStage": "Response" }));
+        }
+    }
+    (req, resp)
+}
+
+/// 组装 CDP `Fetch.enable` 的完整 pattern 表（新会话 attach 和规则表变更
+/// 重发共用）。
+///
+/// 请求侧**不再无条件挂 `*` 通配**：被 CDP 拦截的请求会跳过 HTTP 缓存
+/// 查找（Chromium 行为，Puppeteer 文档同款警告），通配等于把项目共享磁盘
+/// 缓存整体关掉 —— 缓存只写不读（disk hits 恒 0），公共缓存白名单之外的
+/// 请求每次全量重下，单次注册流量从十几 MB 涨到 50+ MB（实测 2026-09-18）。
+/// 现在请求侧只挂三类：
+///   1. 公共缓存白名单前缀 —— 公共缓存的直接回包（Request 阶段 fulfill）
+///      和首次捕获（Response 阶段写回）都靠它，两者都要挂；
+///   2. 请求侧规则（断点 + NetRule，按 URL 收窄）；
+///   3. 省流模式 —— 按 CDP 资源类型拦截，urlPattern 表达不了，通配是
+///      省流模式自带的代价（用户显式开启才生效）。
+fn fetch_enable_patterns(profile_id: &str) -> Vec<Value> {
+    let mut patterns: Vec<Value> = Vec::new();
+    for prefix in crate::public_cache::whitelist_prefixes() {
+        patterns.push(json!({
+            "urlPattern": format!("{prefix}*"),
+            "requestStage": "Request",
+        }));
+        patterns.push(json!({
+            "urlPattern": format!("{prefix}*"),
+            "requestStage": "Response",
+        }));
+    }
+    let (req, resp) = rule_fetch_patterns(profile_id);
+    patterns.extend(req);
+    patterns.extend(resp);
+    let (net_req, net_resp) = net_rule_patterns(profile_id);
+    patterns.extend(net_req);
+    patterns.extend(net_resp);
+    if save_data_mode(profile_id).is_some() {
+        patterns.push(json!({ "urlPattern": "*", "requestStage": "Request" }));
+    }
+    patterns
 }
 
 /// Does this record satisfy the rule's method / resourceType / status / URL
@@ -1378,14 +1601,69 @@ pub fn maybe_spawn_worker(profile_id: &str) {
         return;
     }
     let (tx, rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = watch::channel(false);
     let pid = profile_id.to_string();
     let task_pid = pid.clone();
     // 断点规则的增删改都从同步 Tauri 命令进来，会落到主线程 —— 用 detach
     // 而不是裸 `tokio::spawn`，否则一保存规则就 abort 整个进程。
     let task = crate::spawn::detach(async move {
-        run_worker(task_pid, rx).await;
+        run_worker(task_pid, rx, ready_tx).await;
     });
-    st.workers.insert(pid, WorkerHandle { cancel: tx, task });
+    st.workers.insert(pid, WorkerHandle { cancel: tx, ready: ready_rx, task });
+}
+
+/// Wait until browser-level auto-attach is installed. New tabs are then
+/// paused before their first request and configured by the worker before
+/// they are allowed to run. A timeout keeps launch usable if CDP is broken.
+pub async fn wait_worker_ready(profile_id: &str, timeout: Duration) -> Result<()> {
+    let mut ready = {
+        let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        st.workers.get(profile_id).ok_or_else(|| anyhow!("intercept worker missing"))?.ready.clone()
+    };
+    tokio::time::timeout(timeout, async {
+        loop {
+            if *ready.borrow() {
+                return Ok(());
+            }
+            ready.changed().await.map_err(|_| anyhow!("intercept worker stopped before ready"))?;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("intercept worker ready timeout"))?
+}
+
+/// 全局配置（如公共缓存白名单）变化后，重启所有运行中的 worker，让
+/// Fetch.enable 的 urlPattern（请求侧/响应侧都依赖当前白名单）立即刷新。
+/// 全局拦截 pattern 变化（白名单被自动学习扩充）后，让运行中的 worker 在下一拍
+/// 重新下发 Fetch.enable。
+///
+/// 与 `refresh_all_workers` 的分工：后者会 stop + spawn，而自动学习的调用点就在
+/// worker 自己的事件循环里 —— 停掉自己会打断正在处理的事件。bump 世代只改一个
+/// 计数器，事件循环本来就会比对它并重发 Fetch.enable。
+pub fn refresh_all_worker_patterns() {
+    let ids: Vec<String> = STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .workers
+        .keys()
+        .cloned()
+        .collect();
+    for id in ids {
+        bump_bp_gen(&id);
+    }
+}
+
+pub fn refresh_all_workers() {
+    let ids: Vec<String> = STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .workers
+        .keys()
+        .cloned()
+        .collect();
+    for id in ids {
+        refresh_worker(&id);
+    }
 }
 
 /// Stop the worker for a profile (call on profile exit or rule clear).
@@ -1407,15 +1685,16 @@ pub fn stop_worker(profile_id: &str) {
     crate::http_cache_stats::flush_profile(profile_id);
 }
 
-async fn run_worker(profile_id: String, mut cancel: watch::Receiver<bool>) {
+async fn run_worker(profile_id: String, mut cancel: watch::Receiver<bool>, ready: watch::Sender<bool>) {
     let mut backoff_ms = 300u64;
     loop {
         if *cancel.borrow() {
             return;
         }
-        match worker_once(&profile_id, &mut cancel).await {
+        match worker_once(&profile_id, &mut cancel, &ready).await {
             Ok(()) => return, // clean shutdown (cancel while connected)
             Err(e) => {
+                let _ = ready.send(false);
                 eprintln!("[net-intercept] worker {profile_id}: {e}");
                 if *cancel.borrow() {
                     return;
@@ -1447,6 +1726,14 @@ struct Ctx {
     project_id: Option<String>,
 }
 
+/// A public static response seen outside the Fetch URL patterns. Its body can
+/// be read through Network after loadingFinished without intercepting the
+/// request (and without disabling Chromium's own HTTP-cache lookup).
+struct ObservedStatic {
+    url: String,
+    headers: Vec<Value>,
+}
+
 impl Ctx {
     /// 发一条命令到显式指定的 session（`None` = 浏览器级）。
     async fn call_on(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
@@ -1459,7 +1746,11 @@ impl Ctx {
     }
 }
 
-async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Result<()> {
+async fn worker_once(
+    profile_id: &str,
+    cancel: &mut watch::Receiver<bool>,
+    ready: &watch::Sender<bool>,
+) -> Result<()> {
     let cdp = Tracker::shared()
         .cdp(profile_id)
         .ok_or_else(|| anyhow!("profile not running with CDP"))?;
@@ -1486,15 +1777,17 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
     // Auto-attach to every child target of the profile browser: all open
     // windows/tabs plus any opened later (automation clients open their own
     // tabs via Target.createTarget). Existing tabs are attached immediately;
-    // future ones as they appear. Non-page targets (service workers, OOPIF
-    // iframes, ...) are attached but get no domains enabled — no noise.
+    // future ones as they appear. New targets must wait for us to install
+    // Fetch/Network before they run, otherwise fast parallel registration
+    // tabs can make their static requests before cache interception exists.
     worker
         .call_on(
             None,
             "Target.setAutoAttach",
-            json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
         )
         .await?;
+    let _ = ready.send(true);
 
     // Requests we opted into the Response stage only to capture a global-cache
     // entry (whitelisted public CDN static assets); no rule rewrite attached.
@@ -1514,6 +1807,31 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
     // 请求不产生任何网络传输，`Network.loadingFinished` 的
     // encodedDataLength 必须排除，否则「实际流量」会被凭空放大。
     let mut public_fulfilled: HashSet<String> = HashSet::new();
+    // 兜底：只按 requestId 记"这条被公共缓存 fulfil 过"。CDP 的 requestId 在同一
+    // 浏览器实例内唯一，而 `session::requestId` 的对齐实测会失配（失配时被缓存的
+    // 请求会被当成真下载计入消耗）。宁可少记（保守）也不能虚增。
+    let mut public_fulfilled_rid: HashSet<String> = HashSet::new();
+    // 本地合成响应（命中回放/mock/伪造）在 **Network 事件流里**的 requestId。
+    // 必须在这里记：Fetch.fulfillRequest 的 requestId 与随后 Network 事件的
+    // requestId 并不是同一个，只按 fulfill 侧记会漏（实测 misses 已经归零，
+    // 但字节仍从 loadingFinished 的兜底分支漏进 net，且落进 "other" 桶）。
+    let mut synthesized_net: HashSet<String> = HashSet::new();
+    // 等待 loadingFinished 判决的静态请求：key -> (resourceSize, resourceType)。
+    // 本引擎（Chromium 152 构建）的 responseReceived 对缓存命中的响应**不带
+    // fromDiskCache/cachedTime，requestServedFromCache 也缺失**（实测
+    // 2026-09-18：五次运行 disk_hits/mem_hits 恒 0，而 shard 文件系统证据
+    // 显示缓存复用真实发生）——所以收到静态 responseReceived 时不能立即
+    // 判「未命中」，先挂起，等 loadingFinished 的 encodedDataLength 定案：
+    // 0 字节 = 缓存服务（没走网络），>0 = 真实下载（计未命中 + 净流量）。
+    let mut pending_net: HashMap<String, (u64, String)> = HashMap::new();
+    // Network.responseReceived has no method; pair it with requestWillBeSent
+    // so only GETs can be saved by the passive observation path.
+    let mut request_methods: HashMap<String, String> = HashMap::new();
+    let mut observed_static: HashMap<String, ObservedStatic> = HashMap::new();
+    // Body reads run off the event loop: a burst of static assets must not
+    // make the CDP event subscriber lag and drop later Network events.
+    let capture_slots = Arc::new(Semaphore::new(8));
+    let mut capture_tasks = JoinSet::new();
     // Page sessions with Fetch+Network enabled.
     let mut sessions: HashSet<String> = HashSet::new();
     // Pauses parked by an injected `delay_ms`, keyed by due time (+ a sequence
@@ -1531,6 +1849,7 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
         let next_due = delayed.keys().next().map(|(t, _)| *t);
         tokio::select! {
             _ = cancel.changed() => return Ok(()),
+            _ = capture_tasks.join_next(), if !capture_tasks.is_empty() => {},
             // Injected latencies ripen here rather than inside the handler, so
             // a 10s-delayed request never blocks the ones behind it.
             _ = async {
@@ -1550,6 +1869,7 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                             &mut pending_cache,
                             &mut served_public,
                             &mut public_fulfilled,
+                            &mut public_fulfilled_rid,
                             &mut delayed,
                             &mut delay_seq,
                             ev,
@@ -1567,11 +1887,7 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                 let gen = bp_gen_of(profile_id);
                 if gen != applied_bp_gen {
                     applied_bp_gen = gen;
-                    let mut patterns = vec![json!({ "urlPattern": "*", "requestStage": "Request" })];
-                    for prefix in crate::public_cache::WHITELIST_PREFIXES {
-                        patterns.push(json!({ "urlPattern": format!("{prefix}*"), "requestStage": "Response" }));
-                    }
-                    patterns.extend(bp_fetch_patterns(profile_id));
+                    let patterns = fetch_enable_patterns(profile_id);
                     for s in sessions.iter() {
                         if let Err(e) = worker
                             .call_on(Some(s), "Fetch.enable", json!({ "patterns": patterns }))
@@ -1656,32 +1972,50 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                         let is_page = params
                             .pointer("/targetInfo/type")
                             .and_then(|x| x.as_str())
-                            == Some("page");
-                        if !is_page || !sessions.insert(session.to_string()) {
+                            .is_some_and(|kind| matches!(kind, "page" | "iframe"));
+                        if !is_page {
+                            // Auto-attach pauses *all* new target types. Even
+                            // targets we do not instrument must be resumed.
+                            let _ = worker.call_on(Some(session), "Runtime.runIfWaitingForDebugger", json!({})).await;
                             continue;
                         }
-                        // Fetch: request-stage interception for everything,
-                        // plus Response-stage patterns for the public-cache
-                        // whitelist. Chromium 152 events carry no stage field;
-                        // the per-request `interceptResponse: true` opt-in is
-                        // NOT honored by the engine build (2.0.2 field
-                        // evidence) — the URL-scoped Response patterns are
-                        // what actually makes whitelisted responses pause.
-                        let mut patterns = vec![json!({ "urlPattern": "*", "requestStage": "Request" })];
-                        for prefix in crate::public_cache::WHITELIST_PREFIXES {
-                            patterns.push(json!({
-                                "urlPattern": format!("{prefix}*"),
-                                "requestStage": "Response",
-                            }));
+                        if !sessions.insert(session.to_string()) {
+                            let _ = worker.call_on(Some(session), "Runtime.runIfWaitingForDebugger", json!({})).await;
+                            continue;
                         }
-                        // 响应侧断点也要 Response-stage pattern，且按规则 URL 收窄。
-                        patterns.extend(bp_fetch_patterns(profile_id));
+                        // UA / UA-CH override, replayed onto every page
+                        // session: the command is page-scoped, so each new tab
+                        // and each out-of-process iframe needs its own copy.
+                        // It lands while the target is still paused, i.e. before
+                        // the first request can leave — so the very first
+                        // Sec-CH-UA-* header already matches the config.
+                        if let Some(params) = ua_override_of(profile_id) {
+                            if let Err(e) = worker
+                                .call_on(Some(session), "Emulation.setUserAgentOverride", params)
+                                .await
+                            {
+                                eprintln!(
+                                    "[net-intercept] worker {profile_id}: setUserAgentOverride {session}: {e}"
+                                );
+                            }
+                        }
+                        // Fetch patterns 由 `fetch_enable_patterns` 统一组装：
+                        // 请求侧只挂白名单 + 规则 URL + 省流通配，不再无条件
+                        // 通配 —— 通配拦截会让 Chromium 绕过整个 HTTP 缓存
+                        // （项目磁盘缓存只写不读，实测 2026-09-18）。
+                        // Chromium 152 events carry no stage field; the
+                        // per-request `interceptResponse: true` opt-in is NOT
+                        // honored by the engine build (2.0.2 field evidence)
+                        // — the URL-scoped Response patterns are what actually
+                        // makes whitelisted responses pause.
+                        let patterns = fetch_enable_patterns(profile_id);
                         if let Err(e) = worker
                             .call_on(Some(session), "Fetch.enable", json!({ "patterns": patterns }))
                             .await
                         {
                             eprintln!("[net-intercept] worker {profile_id}: Fetch.enable {session}: {e}");
                             sessions.remove(session);
+                            let _ = worker.call_on(Some(session), "Runtime.runIfWaitingForDebugger", json!({})).await;
                             continue;
                         }
                         // 项目共享 HTTP 缓存的命中统计需要 Network 域的只读
@@ -1708,6 +2042,9 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                                 );
                             }
                         }
+                        // Release the newly created tab only after both
+                        // interception and passive Network observation are up.
+                        let _ = worker.call_on(Some(session), "Runtime.runIfWaitingForDebugger", json!({})).await;
                     }
                     Some("Target.detachedFromTarget") => {
                         let Some(params) = ev.get("params") else { continue };
@@ -1719,6 +2056,22 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                         served_public.retain(|k| !k.starts_with(&prefix));
                         served_cache.retain(|k| !k.starts_with(&prefix));
                         public_fulfilled.retain(|k| !k.starts_with(&prefix));
+                        pending_net.retain(|k, _| !k.starts_with(&prefix));
+                        request_methods.retain(|k, _| !k.starts_with(&prefix));
+                        observed_static.retain(|k, _| !k.starts_with(&prefix));
+                    }
+                    Some("Network.requestWillBeSent") => {
+                        if let Some(params) = ev.get("params") {
+                            let session = ev.get("sessionId").and_then(Value::as_str).unwrap_or("");
+                            let rid = params.get("requestId").and_then(Value::as_str).unwrap_or("");
+                            let method = params.pointer("/request/method").and_then(Value::as_str).unwrap_or("");
+                            if !rid.is_empty() && !method.is_empty() {
+                                if request_methods.len() > 4096 {
+                                    request_methods.clear();
+                                }
+                                request_methods.insert(pkey(session, rid), method.to_string());
+                            }
+                        }
                     }
                     Some("Fetch.requestPaused") => {
                         handle_paused(
@@ -1727,6 +2080,7 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                             &mut pending_cache,
                             &mut served_public,
                             &mut public_fulfilled,
+                            &mut public_fulfilled_rid,
                             &mut delayed,
                             &mut delay_seq,
                             ev,
@@ -1745,10 +2099,49 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                         }
                     }
                     Some("Network.responseReceived") => {
+                        if let Some(candidate) = observed_static_candidate(&ev, &request_methods) {
+                            let session = ev.get("sessionId").and_then(Value::as_str).unwrap_or("");
+                            let rid = ev.pointer("/params/requestId").and_then(Value::as_str).unwrap_or("");
+                            if observed_static.len() > 4096 {
+                                observed_static.clear();
+                            }
+                            observed_static.insert(pkey(session, rid), candidate);
+                            crate::public_cache::bump_event(
+                                "observe:candidate",
+                                worker.project_id.as_deref(),
+                                &worker.profile_id,
+                            );
+                        } else if let Some(resp) = ev.pointer("/params/response") {
+                            let url = resp.get("url").and_then(Value::as_str).unwrap_or("");
+                            let rt = ev.pointer("/params/type").and_then(Value::as_str).unwrap_or("");
+                            let headers = resp.get("headers").unwrap_or(&Value::Null);
+                            let ct = headers.as_object().and_then(|h| {
+                                h.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                                    .and_then(|(_, v)| v.as_str())
+                            }).unwrap_or("");
+                            if crate::public_cache::auto_learn_enabled()
+                                && crate::public_cache::is_observable_static(url, rt, ct)
+                                && !crate::public_cache::whitelist_prefixes().iter().any(|p| url.starts_with(p))
+                                && !crate::public_cache::is_synthesized_response(headers)
+                            {
+                                let session = ev.get("sessionId").and_then(Value::as_str).unwrap_or("");
+                                let rid = ev.pointer("/params/requestId").and_then(Value::as_str).unwrap_or("");
+                                let event = if request_methods.contains_key(&pkey(session, rid)) {
+                                    "observe:ineligible"
+                                } else {
+                                    "observe:method-missing"
+                                };
+                                crate::public_cache::bump_event_url(
+                                    event, url, worker.project_id.as_deref(), &worker.profile_id,
+                                );
+                            }
+                        }
                         handle_http_cache_event(
                             &worker,
                             &mut served_public,
                             &mut served_cache,
+                            &mut pending_net,
+                            &mut synthesized_net,
                             &ev,
                         );
                     }
@@ -1761,19 +2154,90 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
                             let session = ev.get("sessionId").and_then(|x| x.as_str()).unwrap_or("");
                             let rid = params.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
                             let key = pkey(session, rid);
-                            if rid.is_empty() || !public_fulfilled.remove(&key) {
-                                let enc = params
-                                    .get("encodedDataLength")
-                                    .and_then(|v| v.as_f64())
-                                    .unwrap_or(0.0);
-                                if enc > 0.0 {
-                                    crate::http_cache_stats::bump_net(
+                            request_methods.remove(&key);
+                            let enc = params
+                                .get("encodedDataLength")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0);
+                            // 引擎不给 fromDiskCache 的静态请求在 pending_net
+                            // 里等这个事件定案：0 字节 = 缓存服务，>0 = 真下载。
+                            let mut served_locally = |rid: &str| {
+                                crate::public_cache::is_served_locally(
+                                    &key,
+                                    rid,
+                                    &mut public_fulfilled,
+                                    &mut public_fulfilled_rid,
+                                    &mut synthesized_net,
+                                )
+                            };
+                            if let Some((saved, rt)) = pending_net.remove(&key) {
+                                if !rid.is_empty() && served_locally(rid) {
+                                    // 本地合成（公共缓存命中/mock/伪造），没有网络传输。
+                                } else if enc > 0.0 {
+                                    crate::http_cache_stats::bump(
+                                        worker.project_id.as_deref(),
+                                        &worker.profile_id,
+                                        false,
+                                        false,
+                                        0,
+                                    );
+                                    crate::http_cache_stats::bump_net_typed(
                                         worker.project_id.as_deref(),
                                         &worker.profile_id,
                                         enc as u64,
+                                        &rt,
+                                    );
+                                } else {
+                                    // 没走网络 = 缓存（磁盘或内存）服务了这次请求。
+                                    // 引擎缺失信号时统一归磁盘命中（跨运行复用
+                                    // 正是磁盘缓存的职责）。
+                                    crate::http_cache_stats::bump(
+                                        worker.project_id.as_deref(),
+                                        &worker.profile_id,
+                                        true,
+                                        false,
+                                        saved,
+                                    );
+                                }
+                            } else {
+                                // 动态请求 / 未经 responseReceived 的静态：只记流量。
+                                // 先判"本地合成"再决定 —— 短路顺序不能反，否则
+                                // requestId 缺失时会把合成响应当成真下载。
+                                if !served_locally(rid) && enc > 0.0 {
+                                    crate::http_cache_stats::bump_net_typed(
+                                        worker.project_id.as_deref(),
+                                        &worker.profile_id,
+                                        enc as u64,
+                                        "other",
                                     );
                                 }
                             }
+                            if let Some(candidate) = observed_static.remove(&key) {
+                                let conn = worker.conn.clone();
+                                let project = worker.project_id.clone();
+                                let profile = worker.profile_id.clone();
+                                let session = session.to_string();
+                                let rid = rid.to_string();
+                                let slots = capture_slots.clone();
+                                capture_tasks.spawn(async move {
+                                    let Ok(_permit) = slots.acquire_owned().await else { return };
+                                    capture_observed_static(
+                                        &conn, project.as_deref(), &profile, &session, &rid, candidate,
+                                    ).await;
+                                });
+                            }
+                        }
+                    }
+                    Some("Network.loadingFailed") => {
+                        // 被取消/失败的请求不会有 loadingFinished：把挂起的
+                        // 判决撤掉（不计命中也不计未命中，无字节入账）。
+                        if let Some(params) = ev.get("params") {
+                            let session = ev.get("sessionId").and_then(|x| x.as_str()).unwrap_or("");
+                            let rid = params.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+                            let key = pkey(session, rid);
+                            pending_net.remove(&key);
+                            request_methods.remove(&key);
+                            observed_static.remove(&key);
                         }
                     }
                     _ => {}
@@ -1786,34 +2250,74 @@ async fn worker_once(profile_id: &str, cancel: &mut watch::Receiver<bool>) -> Re
 // ======================= pause handling =======================
 
 /// 项目共享 HTTP 缓存（--disk-cache-dir）的真实命中统计。
-/// Chromium 不上报磁盘缓存命中率，但 `Network.responseReceived` 的每个
-/// 响应都带 `fromDiskCache` / `cachedTime`：
-///   - fromDiskCache == true                 -> 磁盘缓存命中
-///   - cachedTime > 0（非磁盘命中）           -> 内存缓存命中
-///   - 其余                                   -> 未命中（真实网络下载）
-/// 只统计静态资源类型（动态请求从不进磁盘缓存，统计只会稀释命中率）。
+/// Chromium 不上报磁盘缓存命中率，`Network.responseReceived` 的
+/// `fromDiskCache` / `cachedTime` 在本引擎构建上**对缓存命中缺失**
+/// （与「事件不带 stage 字段」同源的怪癖，2026-09-18 实测五连 0），
+/// 所以归因以「字节是否真走网络」为准绳：
+///   - responseReceived 带命中信号（fromDiskCache/cachedTime/
+///     requestServedFromCache） -> 立即计命中（engine 兼容路径）；
+///   - 无信号的静态请求       -> 挂进 pending_net，由 loadingFinished 的
+///     encodedDataLength 定案：0 字节 = 缓存服务（命中），>0 = 真实下载
+///     （未命中 + 净流量）。动态请求只记净流量，不进命中统计。
 /// 省流量按响应的 resourceSize 近似——磁盘命中时 encodedDataLength 为 0，
-/// resourceSize 才是「这次没有重新下载」的字节数。
+/// resourceSize 才是「这次没有重新下载」的字节数（无信号路径下事件缺失时
+/// saved 记 0，命中数不受影响）。
 fn handle_http_cache_event(
     w: &Ctx,
     served_public: &mut HashSet<String>,
     served_cache: &mut HashSet<String>,
+    pending_net: &mut HashMap<String, (u64, String)>,
+    synthesized_net: &mut HashSet<String>,
     ev: &Value,
 ) {
     let Some(params) = ev.get("params") else { return };
-    let rt = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if !crate::public_cache::is_static_resource_type(rt) {
-        return;
-    }
     let session = ev.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
     let request_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
     let key = pkey(session, request_id);
+    // The replay marker is authoritative even if Chromium reports this
+    // fulfilled static asset as "Other". Check it before the type filter;
+    // otherwise loadingFinished charges its local body as network traffic.
+    if crate::public_cache::record_synthesized_network_response(
+        params, session, synthesized_net,
+    ) {
+        served_public.remove(&key);
+        return;
+    }
+    let rt = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(resp) = params.get("response") else { return };
+    let obs_url = resp.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let headers = resp.get("headers").cloned().unwrap_or(json!({}));
+    let ct = headers.as_object().and_then(|h| {
+        h.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .and_then(|(_, v)| v.as_str())
+    }).unwrap_or("");
+    if !crate::public_cache::is_observable_static(obs_url, rt, ct) {
+        return;
+    }
     // 启动器公共缓存已 fulfill：省流已记在 public_hits，这里不再计入未命中
     //（此类请求的响应字节根本没走 Chromium 的 HTTP 缓存）。
     if !request_id.is_empty() && served_public.remove(&key) {
         return;
     }
-    let Some(resp) = params.get("response") else { return };
+    // 自动学习：非白名单的静态响应也"看得见"（Network 事件不需要 CDP 拦截），
+    // 用与落盘同一套闸门判断这个目录是不是账号无关的公开静态资源；被两个不同
+    // profile 确认过的目录会自动加入白名单并热生效。
+    if !obs_url.is_empty() {
+        let status = resp.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+        if let Some(prefix) =
+            crate::public_cache::learn_from_observation(obs_url, status, &headers, &w.profile_id)
+        {
+            eprintln!("[public-cache] learned prefix {prefix} (from {obs_url})");
+            crate::public_cache::bump_event_url(
+                "learn:prefix",
+                &prefix,
+                w.project_id.as_deref(),
+                &w.profile_id,
+            );
+            refresh_all_worker_patterns();
+        }
+    }
+
     let from_disk = resp.get("fromDiskCache").and_then(|v| v.as_bool()).unwrap_or(false);
     let cached_time = resp.get("cachedTime").and_then(|v| v.as_f64()).unwrap_or(0.0);
     // CDP 规范的缓存命中信号兜底：只发 requestServedFromCache、响应里不带
@@ -1824,13 +2328,23 @@ fn handle_http_cache_event(
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0)
         .max(0.0) as u64;
-    crate::http_cache_stats::bump(
-        w.project_id.as_deref(),
-        &w.profile_id,
-        from_disk,
-        !from_disk && (served_from_cache || cached_time > 0.0),
-        if from_disk || served_from_cache || cached_time > 0.0 { saved } else { 0 },
-    );
+    if from_disk || served_from_cache || cached_time > 0.0 {
+        // 引擎上报了命中信号：按原语义立即入账（磁盘/内存分别计）。
+        crate::http_cache_stats::bump(
+            w.project_id.as_deref(),
+            &w.profile_id,
+            from_disk,
+            !from_disk,
+            saved,
+        );
+        return;
+    }
+    // 无命中信号：不能判未命中（引擎不给字段）。挂起等 loadingFinished
+    // 用 encodedDataLength 判决；有界防泄漏（与 served_* 同策略）。
+    if pending_net.len() > 4096 {
+        pending_net.clear();
+    }
+    pending_net.insert(key, (saved, rt.to_string()));
 }
 
 /// Prefixed map key: CDP request ids are only unique within a session, and
@@ -1839,12 +2353,84 @@ fn pkey(session: &str, request_id: &str) -> String {
     format!("{session}::{request_id}")
 }
 
+/// Network-domain observation of a static response outside the current Fetch
+/// patterns. This is deliberately stricter than the configured CDN whitelist:
+/// the origin must explicitly allow shared caching before we read the body.
+fn observed_static_candidate(
+    ev: &Value,
+    request_methods: &HashMap<String, String>,
+) -> Option<ObservedStatic> {
+    let params = ev.get("params")?;
+    let rid = params.get("requestId")?.as_str()?;
+    let session = ev.get("sessionId").and_then(Value::as_str).unwrap_or("");
+    let method = request_methods.get(&pkey(session, rid))?;
+    let rt = params.get("type")?.as_str()?;
+    let response = params.get("response")?;
+    let url = response.get("url")?.as_str()?;
+    if !crate::public_cache::auto_learn_enabled() {
+        return None;
+    }
+    if crate::public_cache::whitelist_prefixes().iter().any(|p| url.starts_with(p)) {
+        return None;
+    }
+    let headers = response.get("headers")?;
+    if crate::public_cache::is_synthesized_response(headers) {
+        return None;
+    }
+    let status = response.get("status")?.as_u64()? as u16;
+    if !crate::public_cache::observed_capture_eligible(url, status, headers, method, rt) {
+        return None;
+    }
+    let headers = headers.as_object()?.iter().filter_map(|(name, value)| {
+        value.as_str().map(|value| json!({ "name": name, "value": value }))
+    }).collect();
+    Some(ObservedStatic { url: url.to_string(), headers })
+}
+
+/// Capture after the request has completed; no Fetch pause or extra origin
+/// request is involved. Failures are observable but never block page loading.
+async fn capture_observed_static(
+    conn: &CdpHandle,
+    scope_p: Option<&str>,
+    scope_pr: &str,
+    session: &str,
+    rid: &str,
+    candidate: ObservedStatic,
+) {
+    let response = match conn.call(Some(session), "Network.getResponseBody", json!({ "requestId": rid })).await {
+        Ok(v) => v,
+        Err(_) => {
+            crate::public_cache::bump_event_url("observe:body-error", &candidate.url, scope_p, scope_pr);
+            return;
+        }
+    };
+    let raw = response.get("body").and_then(Value::as_str).unwrap_or("");
+    let body = if response.get("base64Encoded").and_then(Value::as_bool).unwrap_or(false) {
+        base64::engine::general_purpose::STANDARD.decode(raw).unwrap_or_default()
+    } else {
+        raw.as_bytes().to_vec()
+    };
+    if body.is_empty() {
+        crate::public_cache::bump_event_url("observe:body-empty", &candidate.url, scope_p, scope_pr);
+        return;
+    }
+    match crate::public_cache::store(&candidate.url, 200, &candidate.headers, &body, scope_p, scope_pr) {
+        Ok(true) => {
+            crate::public_cache::bump_stored(scope_p, scope_pr);
+            crate::public_cache::bump_event_url("observe:stored", &candidate.url, scope_p, scope_pr);
+        }
+        Ok(false) => {}
+        Err(_) => crate::public_cache::bump_event_url("observe:store-error", &candidate.url, scope_p, scope_pr),
+    }
+}
+
 async fn handle_paused(
     w: &mut Ctx,
     pending_resp: &mut HashMap<String, ResponseMod>,
     pending_cache: &mut HashSet<String>,
     served_public: &mut HashSet<String>,
     public_fulfilled: &mut HashSet<String>,
+    public_fulfilled_rid: &mut HashSet<String>,
     // Deferred pauses: an injected delay parks the event here instead of
     // sleeping in the handler, so one slow request cannot stall the others.
     delayed: &mut BTreeMap<(Instant, u64), Value>,
@@ -2001,6 +2587,7 @@ async fn handle_paused(
             pending_cache,
             served_public,
             public_fulfilled,
+            public_fulfilled_rid,
             &key,
             &request_id,
             &params,
@@ -2087,6 +2674,7 @@ async fn handle_public_cache(
     pending_cache: &mut HashSet<String>,
     served_public: &mut HashSet<String>,
     public_fulfilled: &mut HashSet<String>,
+    public_fulfilled_rid: &mut HashSet<String>,
     key: &str,
     request_id: &str,
     params: &Value,
@@ -2103,22 +2691,43 @@ async fn handle_public_cache(
     match crate::public_cache::lookup(url) {
         Some(resp) => {
             let saved = resp.body.len() as u64;
+            if let Err(e) = fulfill_from_cache(w, request_id, &resp).await {
+                crate::public_cache::bump_event_url(
+                    "replay:error", url, w.project_id.as_deref(), &w.profile_id,
+                );
+                eprintln!("[public-cache] fulfill failed for {url}: {e}");
+                let _ = w.call("Fetch.continueRequest", json!({ "requestId": request_id })).await;
+                return;
+            }
             crate::public_cache::bump_hit(w.project_id.as_deref(), &w.profile_id, saved);
-            // 项目侧同步记一笔「公共缓存命中」：白名单静态资源在请求阶段
-            // 就被 fulfill，字节不进项目 HTTP 缓存，不同步记的话项目命中
-            // 率永远是 0。
+            // Only a confirmed fulfill is counted as proxy traffic saved.
             crate::http_cache_stats::bump_public(w.project_id.as_deref(), &w.profile_id, saved);
             if served_public.len() > 4096 {
                 served_public.clear();
             }
-            served_public.insert(key.to_string());
+            let network_id = params
+                .get("networkId")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty());
+            // responseReceived uses the Network-domain ID, not necessarily
+            // the Fetch.requestPaused ID. Keep HTTP-cache hit accounting from
+            // counting this same locally fulfilled response a second time.
+            served_public.insert(pkey(&w.session, network_id.unwrap_or(request_id)));
             // 同时标记为「无网络传输」：loadingFinished 的 encodedDataLength
             // 不能算进实际流量。
             if public_fulfilled.len() > 4096 {
                 public_fulfilled.clear();
             }
-            public_fulfilled.insert(key.to_string());
-            fulfill_from_cache(w, request_id, &resp).await;
+            if public_fulfilled_rid.len() > 4096 {
+                public_fulfilled_rid.clear();
+            }
+            crate::public_cache::record_fulfilled_network_ids(
+                &w.session,
+                request_id,
+                network_id,
+                public_fulfilled,
+                public_fulfilled_rid,
+            );
         }
         None => {
             crate::public_cache::bump_miss(w.project_id.as_deref(), &w.profile_id);
@@ -2147,14 +2756,20 @@ async fn handle_public_cache(
 
 /// Serve a cached response without contacting the server. Whitelisted headers
 /// are replayed; CORS + a cache marker are added so the page keeps working.
+/// `content-encoding` is dropped when the stored body is already decoded
+/// (see `public_cache::strip_stale_content_encoding`): entries written before
+/// that guard exist on disk with a bogus `content-encoding`, and correcting
+/// them here fixes those entries on their next hit instead of needing a wipe.
 async fn fulfill_from_cache(
     w: &mut Ctx,
     request_id: &str,
     resp: &crate::public_cache::CachedResponse,
-) {
-    let mut headers: Vec<Value> = resp
-        .entry
-        .headers
+) -> Result<()> {
+    // 回放侧拿不到 content-length（它不在回放头白名单里），传 None 让判定
+    // 退化成魔数嗅探。
+    let replay_headers =
+        crate::public_cache::strip_stale_content_encoding(&resp.entry.headers, &resp.body, None);
+    let mut headers: Vec<Value> = replay_headers
         .iter()
         .map(|[n, v]| json!({ "name": n, "value": v }))
         .collect();
@@ -2166,9 +2781,12 @@ async fn fulfill_from_cache(
     }) {
         headers.push(json!({ "name": "Access-Control-Allow-Origin", "value": "*" }));
     }
-    headers.push(json!({ "name": "X-Forxy-Cache", "value": "HIT" }));
+    headers.push(json!({
+        "name": crate::public_cache::LOCAL_HIT_HEADER,
+        "value": crate::public_cache::LOCAL_HIT_VALUE,
+    }));
     let body_b64 = base64::engine::general_purpose::STANDARD.encode(&resp.body);
-    let _ = w
+    w
         .call(
             "Fetch.fulfillRequest",
             json!({
@@ -2178,7 +2796,8 @@ async fn fulfill_from_cache(
                 "body": body_b64,
             }),
         )
-        .await;
+        .await?;
+    Ok(())
 }
 
 /// Response-stage write-back: fetch the real body of a whitelisted static
@@ -2205,14 +2824,14 @@ async fn capture_public_cache(w: &mut Ctx, request_id: &str, params: &Value) {
     // Only 200 static GETs from the whitelist are cachable; re-validate at the
     // Response stage with the real response in hand.
     if status != 200 {
-        crate::public_cache::bump_event("capture:non200", scope_p, scope_pr);
+        crate::public_cache::bump_event_url("capture:non200", url, scope_p, scope_pr);
         let _ = w
             .call("Fetch.continueResponse", json!({ "requestId": request_id }))
             .await;
         return;
     }
     if !crate::public_cache::eligible(url, "GET", rt) {
-        crate::public_cache::bump_event("capture:ineligible", scope_p, scope_pr);
+        crate::public_cache::bump_event_url("capture:ineligible", url, scope_p, scope_pr);
         let _ = w
             .call("Fetch.continueResponse", json!({ "requestId": request_id }))
             .await;
@@ -2228,7 +2847,7 @@ async fn capture_public_cache(w: &mut Ctx, request_id: &str, params: &Value) {
     // public_cache::store — the replay header whitelist never carries
     // Set-Cookie, so a cached entry is always cookie-free.
     if crate::public_cache::has_disallowed_set_cookie(&headers) {
-        crate::public_cache::bump_event("capture:set-cookie", scope_p, scope_pr);
+        crate::public_cache::bump_event_url("capture:set-cookie", url, scope_p, scope_pr);
         let _ = w
             .call("Fetch.continueResponse", json!({ "requestId": request_id }))
             .await;
@@ -2255,7 +2874,7 @@ async fn capture_public_cache(w: &mut Ctx, request_id: &str, params: &Value) {
         Err(_) => Vec::new(),
     };
     if body.is_empty() {
-        crate::public_cache::bump_event("capture:body-empty", scope_p, scope_pr);
+        crate::public_cache::bump_event_url("capture:body-empty", url, scope_p, scope_pr);
     }
     if !body.is_empty() {
         if crate::public_cache::store(url, status, &headers, &body, scope_p, scope_pr)
@@ -2381,6 +3000,9 @@ async fn fulfill_mock(w: &mut Ctx, request_id: &str, resp: &ResponseMod, mock: &
     if let Some(ct) = &resp.content_type {
         replace_header(&mut headers, "Content-Type", ct);
     }
+    // 本地合成标记：规则 mock 在请求阶段 fulfill，服务端没参与 —— 记账时不能
+    // 把这些字节算成"消耗流量"（它们没走网络）。
+    crate::public_cache::mark_synthesized(&mut headers, crate::public_cache::LOCAL_MOCK_VALUE);
     let body_b64 = base64::engine::general_purpose::STANDARD.encode(body_str.as_bytes());
     let _ = w
         .call(
@@ -2519,6 +3141,11 @@ async fn bp_fulfill_call(
         .unwrap_or_default();
     for (k, v) in headers {
         replace_header(&mut hs, k, v);
+    }
+    // 只有**请求侧**暂停时的整体伪造才是本地合成（服务端没参与）；响应侧暂停
+    // 后的 body 替换，真实字节已经下载过了，不能标 —— 否则会漏记真实流量。
+    if hold.map(|h| h.status.is_none()).unwrap_or(true) {
+        crate::public_cache::mark_synthesized(&mut hs, crate::public_cache::LOCAL_RULE_VALUE);
     }
     let ct = mime.map(str::to_string).unwrap_or_else(|| {
         let s = body.trim_start();

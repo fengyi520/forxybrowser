@@ -20,28 +20,412 @@
 //!   <key 前 2 位>/<key 后 62 位>.bin         原始响应 body（含 Content-Encoding 原始字节）
 
 use crate::store;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
-/// 默认 TTL：7 天。
-pub const DEFAULT_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// 默认 TTL：30 天。白名单内的 CDN 静态资源文件名均带内容 hash
+/// （如 root-fmkeakwv.css），内容不可变，且服务器下发 max-age=2592000（30 天）；
+/// 原 7 天上限会让批量注册间隔超过一周时把 50+MB 静态资源全部重下，
+/// 故将默认值/上限提到 30 天以对齐 CDN 的实际缓存语义。
+pub const DEFAULT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 /// 单条 body 上限（超过即放弃缓存，避免撑爆内存/磁盘）。
 pub const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
-/// 白名单前缀：命中这些公开 CDN 静态资源目录的 GET 请求才会进出缓存。
+/// 默认白名单前缀（用户可在设置页增删，持久化到 cache-whitelist.json）。
+/// 命中这些公开 CDN 静态资源目录的 GET 请求才会进出缓存。
 /// 只放行与账号指纹无关的公开静态文件；动态/私有接口永远不在名单内。
 /// - `chatgpt.com/cdn/`：ChatGPT 主站静态资源（盘上项目缓存 584 条证据）。
 /// - `cdn.oaistatic.com/`：ChatGPT 另一批静态包的域名（项目缓存另有 49 条）。
-pub static WHITELIST_PREFIXES: &[&str] = &[
+/// - `auth-cdn.oaistatic.com/`：auth.openai.com 登录/注册页静态资源（JS/CSS/
+///   字体，2026-09 抓包 109 条）。注册流程若漏了它，每个新号都要重下 ~2 MB。
+/// - `cdn.openai.com/`：OpenAI 公共字体/图标等（注册页 Font，13 条）。
+pub static DEFAULT_WHITELIST_PREFIXES: &[&str] = &[
     "https://chatgpt.com/cdn/",
+    // 注册流程（未登录态）的前端 bundle 目录。实测 2026-09-23：热态每轮仍有
+    // 2.49MB 的 Script 从这里下载、公共缓存对这批 0 命中（misses=0 却下了
+    // 2.49MB ⇒ 根本不在白名单里，连"未命中"都记不到）；老白名单只覆盖
+    // /cdn/，这一批一直在名单外重复下载。冷轮 66MB 的 Script 也是同一批。
+    "https://chatgpt.com/unauth-mweb/assets/",
     "https://cdn.oaistatic.com/",
+    "https://auth-cdn.oaistatic.com/",
+    "https://cdn.openai.com/",
 ];
+
+/// 运行时白名单（懒加载：首次读取时载入 `cache-whitelist.json`）。
+/// 语义是**整体替换**而不是合并：配置文件里存了非空列表就用它，否则回落默认值。
+/// 设置页从默认值起步编辑，所以正常路径下默认前缀不会丢；用户删掉某条默认
+/// 前缀是明确表达「不要它」，合并语义反而会把它复活。
+static WHITELIST: std::sync::LazyLock<Mutex<Option<Vec<String>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+fn whitelist_path() -> Result<PathBuf> {
+    Ok(store::config_root()?.join("cache-whitelist.json"))
+}
+
+/// 手填/默认那部分前缀（`cache-whitelist.json` 的 `prefixes`）。
+/// 语义是**整体替换**：文件里有非空列表就用它，否则回落默认值。
+fn base_whitelist() -> Vec<String> {
+    let mut g = WHITELIST.lock().unwrap_or_else(|p| p.into_inner());
+    if g.is_none() {
+        let mut saved: Vec<String> = Vec::new();
+        if let Ok(p) = whitelist_path() {
+            if let Ok(body) = fs::read_to_string(&p) {
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    if let Some(arr) = v.get("prefixes").and_then(|x| x.as_array()) {
+                        saved = arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect();
+                    }
+                }
+            }
+        }
+        *g = Some(if saved.is_empty() {
+            DEFAULT_WHITELIST_PREFIXES
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            saved
+        });
+    }
+    g.clone().unwrap_or_default()
+}
+
+/// 当前生效的白名单 = 手填/默认 ∪ 自动学习到的目录。
+/// 两者共用同一套缓存逻辑：学习只是把「这个目录里的静态资源是公开的」这条结论
+/// 写下来，真正落盘仍要过 `store()` 的全部闸门。
+pub fn whitelist_prefixes() -> Vec<String> {
+    let mut out = base_whitelist();
+    for p in learned_prefixes() {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+// ======================= 自动学习（auto-learn） =======================
+
+/// 自动学习开关的默认值：开。用户可在设置页关掉，已学到的条目仍然生效。
+fn default_auto_learn() -> bool {
+    true
+}
+
+/// 候选表上限，防某个站点把 URL 空间打爆时内存失控。
+const LEARN_SEEN_MAX: usize = 4096;
+/// 同一目录要几个不同 profile 见过才落定。单账号独有的资源不可能同时被两个
+/// 隔离环境下载到 —— 这条阈值是防跨账号污染的关键。
+const LEARN_MIN_PROFILES: usize = 2;
+
+/// 学习状态：已学习的前缀 + 开关 + 「见过谁」的候选计数。
+#[derive(Default)]
+struct LearnState {
+    loaded: bool,
+    auto: bool,
+    learned: Vec<String>,
+    /// prefix -> 见过它的 profile 集合（内存态，进程重启后重新计数）。
+    seen: HashMap<String, HashSet<String>>,
+}
+
+static LEARN: std::sync::LazyLock<Mutex<LearnState>> =
+    std::sync::LazyLock::new(|| Mutex::new(LearnState::default()));
+
+fn load_learn_state(st: &mut LearnState) {
+    if st.loaded {
+        return;
+    }
+    st.loaded = true;
+    st.auto = default_auto_learn();
+    let Ok(p) = whitelist_path() else { return };
+    let Ok(body) = fs::read_to_string(&p) else { return };
+    let Ok(v) = serde_json::from_str::<Value>(&body) else { return };
+    if let Some(arr) = v.get("learned").and_then(|x| x.as_array()) {
+        st.learned = arr
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect();
+    }
+    if let Some(auto) = v.get("auto_learn").and_then(|x| x.as_bool()) {
+        st.auto = auto;
+    }
+}
+
+/// 落盘：手填列表 + 已学习 + 开关一起写。任何一处变更都走这里，避免互相覆盖。
+fn save_whitelist_file() -> Result<()> {
+    let prefixes = base_whitelist();
+    let (learned, auto) = {
+        let mut g = LEARN.lock().unwrap_or_else(|p| p.into_inner());
+        load_learn_state(&mut g);
+        (g.learned.clone(), g.auto)
+    };
+    let body = serde_json::to_string_pretty(&json!({
+        "prefixes": prefixes,
+        "learned": learned,
+        "auto_learn": auto,
+    }))?;
+    fs::write(whitelist_path()?, body)?;
+    Ok(())
+}
+
+/// 自动学习到（并已生效）的前缀。
+pub fn learned_prefixes() -> Vec<String> {
+    let mut g = LEARN.lock().unwrap_or_else(|p| p.into_inner());
+    load_learn_state(&mut g);
+    g.learned.clone()
+}
+
+/// 自动学习开关的当前值。
+pub fn auto_learn_enabled() -> bool {
+    let mut g = LEARN.lock().unwrap_or_else(|p| p.into_inner());
+    load_learn_state(&mut g);
+    g.auto
+}
+
+/// 打开/关闭自动学习（已学到的条目不受影响）。
+pub fn set_auto_learn(on: bool) -> Result<Value> {
+    {
+        let mut g = LEARN.lock().unwrap_or_else(|p| p.into_inner());
+        load_learn_state(&mut g);
+        g.auto = on;
+    }
+    save_whitelist_file()?;
+    Ok(json!({ "ok": true, "auto_learn": on }))
+}
+
+/// 忘掉一条已学习的前缀。
+pub fn forget_learned(prefix: &str) -> Result<Value> {
+    let removed = {
+        let mut g = LEARN.lock().unwrap_or_else(|p| p.into_inner());
+        load_learn_state(&mut g);
+        let before = g.learned.len();
+        g.learned.retain(|p| p != prefix);
+        before - g.learned.len()
+    };
+    save_whitelist_file()?;
+    Ok(json!({ "ok": true, "removed": removed, "learned": learned_prefixes() }))
+}
+
+/// 清空全部已学习前缀（手填列表不动）。
+pub fn clear_learned() -> Result<Value> {
+    let n = {
+        let mut g = LEARN.lock().unwrap_or_else(|p| p.into_inner());
+        load_learn_state(&mut g);
+        let n = g.learned.len();
+        g.learned.clear();
+        g.seen.clear();
+        n
+    };
+    save_whitelist_file()?;
+    Ok(json!({ "ok": true, "cleared": n }))
+}
+
+/// 从一条资源 URL 推「目录前缀」：去掉最后一段，保留 `https://host/a/b/`。
+/// 带 query/fragment 的一律不学 —— 按账号签发的静态 URL 常靠 query 带 token，
+/// 缓存下来就是跨账号污染；根目录（`https://host/x.js`）也不学，粒度太粗。
+fn dir_prefix(url: &str) -> Option<String> {
+    if url.contains('?') || url.contains('#') {
+        return None;
+    }
+    let u = url::Url::parse(url).ok()?;
+    if u.scheme() != "https" {
+        return None;
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
+    let path = u.path();
+    let cut = path.rfind('/')?;
+    if cut == 0 {
+        return None;
+    }
+    Some(format!("https://{}{}", u.host_str()?, &path[..=cut]))
+}
+
+/// CDP `Network.responseReceived` 的响应头是小写键的对象；取一个头。
+fn header_value<'a>(headers: &'a Value, name: &str) -> Option<&'a str> {
+    let obj = headers.as_object()?;
+    if let Some(v) = obj.get(name) {
+        return v.as_str();
+    }
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .and_then(|(_, v)| v.as_str())
+}
+
+/// 只看响应头就能判定的闸门（与 `store()` 同一套，多出来的只有「必须 200」）。
+fn learnable_response(url: &str, status: u16, headers: &Value) -> bool {
+    if status != 200 {
+        return false;
+    }
+    let ct = header_value(headers, "content-type").unwrap_or("");
+    let cc = header_value(headers, "cache-control").unwrap_or("");
+    // A newly discovered directory is not trusted like a user-configured
+    // CDN prefix: require the origin's explicit shared-cache declaration.
+    if !has_cache_directive(cc, "public") || parse_max_age(cc).unwrap_or(0) == 0 {
+        return false;
+    }
+    if !is_static_content_type(ct)
+        && !(is_opaque_binary_type(ct)
+            && is_static_asset_ext(url)
+            && has_cache_directive(cc, "public")
+            && parse_max_age(cc).unwrap_or(0) > 0)
+    {
+        return false;
+    }
+    // Set-Cookie 在 CDP 里是 `\n` 分隔的一整条字符串
+    if let Some(sc) = header_value(headers, "set-cookie") {
+        for one in sc.split('\n') {
+            let name = cookie_name_of(one);
+            if !name.is_empty() && !SAFE_COOKIE_NAMES.contains(&name) {
+                return false;
+            }
+        }
+    }
+    if has_no_store(cc)
+        || has_cache_directive(cc, "private")
+        || has_cache_directive(cc, "no-cache")
+    {
+        return false;
+    }
+    if header_value(headers, "vary").is_some_and(has_unsafe_vary) {
+        return false;
+    }
+    true
+}
+
+/// 非白名单静态资源的被动捕获闸门。只有明确标记为共享缓存、带有效
+/// max-age 的公开 GET 响应才读取 body；当前请求不启用 Fetch 通配拦截，
+/// 因而不干扰 Chromium 的原生 HTTP 缓存。
+pub fn observed_capture_eligible(
+    url: &str,
+    status: u16,
+    headers: &Value,
+    method: &str,
+    resource_type: &str,
+) -> bool {
+    let ct = header_value(headers, "content-type").unwrap_or("");
+    if !method.eq_ignore_ascii_case("GET") || !is_observable_static(url, resource_type, ct) {
+        return false;
+    }
+    if dir_prefix(url).is_none() {
+        return false;
+    }
+    if !is_static_content_type(ct)
+        && !(is_opaque_binary_type(ct) && is_static_asset_ext(url))
+    {
+        return false;
+    }
+    let cc = header_value(headers, "cache-control").unwrap_or("");
+    if !has_cache_directive(cc, "public") || parse_max_age(cc).unwrap_or(0) == 0 {
+        return false;
+    }
+    if header_value(headers, "content-length")
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|n| n > MAX_BODY_BYTES)
+    {
+        return false;
+    }
+    if status != 200
+        || has_no_store(cc)
+        || has_cache_directive(cc, "private")
+        || has_cache_directive(cc, "no-cache")
+        || header_value(headers, "vary").is_some_and(has_unsafe_vary)
+    {
+        return false;
+    }
+    if let Some(sc) = header_value(headers, "set-cookie") {
+        if sc.split('\n').any(|one| {
+            let name = cookie_name_of(one);
+            !name.is_empty() && !SAFE_COOKIE_NAMES.contains(&name)
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 观察一条**非白名单**的静态响应：过全部闸门、且被 ≥2 个不同 profile 见过的
+/// 目录前缀会被自动学习并立即生效。返回刚学会的前缀（调用方负责记日志、刷新
+/// worker 的拦截 pattern）。
+pub fn learn_from_observation(
+    url: &str,
+    status: u16,
+    headers: &Value,
+    profile: &str,
+) -> Option<String> {
+    if url.is_empty() || profile.is_empty() || !learnable_response(url, status, headers) {
+        return None;
+    }
+    let prefix = dir_prefix(url)?;
+    // 已被现有白名单覆盖（默认/手填/已学习）就不用学
+    if whitelist_prefixes().iter().any(|p| url.starts_with(p)) {
+        return None;
+    }
+    let mut g = LEARN.lock().unwrap_or_else(|p| p.into_inner());
+    load_learn_state(&mut g);
+    if !g.auto {
+        return None;
+    }
+    if g.seen.len() >= LEARN_SEEN_MAX && !g.seen.contains_key(&prefix) {
+        g.seen.clear();
+    }
+    let profiles = g.seen.entry(prefix.clone()).or_default();
+    profiles.insert(profile.to_string());
+    if profiles.len() < LEARN_MIN_PROFILES || g.learned.contains(&prefix) {
+        return None;
+    }
+    g.learned.push(prefix.clone());
+    drop(g);
+    if let Err(e) = save_whitelist_file() {
+        eprintln!("[public-cache] persist learned prefix failed: {e}");
+    }
+    Some(prefix)
+}
+
+/// 校验单个前缀：必须 https:// 开头且含有效域名，防止误填动态接口。
+fn validate_prefix(p: &str) -> Result<()> {
+    if !p.starts_with("https://") {
+        return Err(anyhow!("前缀必须以 https:// 开头：{p}"));
+    }
+    let rest = &p["https://".len()..];
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || !host.contains('.') {
+        return Err(anyhow!("前缀缺少有效域名：{p}"));
+    }
+    Ok(())
+}
+
+/// 整体设置白名单（去空、去重、校验），持久化并刷新内存。
+pub fn set_whitelist(prefixes: Vec<String>) -> Result<Value> {
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in prefixes {
+        let p = raw.trim().to_string();
+        if p.is_empty() {
+            continue;
+        }
+        validate_prefix(&p)?;
+        if !cleaned.contains(&p) {
+            cleaned.push(p);
+        }
+    }
+    *WHITELIST.lock().unwrap_or_else(|p| p.into_inner()) = Some(cleaned.clone());
+    // 走统一落盘入口，别把 learned / auto_learn 覆盖掉
+    save_whitelist_file()?;
+    Ok(json!({ "ok": true, "count": cleaned.len(), "prefixes": cleaned }))
+}
+
+/// 恢复默认白名单。
+pub fn reset_whitelist() -> Result<Value> {
+    set_whitelist(DEFAULT_WHITELIST_PREFIXES.iter().map(|s| s.to_string()).collect())
+}
 
 /// 这些技术性 cookie 不含账号/会话数据，带它们的响应仍可缓存。
 /// 背景：Cloudflare 对 chatgpt.com **每个**响应都刷新 `__cf_bm`（含静态 JS，
@@ -75,11 +459,131 @@ pub fn has_disallowed_set_cookie(headers: &[Value]) -> bool {
             continue;
         }
         let value = h.get("value").and_then(|v| v.as_str()).unwrap_or("");
-        if !SAFE_COOKIE_NAMES.contains(&cookie_name_of(value)) {
+        if value.split('\n').any(|one| !SAFE_COOKIE_NAMES.contains(&cookie_name_of(one))) {
             return true;
         }
     }
     false
+}
+
+/// 本地合成响应（回放命中）带的标记头。回放路径与记账路径共用同一个名字，
+/// 免得两边写歪。
+pub const LOCAL_HIT_HEADER: &str = "X-Forxy-Cache";
+/// 公共缓存回放的标记值（同时也会发给页面，协议台里能直接看到命中）。
+pub const LOCAL_HIT_VALUE: &str = "HIT";
+/// 规则 mock：`Fetch.fulfillRequest` 在请求阶段整体伪造，服务端没参与。
+pub const LOCAL_MOCK_VALUE: &str = "MOCK";
+/// 断点"整体伪造"：同样是请求阶段的本地合成（响应侧改 body 不走这条路，
+/// 那种情况真实字节已经下载过了，不能算合成）。
+pub const LOCAL_RULE_VALUE: &str = "RULE";
+/// 我们自己会写的全部标记值。白名单式匹配（而不是"有头就算"）是为了不给
+/// 站点留下"发一个头就能让本工具少记账"的口子。
+const LOCAL_VALUES: &[&str] = &[LOCAL_HIT_VALUE, LOCAL_MOCK_VALUE, LOCAL_RULE_VALUE];
+
+/// 给一个要 fulfill 的响应头列表补上本地合成标记（不存在则追加）。
+pub fn mark_synthesized(headers: &mut Vec<Value>, value: &str) {
+    let has = headers.iter().any(|h| {
+        h.get("name")
+            .and_then(|n| n.as_str())
+            .map(|n| n.eq_ignore_ascii_case(LOCAL_HIT_HEADER))
+            .unwrap_or(false)
+    });
+    if !has {
+        headers.push(json!({ "name": LOCAL_HIT_HEADER, "value": value }));
+    }
+}
+
+/// 这条 requestId 是不是"本地合成"（回放命中 / mock / 断点伪造）——即**没有任何
+/// 网络传输**，不能计入消耗流量、也不能算未命中。
+///
+/// 三层判据按可靠性排序，任一命中即算（命中即从集合里移除，集合有界不泄漏）：
+///   1. `synthesized`：由 `Network.responseReceived` 的标记响应头写入，用的是
+///      **Network 事件自己的 requestId**，与 `loadingFinished` 同源 —— 最可靠；
+///   2. `fulfilled_rid`：fulfill 时记录的裸 requestId（不看 session）；
+///   3. `fulfilled`：fulfill 时记录的 `session::requestId`。
+///
+/// 只按 3 会漏：`Fetch.fulfillRequest` 的 requestId 与随后 Network 事件的
+/// requestId 并不相同（实测 `misses` 已归零、字节却仍从兜底分支漏进 net）。
+pub fn is_served_locally(
+    key: &str,
+    request_id: &str,
+    fulfilled: &mut HashSet<String>,
+    fulfilled_rid: &mut HashSet<String>,
+    synthesized: &mut HashSet<String>,
+) -> bool {
+    // A response can be identified both by Fetch.networkId and by its marker.
+    // Consume every matching signal, otherwise a leftover can mask a later
+    // request that reuses the same id.
+    let mut local = fulfilled.remove(key);
+    local |= synthesized.remove(key);
+    if !request_id.is_empty() {
+        local |= fulfilled_rid.remove(request_id);
+        local |= synthesized.remove(request_id);
+    }
+    local
+}
+
+/// Record the Network-domain ID supplied by Fetch.requestPaused. The Fetch
+/// requestId is not necessarily the ID later used by Network.loadingFinished.
+/// If the engine omits networkId, retain the old Fetch-ID fallback.
+pub fn record_fulfilled_network_ids(
+    session: &str,
+    fetch_id: &str,
+    network_id: Option<&str>,
+    fulfilled: &mut HashSet<String>,
+    fulfilled_rid: &mut HashSet<String>,
+) {
+    let id = network_id.filter(|id| !id.is_empty()).unwrap_or(fetch_id);
+    if !id.is_empty() {
+        fulfilled.insert(format!("{session}::{id}"));
+        fulfilled_rid.insert(id.to_string());
+    }
+}
+
+/// Mark a locally synthesized Network response before examining resourceType:
+/// Chromium can report a fulfilled Script/CSS response as "Other". A later
+/// loadingFinished event for this Network requestId must not count as traffic.
+pub fn record_synthesized_network_response(
+    params: &Value,
+    session: &str,
+    synthesized: &mut HashSet<String>,
+) -> bool {
+    let local = params
+        .pointer("/response/headers")
+        .map(is_synthesized_response)
+        .unwrap_or(false);
+    if !local {
+        return false;
+    }
+    let request_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
+    if !request_id.is_empty() {
+        if synthesized.len() > 4096 {
+            synthesized.clear();
+        }
+        synthesized.insert(format!("{session}::{request_id}"));
+        synthesized.insert(request_id.to_string());
+    }
+    true
+}
+
+/// 判断一个 CDP `Network.responseReceived` 的响应是不是**本地合成**的（公共缓存
+/// 回放）。这是"这次请求没有任何网络传输"最可靠的判据：
+///
+/// 原来只靠 `served_public` / `public_fulfilled` 两个集合，键是 `session::requestId`
+/// —— 实测该对齐会失配（被缓存服务的请求照样被当成真下载，`misses ≈ 公共命中数`、
+/// `net ≈ saved`），于是「消耗流量」被凭空放大到与「省下流量」同量级。响应头是我们
+/// 自己加进去的，判定不受会话/键对齐影响。
+pub fn is_synthesized_response(headers: &Value) -> bool {
+    let Some(obj) = headers.as_object() else { return false };
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(LOCAL_HIT_HEADER))
+        .and_then(|(_, v)| v.as_str())
+        .map(|v| {
+            LOCAL_VALUES
+                .iter()
+                .any(|known| v.eq_ignore_ascii_case(known))
+        })
+        .unwrap_or(false)
 }
 
 /// 缓存回放时允许保留的响应头白名单（其余一律丢弃，杜绝泄漏）。
@@ -101,6 +605,56 @@ fn is_whitelisted_header(name: &str) -> bool {
     )
 }
 
+/// body 是否还是「压着」的字节流（只有魔数可靠的几种能认出）。
+/// brotli 没有魔数，一律按已解压处理 —— 这正是本引擎的实测行为。
+fn body_looks_compressed(body: &[u8]) -> bool {
+    body.starts_with(&[0x1f, 0x8b]) // gzip
+        || body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) // zstd
+        || body.starts_with(&[0x78, 0x01]) // zlib/deflate（最低压缩级）
+        || body.starts_with(&[0x78, 0x9c])
+        || body.starts_with(&[0x78, 0xda])
+}
+
+/// 拿到的 body 是不是已经被引擎解压过。
+/// `encoded_len` = 响应头 `content-length`（压缩后的长度），只有落盘时拿得到。
+///   - 与 body 长度不一致 → 已解压（明文必然比压缩流长）；
+///   - 一致 → 还压着（content-length 是压缩后的长度，对得上说明没解压）；
+///   - 没有该头 → 按本引擎实测行为（`Fetch.getResponseBody` 返回已解压 body），
+///     但保留可识别压缩流的例外，防的是引擎行为变化。
+fn body_is_decoded(body: &[u8], encoded_len: Option<u64>) -> bool {
+    match encoded_len {
+        Some(n) => n != body.len() as u64,
+        None => !body_looks_compressed(body),
+    }
+}
+
+/// 落盘/回放共用的头处理：body 已经解压过时，`content-encoding` 就是假声明，
+/// 必须去掉 —— 留着等于让浏览器去解压一份明文。
+///
+/// 背景（实测 2026-09-22）：`Fetch.getResponseBody` 在本引擎上返回**已解压**的
+/// body，而响应头仍带 `content-encoding: br`；磁盘上 2371 条声明 br 的条目里，
+/// 0 条的 body 真的是 brotli 流（`sprites-core-*.svg` 是明文 `<svg …>`）。
+/// 之所以一直没出事，只是因为引擎把 `Fetch.fulfillRequest` 的 body 原样使用、
+/// 不按声明的编码解压；一旦引擎开始尊重这个头（或被 Chromium 自己缓存后在
+/// 未拦截的时刻读到），缓存里的 JS/CSS 会一起加载失败。
+///
+/// 回放路径传 `encoded_len = None`（老条目里没存 content-length），靠魔数嗅探
+/// 兜底：老条目因此在下次命中时就自动被纠正，不需要清缓存。
+pub fn strip_stale_content_encoding(
+    headers: &[[String; 2]],
+    body: &[u8],
+    encoded_len: Option<u64>,
+) -> Vec<[String; 2]> {
+    if !body_is_decoded(body, encoded_len) {
+        return headers.to_vec();
+    }
+    headers
+        .iter()
+        .filter(|[n, _]| !n.eq_ignore_ascii_case("content-encoding"))
+        .cloned()
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedEntry {
     pub url: String,
@@ -108,6 +662,10 @@ pub struct CachedEntry {
     pub fetched_at: u64,
     pub expires_at: u64,
     pub bytes: u64,
+    /// New entries bind the metadata to the exact body bytes. Old entries have
+    /// no digest and remain deserializable after an upgrade, but are not replayed.
+    #[serde(default)]
+    pub body_sha256: Option<String>,
     /// 白名单响应头 [name, value]。
     pub headers: Vec<[String; 2]>,
 }
@@ -123,10 +681,15 @@ pub fn eligible(url: &str, method: &str, resource_type: &str) -> bool {
     if !method.eq_ignore_ascii_case("GET") {
         return false;
     }
-    if !WHITELIST_PREFIXES.iter().any(|p| url.starts_with(p)) {
+    if !whitelist_prefixes().iter().any(|p| url.starts_with(p)) {
         return false;
     }
-    is_static_resource_type(resource_type)
+    // 静态类型之外，白名单 CDN 目录下被引擎标为 "Other" 的资源也放行：
+    // 实测 sprites-core-*.svg 等静态 SVG 被标为 Other 而非 Image，曾导致
+    // 注册页约 1.3MB 静态资源永远不进缓存。落盘阶段仍有
+    // `is_static_content_type` 兜底（image/svg+xml 属于 image/*），
+    // 非静态内容不会真的被缓存。
+    is_static_resource_type(resource_type) || resource_type == "Other"
 }
 
 /// CDP resourceType 是否为静态资源类型。动态请求（Document/XHR/Fetch/
@@ -135,9 +698,19 @@ pub fn is_static_resource_type(rt: &str) -> bool {
     matches!(rt, "Script" | "Stylesheet" | "Font" | "Image" | "Imageset")
 }
 
+/// Chromium sometimes labels SVG/WASM and other binary assets as `Other`.
+/// Only trust that label when both the MIME and filename say static asset.
+pub fn is_observable_static(url: &str, rt: &str, content_type: &str) -> bool {
+    is_static_resource_type(rt)
+        || (rt == "Other"
+            && is_static_asset_ext(url)
+            && (is_static_content_type(content_type)
+                || is_opaque_binary_type(content_type)))
+}
+
 /// 响应 Content-Type 是否为可缓存的静态资源类型。
 pub fn is_static_content_type(ct: &str) -> bool {
-    let ct = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let ct = normalized_content_type(ct);
     ct == "text/css"
         || ct == "application/javascript"
         || ct == "text/javascript"
@@ -145,6 +718,81 @@ pub fn is_static_content_type(ct: &str) -> bool {
         || ct == "application/wasm"
         || ct.starts_with("font/")
         || ct.starts_with("image/")
+}
+
+/// Content-Type 归一化：去掉 `; charset=...` 参数并转小写。
+fn normalized_content_type(ct: &str) -> String {
+    ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+/// URL 最后一段路径的扩展名（小写，无点；没有则空串）。
+/// 查询串/锚点先剥掉，`a.js?x=1` 也要认出来。
+fn extension_of(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let last = path.rsplit('/').next().unwrap_or("");
+    match last.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// 只可能出现在静态资源文件上的扩展名。
+fn is_static_asset_ext(url: &str) -> bool {
+    matches!(
+        extension_of(url).as_str(),
+        "js" | "mjs"
+            | "css"
+            | "map"
+            | "wasm"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "avif"
+            | "gif"
+            | "ico"
+            | "bmp"
+    )
+}
+
+/// MIME 不足以判定、需要靠扩展名兜底的「静态二进制」响应类型。
+/// 这些类型本身既可能是一个字体，也可能是一份动态数据，单独看没有信息量。
+fn is_opaque_binary_type(ct: &str) -> bool {
+    let ct = normalized_content_type(ct);
+    matches!(ct.as_str(), "application/octet-stream" | "binary/octet-stream")
+        || ct.starts_with("application/font")
+        || ct.starts_with("application/x-font")
+        || ct == "application/vnd.ms-fontobject"
+}
+
+/// 落盘判定的最终口径：MIME 明确是静态资源，或者「MIME 是不透明二进制 +
+/// URL 扩展名确实是静态资源 + URL 落在白名单前缀内」三条同时成立。
+///
+/// 后半段是为 `cdn.openai.com` 的字体加的（实测 2026-09-22）：
+/// `/common/fonts/openai-sans/v3/OpenAISans-Medium.woff2` 的响应头是
+/// `Content-Type: application/octet-stream`、`Cache-Control: public,
+/// max-age=31536000`，被纯 MIME 判定一票否决 —— 字体（含日语子集）每轮
+/// 固定重下 ~0.6MB。CDN 的 MIME 改不动，只能按扩展名兜底；扩展名清单里
+/// 没有 html/json/txt，所以动态内容仍然进不来。
+pub fn is_cachable_static(url: &str, ct: &str) -> bool {
+    is_cachable_static_with(url, ct, &whitelist_prefixes())
+}
+
+/// `is_cachable_static` 的纯函数内核：白名单显式传入，便于单测覆盖而不碰
+/// 全局配置。
+fn is_cachable_static_with(url: &str, ct: &str, prefixes: &[String]) -> bool {
+    if is_static_content_type(ct) {
+        return true;
+    }
+    is_opaque_binary_type(ct)
+        && is_static_asset_ext(url)
+        && prefixes.iter().any(|p| url.starts_with(p))
 }
 
 // ======================= disk layout =======================
@@ -180,6 +828,23 @@ fn entry_paths(key: &str) -> (PathBuf, PathBuf) {
     (dir.join(format!("{}.meta.json", &key[2..])), dir.join(format!("{}.bin", &key[2..])))
 }
 
+/// One lock per SHA-256 prefix. Lookup, replacement and expiration sweep of
+/// the same entry must see one body/meta pair; unrelated URLs use other locks.
+static ENTRY_LOCKS: std::sync::LazyLock<Vec<Mutex<()>>> =
+    std::sync::LazyLock::new(|| (0..256).map(|_| Mutex::new(())).collect());
+
+fn entry_lock(key: &str) -> MutexGuard<'static, ()> {
+    let shard = key
+        .get(..2)
+        .and_then(|s| usize::from_str_radix(s, 16).ok())
+        .unwrap_or(0);
+    ENTRY_LOCKS[shard].lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn body_digest(body: &[u8]) -> String {
+    hex(&Sha256::digest(body))
+}
+
 // ======================= read / write =======================
 
 fn now_secs() -> u64 {
@@ -189,9 +854,16 @@ fn now_secs() -> u64 {
 /// 命中缓存：返回合成响应所需的状态码/白名单头/body。过期条目顺手清理。
 pub fn lookup(url: &str) -> Option<CachedResponse> {
     let key = cache_key(url);
+    let _guard = entry_lock(&key);
     let (meta_path, body_path) = entry_paths(&key);
     let meta_str = fs::read_to_string(&meta_path).ok()?;
     let entry: CachedEntry = serde_json::from_str(&meta_str).ok()?;
+    // Earlier versions discarded Vary, so their entries cannot prove they
+    // are reusable across accounts. Leave the files in place for inspection;
+    // the next origin response will replace them in the new format.
+    if entry.body_sha256.is_none() {
+        return None;
+    }
     let now = now_secs();
     if entry.expires_at <= now {
         let _ = fs::remove_file(&meta_path);
@@ -199,6 +871,14 @@ pub fn lookup(url: &str) -> Option<CachedResponse> {
         return None;
     }
     let body = fs::read(&body_path).ok()?;
+    if entry.url != url
+        || body.len() as u64 != entry.bytes
+        || entry.body_sha256.as_ref().is_some_and(|digest| *digest != body_digest(&body))
+    {
+        let _ = fs::remove_file(&meta_path);
+        let _ = fs::remove_file(&body_path);
+        return None;
+    }
     Some(CachedResponse { entry, body })
 }
 
@@ -213,18 +893,27 @@ pub fn store(
     project: Option<&str>,
     profile: &str,
 ) -> Result<bool> {
+    if status != 200 {
+        bump_event_url("reject:status", url, project, profile);
+        return Ok(false);
+    }
     if body.is_empty() {
-        bump_event("reject:empty-body", project, profile);
+        bump_event_url("reject:empty-body", url, project, profile);
         return Ok(false);
     }
     if body.len() as u64 > MAX_BODY_BYTES {
-        bump_event("reject:too-big", project, profile);
+        bump_event_url("reject:too-big", url, project, profile);
         return Ok(false);
     }
     // 提取白名单头 + 探测 Set-Cookie / Content-Type / Cache-Control。
     let mut headers: Vec<[String; 2]> = Vec::new();
     let mut content_type: Option<String> = None;
     let mut max_age: Option<u64> = None;
+    let mut explicit_public = false;
+    // content-length = 压缩后的长度，用来判断拿到的 body 是否已被引擎解压
+    // （见 `body_is_decoded`）。它自己不回放：Chromium 会按 body 重新算长度。
+    let mut encoded_len: Option<u64> = None;
+    let mut age_secs = 0u64;
     for h in response_headers {
         let Some(name) = h.get("name").and_then(|v| v.as_str()) else { continue };
         let name = name.trim();
@@ -232,12 +921,23 @@ pub fn store(
             continue;
         }
         let value = h.get("value").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            encoded_len = value.parse::<u64>().ok();
+            continue;
+        }
+        if name.eq_ignore_ascii_case("age") {
+            age_secs = age_secs.max(value.parse::<u64>().unwrap_or(0));
+        }
+        if name.eq_ignore_ascii_case("vary") && has_unsafe_vary(value) {
+            bump_event_url("reject:vary", url, project, profile);
+            return Ok(false);
+        }
         if name.eq_ignore_ascii_case("set-cookie") {
             // 技术性 cookie（__cf_bm 等）剥离后照常缓存：会话数据不得跨
             // profile/账号泄漏的边界由「名单外的 cookie 一律拒绝」守住，
             // 且缓存条目回放时本来就不会带任何 Set-Cookie。
-            if !SAFE_COOKIE_NAMES.contains(&cookie_name_of(value)) {
-                bump_event("reject:set-cookie", project, profile);
+            if value.split('\n').any(|one| !SAFE_COOKIE_NAMES.contains(&cookie_name_of(one))) {
+                bump_event_url("reject:set-cookie", url, project, profile);
                 return Ok(false);
             }
             continue;
@@ -246,13 +946,18 @@ pub fn store(
             content_type = Some(value.to_string());
         }
         if name.eq_ignore_ascii_case("cache-control") {
+            explicit_public |= has_cache_directive(value, "public");
             if has_no_store(value) {
-                bump_event("reject:no-store", project, profile);
+                bump_event_url("reject:no-store", url, project, profile);
+                return Ok(false);
+            }
+            if has_cache_directive(value, "private") || has_cache_directive(value, "no-cache") {
+                bump_event_url("reject:private-or-no-cache", url, project, profile);
                 return Ok(false);
             }
             if let Some(secs) = parse_max_age(value) {
                 if secs == 0 {
-                    bump_event("reject:max-age-0", project, profile);
+                    bump_event_url("reject:max-age-0", url, project, profile);
                     return Ok(false);
                 }
                 max_age = Some(max_age.map_or(secs, |m: u64| m.min(secs)));
@@ -262,30 +967,51 @@ pub fn store(
             headers.push([name.to_string(), value.to_string()]);
         }
     }
-    if !is_static_content_type(content_type.as_deref().unwrap_or("")) {
-        bump_event("reject:content-type", project, profile);
+    let ct = content_type.as_deref().unwrap_or("");
+    // 非白名单的二进制静态文件只接受服务端显式 public 声明；否则
+    // application/octet-stream 无法证明可跨 profile 共享。
+    let observed_public_binary = explicit_public
+        && max_age.unwrap_or(0) > 0
+        && dir_prefix(url).is_some()
+        && is_opaque_binary_type(ct)
+        && is_static_asset_ext(url);
+    if !is_cachable_static(url, ct) && !observed_public_binary {
+        bump_event_url("reject:content-type", url, project, profile);
         return Ok(false);
     }
+    if !is_static_content_type(ct) {
+        // 走了扩展名兜底（如 cdn.openai.com 的 woff2 带 octet-stream）—— 单独
+        // 记一笔，否则「缓存为什么装得下这个」在诊断里看不出来。
+        bump_event_url("accept:binary-ext", url, project, profile);
+    }
+    // body 已解压时丢掉那个假的 content-encoding（详见
+    // `strip_stale_content_encoding` 的实测说明）。
+    let headers = strip_stale_content_encoding(&headers, body, encoded_len);
     let fetched_at = now_secs();
-    let ttl = max_age.unwrap_or(DEFAULT_TTL_SECS).min(DEFAULT_TTL_SECS).max(60);
+    let ttl = max_age.unwrap_or(DEFAULT_TTL_SECS).min(DEFAULT_TTL_SECS).saturating_sub(age_secs);
+    if ttl == 0 {
+        bump_event_url("reject:expired", url, project, profile);
+        return Ok(false);
+    }
     let entry = CachedEntry {
         url: url.to_string(),
         status,
         fetched_at,
         expires_at: fetched_at + ttl,
         bytes: body.len() as u64,
+        body_sha256: Some(body_digest(body)),
         headers,
     };
     let key = cache_key(url);
+    let _guard = entry_lock(&key);
     let (meta_path, body_path) = entry_paths(&key);
     if let Some(dir) = meta_path.parent() {
         fs::create_dir_all(dir)?;
     }
-    // 原子生效：先写 body，再写 meta（meta 存在 = 条目有效）。
-    fs::write(&body_path, body)?;
-    let tmp = meta_path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec(&entry)?)?;
-    fs::rename(&tmp, &meta_path)?;
+    // Unique temporary files prevent concurrent writers truncating one
+    // another. The key lock keeps readers on the same body/meta generation.
+    store::atomic_write(&body_path, body)?;
+    store::atomic_write(&meta_path, &serde_json::to_vec(&entry)?)?;
     Ok(true)
 }
 
@@ -293,19 +1019,30 @@ fn has_no_store(cache_control: &str) -> bool {
     cache_control.split(',').any(|p| p.trim().eq_ignore_ascii_case("no-store"))
 }
 
+fn has_cache_directive(cache_control: &str, directive: &str) -> bool {
+    cache_control.split(',').any(|part| {
+        part.trim().split('=').next().unwrap_or("").trim().eq_ignore_ascii_case(directive)
+    })
+}
+
+fn has_unsafe_vary(vary: &str) -> bool {
+    vary.split(',').any(|part| !part.trim().eq_ignore_ascii_case("accept-encoding"))
+}
+
 fn parse_max_age(cache_control: &str) -> Option<u64> {
+    let mut age: Option<u64> = None;
     for part in cache_control.split(',') {
         let part = part.trim();
         for prefix in ["max-age=", "s-maxage="] {
             if let Some(rest) = part.to_ascii_lowercase().strip_prefix(prefix) {
                 let rest = rest.split(';').next().unwrap_or("").trim();
                 if let Ok(secs) = rest.parse::<u64>() {
-                    return Some(secs);
+                    age = Some(age.map_or(secs, |old| old.min(secs)));
                 }
             }
         }
     }
-    None
+    age
 }
 
 // ======================= counters =======================
@@ -349,6 +1086,20 @@ impl ScopeCounters {
 /// 无主 profile（未关联项目 / 项目已被删）在 by_project 里的桶 key。
 pub const UNASSIGNED: &str = "unassigned";
 
+/// 拒绝事件只留计数回答不了「到底是哪一条没被缓存」——现场每次都要抓包
+/// 取证。这里额外保留最近若干条（环形，最新在前）带 URL 的事件。
+const RECENT_MAX: usize = 40;
+
+/// 一条带 URL 的诊断事件。`event` 与 `events` 计数器同名，便于两边对照。
+#[derive(Clone, Serialize)]
+pub struct RecentEvent {
+    pub ts: String,
+    pub event: String,
+    pub url: String,
+    pub project: Option<String>,
+    pub profile: String,
+}
+
 #[derive(Default, Clone)]
 struct CacheCounters {
     hits: u64,
@@ -359,6 +1110,8 @@ struct CacheCounters {
     /// 拒绝路径历史上完全静默，一次「为什么没缓存」要翻遍磁盘取证；
     /// 这份计数让 GlobalCacheCard 一眼看到死在哪。
     events: std::collections::BTreeMap<String, u64>,
+    /// 最近若干条**带 URL** 的事件，给上面的计数配上「是谁」。
+    recent: std::collections::VecDeque<RecentEvent>,
     /// 项目维度计数（键 = project_id）。同一个全局缓存条目可能被 A 项目
     /// 存入、B 项目命中——这里按「事件发生时该 profile 所属项目」归因。
     by_project: std::collections::BTreeMap<String, ScopeCounters>,
@@ -412,6 +1165,25 @@ pub fn bump_event(name: &str, project: Option<&str>, profile: &str) {
         *c.events.entry(name.to_string()).or_insert(0) += 1;
         c.by_project.entry(project.unwrap_or(UNASSIGNED).to_string()).or_default().add(0, 0, 0, 0, Some(name));
         c.sessions.entry(profile.to_string()).or_default().add(0, 0, 0, 0, Some(name));
+    }
+}
+
+/// 同 `bump_event`，额外把 URL 记进「最近事件」环形缓冲（stats() 里的
+/// `recent_rejects`）。调用点都是能拿到 URL 的判定分支。
+pub fn bump_event_url(name: &str, url: &str, project: Option<&str>, profile: &str) {
+    bump_event(name, project, profile);
+    if let Ok(mut c) = counters().lock() {
+        let c = c.get_or_insert_with(CacheCounters::default);
+        if c.recent.len() >= RECENT_MAX {
+            c.recent.pop_back();
+        }
+        c.recent.push_front(RecentEvent {
+            ts: Utc::now().to_rfc3339(),
+            event: name.to_string(),
+            url: url.to_string(),
+            project: project.map(str::to_string),
+            profile: profile.to_string(),
+        });
     }
 }
 
@@ -469,8 +1241,11 @@ pub fn stats() -> Value {
         "stored": c.stored,
         "cache_size_bytes": bytes,
         "cache_size_mb": ((bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0,
-        "whitelist_prefixes": WHITELIST_PREFIXES,
+        "whitelist_prefixes": whitelist_prefixes(),
+        "learned_prefixes": learned_prefixes(),
+        "auto_learn": auto_learn_enabled(),
         "events": c.events,
+        "recent_events": c.recent.iter().collect::<Vec<_>>(),
         "by_project": by_project,
     })
 }
@@ -525,6 +1300,9 @@ pub fn flush_session_log(profile_id: &str) {
 
 /// 清理全部全局缓存（删除整个目录）。返回删除的字节数。
 pub fn clear() -> Result<u64> {
+    let _guards: Vec<_> = ENTRY_LOCKS.iter()
+        .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()))
+        .collect();
     let bytes = disk_bytes();
     if let Ok(r) = root() {
         if r.exists() {
@@ -553,11 +1331,16 @@ pub fn entries(q: Option<&str>) -> Result<Vec<Value>> {
             let path = f.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
             let Some(stem) = name.strip_suffix(".meta.json") else { continue };
+            let key = format!("{}{stem}", dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
+            let _guard = entry_lock(&key);
             let Ok(meta_str) = fs::read_to_string(&path) else { continue };
             let Ok(entry) = serde_json::from_str::<CachedEntry>(&meta_str) else { continue };
             if let Some(n) = &needle {
                 if !entry.url.to_ascii_lowercase().contains(n) {
-                    continue 'outer;
+                    // 只是这一条不匹配，不能跳过本目录剩下的文件（原来这里写的是
+                    // `continue 'outer`，于是每个分片只看到开头连续匹配的几条，
+                    // 带查询的列表静默少给结果）。
+                    continue;
                 }
             }
             out.push(json!({
@@ -598,6 +1381,8 @@ pub fn sweep_expired() -> Result<u64> {
             let path = f.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
             let Some(stem) = name.strip_suffix(".meta.json") else { continue };
+            let key = format!("{}{stem}", dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
+            let _guard = entry_lock(&key);
             if let Ok(meta_str) = fs::read_to_string(&path) {
                 if let Ok(entry) = serde_json::from_str::<CachedEntry>(&meta_str) {
                     if entry.expires_at <= now {
@@ -612,99 +1397,7 @@ pub fn sweep_expired() -> Result<u64> {
     Ok(removed)
 }
 
-// ======================= tests =======================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn eligible_requires_get_prefix_static_type() {
-        assert!(eligible("https://chatgpt.com/cdn/assets/foo.js", "GET", "Script"));
-        assert!(eligible("https://cdn.oaistatic.com/assets/foo.js", "GET", "Script"));
-        assert!(eligible("https://chatgpt.com/cdn/assets/app.css", "GET", "Stylesheet"));
-        assert!(!eligible("https://chatgpt.com/cdn/foo.js", "POST", "Script"));
-        assert!(!eligible("https://chatgpt.com/cdn/foo.js", "GET", "XHR"));
-        assert!(!eligible("https://chatgpt.com/cdn/foo.js", "GET", "Document"));
-        assert!(!eligible("https://chatgpt.com/cdn/foo.js", "GET", "Fetch"));
-        assert!(!eligible("https://other.com/foo.js", "GET", "Script"));
-        assert!(!eligible("https://chatgpt.com/cdn-assets/foo.js", "GET", "Script"));
-    }
-
-    #[test]
-    fn static_content_type_matches() {
-        assert!(is_static_content_type("text/css"));
-        assert!(is_static_content_type("application/javascript; charset=utf-8"));
-        assert!(is_static_content_type("font/woff2"));
-        assert!(is_static_content_type("image/png"));
-        assert!(!is_static_content_type("application/json"));
-        assert!(!is_static_content_type("text/html"));
-    }
-
-    #[test]
-    fn cache_key_is_stable_and_pathable() {
-        let k1 = cache_key("https://chatgpt.com/cdn/assets/a.js");
-        let k2 = cache_key("https://chatgpt.com/cdn/assets/a.js");
-        assert_eq!(k1, k2);
-        assert_eq!(k1.len(), 64);
-        let (meta, bin) = entry_paths(&k1);
-        assert!(meta.to_string_lossy().contains(&k1[..2]));
-        assert!(bin.to_string_lossy().contains(&k1[..2]));
-    }
-
-    #[test]
-    fn parse_max_age_handles_common_forms() {
-        assert_eq!(parse_max_age("public, max-age=3600"), Some(3600));
-        assert_eq!(parse_max_age("max-age=0"), Some(0));
-        assert_eq!(parse_max_age("no-cache"), None);
-        assert_eq!(parse_max_age("s-maxage=60"), Some(60));
-    }
-
-    #[test]
-    fn set_cookie_allowlist_only_blocks_non_technical_cookies() {
-        let sc = |v: &str| json!({ "name": "set-cookie", "value": v });
-        // 只有 Cloudflare 技术 cookie：允许缓存（落盘时剥离，回放永不带）
-        assert!(!has_disallowed_set_cookie(&[sc("__cf_bm=abc; Path=/; Domain=chatgpt.com")]));
-        // 会话类 cookie：拒绝
-        assert!(has_disallowed_set_cookie(&[sc("sessionid=xyz; Path=/")]));
-        // 技术 cookie 与会话 cookie 并存：仍然拒绝
-        assert!(has_disallowed_set_cookie(&[
-            sc("__cf_bm=abc; Path=/"),
-            sc("sessionid=xyz; Path=/"),
-        ]));
-        // 没有 Set-Cookie：不拒绝
-        assert!(has_disallowed_set_cookie(&[]));
-        // cookie name 按 RFC 6265 大小写敏感： "__CF_BM" 不在安全名单内
-        assert!(has_disallowed_set_cookie(&[sc("__CF_BM=abc; Path=/")]));
-        // 非 set-cookie 头不参与判断
-        assert!(!has_disallowed_set_cookie(&[json!({
-            "name": "content-type",
-            "value": "application/javascript"
-        })]));
-    }
-
-    #[test]
-    fn counters_bucket_by_project_and_profile_session() {
-        reset_counters();
-        bump_hit(Some("p1"), "profA", 100);
-        bump_miss(Some("p1"), "profA");
-        bump_stored(None, "profB");
-        bump_event("reject:content-type", None, "profB");
-        let snap = counters_snapshot();
-        // 项目归因：p1 命中 1 / 未命中 1；无主 profile 落 "unassigned" 桶
-        let p1 = snap.by_project.get("p1").expect("p1 bucket");
-        assert_eq!((p1.hits, p1.misses), (1, 1));
-        let un = snap.by_project.get(UNASSIGNED).expect("unassigned bucket");
-        assert_eq!(un.stored, 1);
-        assert_eq!(un.events.get("reject:content-type"), Some(&1));
-        // 全局计数同步累加
-        assert_eq!((snap.hits, snap.misses, snap.stored), (1, 1, 1));
-        // 会话计数可被取走，且取一次后即空
-        let sum = take_session_summary("profA").expect("profA session summary");
-        assert_eq!(sum.pointer("/misses").and_then(|v| v.as_u64()), Some(1));
-        assert_eq!(sum.pointer("/hits").and_then(|v| v.as_u64()), Some(1));
-        assert!(counters_snapshot().sessions.get("profA").is_none());
-        assert!(counters_snapshot().sessions.get("profB").is_some());
-        reset_counters();
-    }
-}
+// 本模块的单测放在 tests/coherence.rs（`[lib] test = false`：lib 单测在 Windows
+// 上拿不到 Common-Controls v6 清单，启动即 STATUS_ENTRYPOINT_NOT_FOUND，本仓库
+// 里永远不跑）。原来留在这里的 6 个用例已搬到 tests/coherence.rs 并补齐了
+// 扩展名兜底、白名单读写、诊断环形缓冲的覆盖。

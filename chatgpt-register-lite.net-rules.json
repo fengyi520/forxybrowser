@@ -1,0 +1,24 @@
+{
+  "type": "forxybrowser/net-rules",
+  "version": 1,
+  "name": "ChatGPT 注册省流",
+  "exported_at": "2026-09-21T00:00:00.000Z",
+  "count": 3,
+  "rules": [
+    {
+      "id": "lite-rum",
+      "url": "*://auth.openai.com/awe/api/v2/rum*",
+      "block": "BlockedByClient"
+    },
+    {
+      "id": "lite-statsig",
+      "url": "*://chatgpt.com/ces/v1/*",
+      "block": "BlockedByClient"
+    },
+    {
+      "id": "lite-ab",
+      "url": "*://ab.chatgpt.com/*",
+      "block": "BlockedByClient"
+    }
+  ]
+}

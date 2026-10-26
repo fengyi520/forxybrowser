@@ -167,7 +167,8 @@ pub struct RunReport {
     pub error: Option<String>,
 }
 
-/// What a schedule fires when due: the cookies robot, or an automation script.
+/// What a schedule fires when due: the cookies robot, an automation script, or
+/// an RPA workflow.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskAction {
@@ -176,6 +177,20 @@ pub enum TaskAction {
     Robot,
     /// Run one saved automation script on each profile of the task.
     Script { script_id: String },
+    /// Run one RPA workflow on each profile of the task.
+    ///
+    /// This is what makes a workflow's `trigger` node's "schedule" mode real:
+    /// the timing lives here, and the graph decides what happens.
+    Workflow {
+        workflow_id: String,
+        /// Wait for each run to finish before counting it started. Off by
+        /// default: a long workflow should not hold the schedule's tick open.
+        #[serde(default)]
+        wait: bool,
+        /// Seconds to wait when `wait` is on, before giving up on the run.
+        #[serde(default)]
+        wait_timeout_secs: u64,
+    },
 }
 
 // ---- storage & in-process registry ----
@@ -370,6 +385,11 @@ pub async fn run_task(task: &ScheduledTask) -> Vec<RunReport> {
     match &task.action {
         TaskAction::Robot => run_robot_on_profiles(&ids).await,
         TaskAction::Script { script_id } => run_script_on_profiles(&ids, script_id).await,
+        TaskAction::Workflow {
+            workflow_id,
+            wait,
+            wait_timeout_secs,
+        } => run_workflow_on_profiles(&ids, workflow_id, *wait, *wait_timeout_secs).await,
     }
 }
 
@@ -411,6 +431,97 @@ async fn run_robot_on_profiles(ids: &[String]) -> Vec<RunReport> {
         }
     }
     out
+}
+
+/// Run one workflow on every profile of the task, two at a time.
+///
+/// Unlike a script, a workflow run reports back: `wait` blocks each slot until
+/// the run settles, so a schedule with `wait` on is a queue of bounded runs
+/// rather than a launcher. Off, a slot frees as soon as the run is started.
+async fn run_workflow_on_profiles(
+    ids: &[String],
+    workflow_id: &str,
+    wait: bool,
+    wait_timeout_secs: u64,
+) -> Vec<RunReport> {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+    let mut handles = Vec::new();
+    for id in ids {
+        let permit = match sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let id = id.clone();
+        let workflow_id = workflow_id.to_string();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            match crate::workflow_exec::start(&workflow_id, Some(id.clone()), "schedule") {
+                Ok(run_id) if wait => {
+                    let timeout = wait_timeout_secs.clamp(5, 24 * 3600);
+                    let outcome: Option<String> = wait_for_run(&run_id, timeout).await;
+                    RunReport {
+                        profile_id: id,
+                        started: outcome.as_deref() == Some("success"),
+                        already_running: false,
+                        error: match outcome.as_deref() {
+                            Some("success") => None,
+                            Some(other) => Some(format!("run {run_id} {other}")),
+                            None => Some(format!("run {run_id} did not settle in {timeout}s")),
+                        },
+                    }
+                }
+                Ok(_) => RunReport {
+                    profile_id: id,
+                    started: true,
+                    already_running: false,
+                    error: None,
+                },
+                Err(e) => RunReport {
+                    profile_id: id,
+                    started: false,
+                    already_running: false,
+                    error: Some(format!("{e:#}")),
+                },
+            }
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        match h.await {
+            Ok(r) => out.push(r),
+            Err(e) if e.is_panic() => {
+                eprintln!("[scheduler] workflow worker panicked: {e}");
+                crate::log::write_json(
+                    "error",
+                    "scheduler",
+                    "workflow worker panicked; report lost",
+                    Some(serde_json::json!({ "error": e.to_string() })),
+                );
+            }
+            Err(e) => eprintln!("[scheduler] workflow worker cancelled: {e}"),
+        }
+    }
+    out
+}
+
+/// Block until a run leaves the live registry, then read its verdict from the
+/// history. `None` means it was still running when the timeout expired.
+async fn wait_for_run(run_id: &str, timeout_secs: u64) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        match crate::workflow_exec::state_of(run_id) {
+            Some(s) if s.status == "running" => {}
+            Some(s) => return Some(s.status),
+            None => {
+                return crate::workflow_exec::get_run(run_id)
+                    .map(|r| r.status.as_str().to_string())
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }
 
 /// Run one saved automation script on every profile, two at a time.
@@ -492,6 +603,7 @@ pub async fn execute_and_mark(task: &ScheduledTask) -> Vec<RunReport> {
     let action = match &task.action {
         TaskAction::Robot => "robot".to_string(),
         TaskAction::Script { script_id } => format!("script:{script_id}"),
+        TaskAction::Workflow { workflow_id, .. } => format!("workflow:{workflow_id}"),
     };
     crate::webhook::fire(
         "schedule.triggered",

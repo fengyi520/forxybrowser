@@ -150,7 +150,9 @@ export function EngineManagerCard() {
                     : !engine.installed
                       ? "未安装"
                       : engine.update_available
-                        ? `已安装 v${engine.installed_version ?? "—"} · 可更新到 v${engine.remote_version ?? "—"}`
+                        ? engine.remote_version
+                          ? `已安装 v${engine.installed_version ?? "—"} · 可更新到 v${engine.remote_version}`
+                          : `已安装 v${engine.installed_version ?? "—"} · CDN 上有新版本`
                         : `已安装 v${engine.installed_version ?? "—"}`}
                 </span>
               </div>

@@ -25,6 +25,9 @@ import {
   FolderIcon,
   RecordIcon,
   CheckCircleIcon,
+  SendIcon,
+  SparkleIcon,
+  PlayIcon,
 } from "../../shared/icons";
 import type { Section } from "../../shared/types";
 import { useNav } from "../../shared/model/navigation";
@@ -63,6 +66,7 @@ export function Sidebar() {
       items: [
         { id: "accounts", label: t("Accounts"), svg: <NavAccountsIcon className="size-[18px]" /> },
         { id: "sms", label: t("SMS codes"), svg: <NavSmsIcon className="size-[18px]" /> },
+        { id: "email", label: t("Mailboxes"), svg: <SendIcon className="size-[18px]" /> },
       ],
     },
     {
@@ -70,6 +74,7 @@ export function Sidebar() {
       items: [
         { id: "proxies", label: t("Proxies"), svg: <RouteIcon className="size-[18px]" /> },
         { id: "proxy-pool", label: t("Proxy pools"), svg: <NavProxiesIcon className="size-[18px]" /> },
+        { id: "proxy-sources", label: t("Proxy sources"), svg: <SparkleIcon className="size-[18px]" /> },
         { id: "network-hooks", label: t("Network hooks"), svg: <FilterIcon className="size-[18px]" /> },
         { id: "test-cases", label: t("Test cases"), svg: <CheckCircleIcon className="size-[18px]" /> },
         { id: "replays", label: t("Replays"), svg: <NavPacketsIcon className="size-[18px]" /> },
@@ -86,6 +91,7 @@ export function Sidebar() {
     {
       label: t("group:Automation"),
       items: [
+        { id: "workflows", label: t("Workflows"), svg: <PlayIcon className="size-[18px]" /> },
         { id: "scripts", label: t("Scripts"), svg: <NavScriptsIcon className="size-[18px]" /> },
         { id: "ui-replays", label: t("UI replays"), svg: <RecordIcon className="size-[18px]" /> },
         { id: "schedules", label: t("Schedules"), svg: <ClockIcon className="size-[18px]" /> },

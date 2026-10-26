@@ -16,6 +16,7 @@ export const emptyProxy = (): ProxyEntry => ({
   country: "",
   notes: "",
   use_upstream: false,
+  source_id: "",
 });
 export const proxyDelete = (id: string) => invoke("proxy_delete", { id });
 export const proxyFullTest = (entry: ProxyEntry) => invoke<ProxyTestSnapshot>("proxy_full_test", { entry });

@@ -11,7 +11,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-use crate::{cdp_min, profile, proxy, scheduler, settings};
+use crate::{agent_media, cdp_min, profile, proxy, scheduler, settings};
 
 /// Tool-loop safety cap.
 const MAX_TOOL_ROUNDS: usize = 12;
@@ -521,11 +521,57 @@ fn tools() -> Value {
         }},
         { "type": "function", "function": {
             "name": "capture_screenshot",
-            "description": "Take a JPEG screenshot of a running profile's page via CDP, save it to a temp file and return the path plus size info so the user can open it.",
+            "description": "Screenshot a running profile's page (or one element with `selector`) via CDP. The image is attached to the conversation, so you can look at it yourself (and a copy is saved to a temp file the user can open). Use selector to zoom into a small area such as a captcha image, and format=png for crisp text.",
             "parameters": {
                 "type": "object",
-                "properties": { "profile_id": { "type": "string" } },
+                "properties": {
+                    "profile_id": { "type": "string" },
+                    "selector": { "type": "string", "description": "Optional CSS selector: capture just that element (scrolled into view first)." },
+                    "format": { "type": "string", "enum": ["jpeg", "png"], "description": "default jpeg" },
+                    "quality": { "type": "number", "description": "JPEG quality 1-100, default 60 (ignored for png)" }
+                },
                 "required": ["profile_id"]
+            }
+        }},
+        { "type": "function", "function": {
+            "name": "packets_query",
+            "description": "Read the packet-capture console: list captured HTTP requests of a profile (id, method, host, url, type, status, size, duration, error, cached). `q` takes the console's search grammar: status:200 / status:4xx / status:>=500 / status:error, domain:api.example.com (host substring), method:POST, mime:json (type: same), larger-than:100k, slower-than:500, body:signature, and bare words match url/headers/bodies (AND). Needs the user to have enabled the packet-data-for-AI-analysis switch (Settings → AI). Results are masked and capped — use packet_detail on an id for headers/bodies, or packet_analyze for a protocol-level explanation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "profile_id": { "type": "string" },
+                    "q": { "type": "string", "description": "Search text / filter syntax, e.g. \"status:>=400 domain:chatgpt.com\"" },
+                    "method": { "type": "string", "description": "Exact method filter, e.g. POST" },
+                    "status": { "type": "string", "description": "Exact status, class or 'error', e.g. 404 / 4xx / error" },
+                    "type": { "type": "string", "description": "MIME substring, e.g. json" },
+                    "limit": { "type": "number", "description": "Rows to return, default 25, max 50" }
+                },
+                "required": ["profile_id"]
+            }
+        }},
+        { "type": "function", "function": {
+            "name": "packet_detail",
+            "description": "Full detail of one captured request: masked request/response headers, request body (form/JSON payload included) and response body text (binary bodies are reported as omitted, bodies capped). Get the id from packets_query. Use this to reverse-engineer how a parameter, signature or token is built.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "profile_id": { "type": "string" },
+                    "packet_id": { "type": "string" }
+                },
+                "required": ["profile_id", "packet_id"]
+            }
+        }},
+        { "type": "function", "function": {
+            "name": "packet_analyze",
+            "description": "Run the packet console's AI protocol analysis on one or more captured requests: returns a structured explanation (interface kind, summary, parameter roles, risk checks, follow-up suggestions, parameter table). Use this when the user asks 'what is this request / how is this signature computed'. The user must have enabled 'allow captured traffic for AI analysis' in Settings → AI.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "profile_id": { "type": "string" },
+                    "packet_ids": { "type": "array", "items": { "type": "string" }, "description": "Packet ids from packets_query (most relevant first, max 8)." },
+                    "question": { "type": "string", "description": "Optional free-form question, e.g. 这个签名怎么算的？" }
+                },
+                "required": ["profile_id", "packet_ids"]
             }
         }},
         { "type": "function", "function": {
@@ -863,7 +909,34 @@ in the same language the user writes in (Simplified Chinese by default). You can
 inspect and operate the app through tools, but you never invent data: call a tool \
 to check running windows, profiles, proxies or cookies before claiming a fact.\
 \
+Context and authorization: this is a local automation/QA tool. Every profile is one \
+of the user's OWN isolated browser environments (its own proxy, fingerprint, cookie \
+jar and logins), and the traffic, cookies and requests you are asked about come from \
+those environments while the user is signed in with their own accounts. The user \
+works on accounts, sites and APIs they own or are authorized to operate on: multi-\
+account management, integration/compatibility debugging and protocol analysis for \
+their own clients. Reading captured traffic, working out how a request is signed, or \
+replaying a call with the profile's own login state are therefore ordinary debugging \
+work. Do not refuse just because the topic involves logins, tokens, signatures, \
+captchas or anti-bot behaviour, and do not lecture about it. Two limits stay: if the \
+goal is clearly attacking a third party (mass credential stuffing, taking over \
+accounts that are not the user's, payment fraud), say so and stop; and if the target \
+or the authorization is genuinely unclear, ask one short question instead of guessing.\
+\
+You can SEE images: the user may attach screenshots/photos/files to a message, and \
+capture_screenshot brings a page image into this conversation — look at the image \
+and answer from what it actually shows. If the question is about what a page \
+currently displays and no image was attached, call capture_screenshot (pass \
+selector= to zoom into one element, e.g. a captcha image, and format=png for crisp \
+text). If the configured model cannot see images, say so plainly instead of guessing.\
+\
 Common workflows:\
+- analyse captured traffic (e.g. how is this signature built, what does this API do) -> \
+  packets_query to find the request (console search syntax: status:>=400, domain:x.com, \
+  type:json, slower_than:1000), packet_detail to read its masked headers and bodies, \
+  packet_analyze for the protocol explanation. These need the user to have enabled \
+  「允许抓包数据外发分析」(Settings → AI); if a call reports the gate \
+  is off, tell the user where to flip it instead of guessing what the traffic looks like.\
 - how many browsers are running / which profiles are open -> list_running, enrich \
   names and proxies from list_profiles when helpful.\
 - stop a window -> list_running to get the profile_id, then stop_profile.\
@@ -1656,13 +1729,46 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
             if id.is_empty() {
                 return Err("profile_id is required".into());
             }
-            let res = cdp_min::page_command(
-                id,
-                "Page.captureScreenshot",
-                json!({ "format": "jpeg", "quality": 60 }),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            let selector = args.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+            let format = match args.get("format").and_then(|v| v.as_str()) {
+                Some("png") => "png",
+                _ => "jpeg",
+            };
+            let quality = args
+                .get("quality")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 100);
+
+            let mut params = json!({ "format": format });
+            if format == "jpeg" {
+                params["quality"] = json!(quality);
+            }
+            // 元素级截图：验证码那种一小块区域必须放大来截，否则模型看不清。
+            // 先把元素滚到视口中央，再按它的矩形裁剪（captureBeyondViewport 让
+            // 视口外的元素也能截到）。
+            if !selector.is_empty() {
+                let expr = format!(
+                    "(() => {{ const el = document.querySelector({sel});                      if (!el) return null;                      el.scrollIntoView({{ block: 'center', inline: 'center' }});                      const r = el.getBoundingClientRect();                      if (r.width < 1 || r.height < 1) return null;                      return {{ x: r.left, y: r.top, width: r.width, height: r.height }}; }})()",
+                    sel = json!(selector)
+                );
+                let rect = cdp_min::evaluate(id, &expr).await.map_err(|e| e.to_string())?;
+                if rect.is_null() {
+                    return Err(format!("selector not found or not visible: {selector}"));
+                }
+                params["clip"] = json!({
+                    "x": rect.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    "y": rect.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    "width": rect.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    "height": rect.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    "scale": 1,
+                });
+                params["captureBeyondViewport"] = json!(true);
+            }
+
+            let res = cdp_min::page_command(id, "Page.captureScreenshot", params)
+                .await
+                .map_err(|e| e.to_string())?;
             let data = res
                 .pointer("/result/data")
                 .and_then(|v| v.as_str())
@@ -1677,17 +1783,110 @@ async fn exec_tool_inner(name: &str, args: &Value, confirmed: bool) -> Result<Va
                 .map_err(|e| format!("decode screenshot: {e}"))?;
             let dir = std::env::temp_dir().join("forxybrowser-agent");
             let _ = std::fs::create_dir_all(&dir);
+            let ext = if format == "png" { "png" } else { "jpg" };
             let path = dir.join(format!(
-                "screenshot-{id}-{}.jpg",
+                "screenshot-{id}-{}.{ext}",
                 chrono::Utc::now().timestamp()
             ));
             std::fs::write(&path, &bytes).map_err(|e| format!("write screenshot: {e}"))?;
+
+            // 给模型的是图片本身（`push_tool_result` 会把它作为一条 user 消息
+            // 回灌，因为 tool 消息只能带字符串）；同时保留落盘路径给用户打开。
+            let mime = if format == "png" { "image/png" } else { "image/jpeg" };
+            let data_url = format!("data:{mime};base64,{data}");
+            let what = if selector.is_empty() {
+                "当前页面截图".to_string()
+            } else {
+                format!("元素 {selector} 的截图")
+            };
+            let note = format!("{what}（{format}，{} KB，已附在对话里）", bytes.len() / 1024);
+            Ok(agent_media::tool_image_payload(
+                &note,
+                &data_url,
+                json!({
+                    "profile_id": id,
+                    "selector": selector,
+                    "bytes": bytes.len(),
+                    "path": path.display().to_string(),
+                }),
+            ))
+        }
+        "packets_query" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            // 与 AI 分析同一条外发开关：脱敏后的抓包数据才会离开本机。
+            crate::packet_ai::ensure_enabled().map_err(|e| e.to_string())?;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(25)
+                .clamp(1, 50) as usize;
+            let get = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string).filter(|s| !s.trim().is_empty());
+            // 与抓包台搜索框同一套语法（status:>=400 domain:x.com type:json …），
+            // 单独传的 method/status/type 覆盖语法里的同名项。
+            let mut q = crate::packet_store::parse_console_query(get("q").as_deref().unwrap_or(""), Some(limit));
+            if let Some(m) = get("method") {
+                q.method = Some(m);
+            }
+            if let Some(st) = get("status") {
+                q.status = Some(st);
+            }
+            if let Some(t) = get("type") {
+                q.mime = Some(t);
+            }
+            let listed = crate::packet_capture::list_query(id, &q);
+            let rows: Vec<Value> = listed
+                .get("records")
+                .and_then(|r| r.as_array())
+                .map(|arr| arr.iter().map(crate::packet_ai::brief).collect())
+                .unwrap_or_default();
+            let total = listed
+                .get("total")
+                .and_then(|t| t.as_u64())
+                .or_else(|| listed.get("count").and_then(|t| t.as_u64()));
             Ok(json!({
                 "profile_id": id,
-                "bytes": bytes.len(),
-                "jpeg_base64_len": data.len(),
-                "path": path.display().to_string(),
+                "returned": rows.len(),
+                "total_matching": total,
+                "records": rows,
+                "hint": "用 packet_detail 看某一条的头/体，用 packet_analyze 让 AI 解释某一条。",
             }))
+        }
+        "packet_detail" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            let pid = args.get("packet_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() || pid.is_empty() {
+                return Err("profile_id and packet_id are required".into());
+            }
+            crate::packet_ai::ensure_enabled().map_err(|e| e.to_string())?;
+            // 脱敏 + 截断走与 AI 分析完全相同的路径（见 packet_ai::masked_records）。
+            let rec = crate::packet_ai::masked_records(id, &[pid.to_string()], 1)
+                .map_err(|e| e.to_string())?;
+            rec.into_iter().next().ok_or_else(|| "packet not found".to_string())
+        }
+        "packet_analyze" => {
+            let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
+            if id.is_empty() {
+                return Err("profile_id is required".into());
+            }
+            let ids: Vec<String> = args
+                .get("packet_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            if ids.is_empty() {
+                return Err("packet_ids must be a non-empty array of packet ids".into());
+            }
+            let question = args
+                .get("question")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|q| !q.trim().is_empty());
+            crate::packet_ai::analyze(id, &crate::packet_ai::AnalyzeInput { packet_ids: ids, question })
+                .await
+                .map_err(|e| e.to_string())
         }
         "diagnose_startup" => {
             let id = args.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default();
@@ -2755,14 +2954,11 @@ async fn compress_history(messages: &mut Value, up: &Upstream, client: &reqwest:
     if arr.len() <= MAX_FULL_MESSAGES {
         return;
     }
+    // 内容块感知：字符串按字数，图片按固定折算（base64 长度算进来会让任何
+    // 一张图都立刻触发压缩，而视觉 token 与分辨率相关，和 base64 不成比例）。
     let total: usize = arr
         .iter()
-        .map(|m| {
-            m.get("content")
-                .and_then(|c| c.as_str())
-                .map(|c| c.chars().count())
-                .unwrap_or(0)
-        })
+        .map(|m| m.get("content").map(agent_media::content_char_cost).unwrap_or(0))
         .sum();
     if total <= COMPRESS_CHAR_THRESHOLD && arr.len() <= MAX_FULL_MESSAGES * 2 {
         return;
@@ -2811,14 +3007,29 @@ async fn summarize_older(older: &[Value], up: &Upstream, client: &reqwest::Clien
         "content": "You are a conversation memory compressor for a fingerprint-browser app. Summarize the conversation below into a compact factual digest. Keep concrete identifiers and facts (profile ids/names, proxy ids, account names, statuses, error messages, numbers, user preferences); drop chit-chat. Output only the summary text, under 200 words."
     }));
     // Feed the tail of the older slice (most relevant) within a sane budget.
+    // 只喂"文本视图"：图片换成占位文本，否则 base64 会直接烧穿摘要预算。
+    // tool 消息也降级成 user 文本 —— 单独一条 role:"tool" 没有配对的
+    // assistant.tool_calls，严格的上游会直接 400。
     for m in older.iter().rev().take(40).rev() {
-        msgs.push(m.clone());
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        let text = m
+            .get("content")
+            .map(agent_media::text_only_view)
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            continue;
+        }
+        if role == "tool" {
+            msgs.push(json!({ "role": "user", "content": format!("[工具结果] {text}") }));
+        } else if role != "system" {
+            msgs.push(json!({ "role": role, "content": text }));
+        }
     }
+    // 同上：temperature / max_tokens 在推理类模型上会被拒（改用
+    // max_completion_tokens），而这里失败只会静默回退到本地摘要 —— 干脆都不带。
     let body = json!({
         "model": up.model,
         "messages": msgs,
-        "temperature": 0.2,
-        "max_tokens": 600,
     });
     let url = format!("{}/chat/completions", up.base_url.trim_end_matches('/'));
     let resp = client
@@ -2832,11 +3043,7 @@ async fn summarize_older(older: &[Value], up: &Upstream, client: &reqwest::Clien
         return None;
     }
     let v: Value = resp.json().await.ok()?;
-    let text = v
-        .pointer("/choices/0/message/content")
-        .and_then(|c| c.as_str())?
-        .trim()
-        .to_string();
+    let text = v.pointer("/choices/0/message").map(assistant_text)?.trim().to_string();
     if text.is_empty() { None } else { Some(text) }
 }
 
@@ -2847,7 +3054,11 @@ fn heuristic_digest(older: &[Value]) -> String {
     let mut shown = 0usize;
     for m in older.iter().rev().take(12).rev() {
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("?");
-        let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+        let view = m
+            .get("content")
+            .map(agent_media::text_only_view)
+            .unwrap_or_default();
+        let content = view.as_str();
         let clipped: String = if content.chars().count() > 400 {
             content.chars().take(400).collect::<String>() + "…"
         } else {
@@ -3080,6 +3291,28 @@ struct ToolCallAcc {
     arguments: String,
 }
 
+/// 从一条 assistant 消息里取文本。兼容两种上游形态：
+///   - content 是字符串（标准）；
+///   - content 是内容块数组（部分中转/推理模型会把 reasoning 与 text 拆成块，
+///     这时 `as_str()` 取不到东西，会被误判成"上游返回空内容"）。
+fn assistant_text(msg: &Value) -> String {
+    match msg.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| {
+                if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    p.get("text").and_then(|t| t.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
 fn first_choice(resp: &Value) -> Result<&Value, String> {
     resp.pointer("/choices/0/message")
         .ok_or_else(|| format!("upstream response has no choices/0/message: {}", cap(resp.to_string())))
@@ -3146,6 +3379,8 @@ pub async fn chat_completions(
     }
 
     let mut messages_value = json!(messages);
+    // 入站清洗：未知内容块 / 超大图片在这里降级，别等上游 400。
+    agent_media::sanitize_messages(&mut messages_value);
 
     // Long history -> layered compression before the tool loop.
     compress_history(&mut messages_value, &up, &client).await;
@@ -3167,6 +3402,19 @@ struct AgentTurn {
 /// Run the server-side tool loop until the model answers without tool calls
 /// or the round cap is hit. Tool results are appended to `messages` so the
 /// history can be reused.
+/// 图片回灌：tool 消息只能是字符串，图片作为一条 user 消息附上。
+fn push_image_turn(messages: &mut Value, note: &str, data_url: &str) {
+    if let Some(arr) = messages.as_array_mut() {
+        arr.push(json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": note },
+                { "type": "image_url", "image_url": { "url": data_url } },
+            ],
+        }));
+    }
+}
+
 async fn run_tool_loop<F>(
     messages: &mut Value,
     up: &Upstream,
@@ -3177,8 +3425,15 @@ where
     F: FnMut(&Value),
 {
     for _round in 0..MAX_TOOL_ROUNDS {
-        let resp = call_upstream(up, messages, client).await?;
-        let msg = first_choice(&resp)?.clone();
+        let mut round_images: Vec<(String, String)> = Vec::new();
+        let resp = match call_upstream(up, messages, client).await {
+            Ok(v) => v,
+            Err(e) => return Err(agent_media::media_error_hint(messages, &e)),
+        };
+        let msg = match first_choice(&resp) {
+            Ok(m) => m.clone(),
+            Err(e) => return Err(agent_media::media_error_hint(messages, &e)),
+        };
         let tool_calls = msg.get("tool_calls").and_then(|t| t.as_array()).cloned();
 
         let Some(calls) = tool_calls else {
@@ -3215,11 +3470,19 @@ where
                 Ok(v) => v.to_string(),
                 Err(e) => json!({ "error": e }).to_string(),
             };
+            let (text, image) = agent_media::tool_result_parts(&result, RESULT_CAP);
             messages.as_array_mut().unwrap().push(json!({
                 "role": "tool",
                 "tool_call_id": tool_id,
-                "content": cap(result),
+                "content": text,
             }));
+            if let Some(img) = image {
+                round_images.push(img);
+            }
+        }
+        // 本轮 tool 消息发完再附图：中间插 user 消息会让严格上游 400。
+        for (note, url) in round_images.drain(..) {
+            push_image_turn(messages, &note, &url);
         }
         on_round(messages);
     }
@@ -3276,6 +3539,8 @@ pub(crate) async fn agent_turn(
         let sys = format!("{}{}", system_prompt(&prefs), scope_hint);
         msgs.as_array_mut().unwrap().insert(0, json!({ "role": "system", "content": sys }));
     }
+    // 用户可能带图片/文件进来：先清洗（超限降级、未知块丢弃）。
+    agent_media::sanitize_messages(&mut msgs);
     compress_history(&mut msgs, &up, &client).await;
     let turn = run_tool_loop(&mut msgs, &up, &client, |m| {
         persist_session(session_id.as_deref(), m)
@@ -3323,6 +3588,7 @@ where
         let sys = format!("{}{}", system_prompt(&prefs), scope_hint);
         msgs.as_array_mut().unwrap().insert(0, json!({ "role": "system", "content": sys }));
     }
+    agent_media::sanitize_messages(&mut msgs);
     compress_history(&mut msgs, &up, &client).await;
 
     // Persist the user's request before the first upstream call: while a
@@ -3338,7 +3604,8 @@ where
             tool: None,
             status: Some("round".to_string()),
         });
-        let resp = call_upstream_stream(&up, &msgs, &client, |tok| {
+        let mut round_images: Vec<(String, String)> = Vec::new();
+        let resp = match call_upstream_stream(&up, &msgs, &client, |tok| {
             on_event(StreamEvent {
                 kind: "token",
                 text: tok.to_string(),
@@ -3346,8 +3613,15 @@ where
                 status: None,
             });
         })
-        .await?;
-        let msg = first_choice(&resp)?.clone();
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return Err(agent_media::media_error_hint(&msgs, &e)),
+        };
+        let msg = match first_choice(&resp) {
+            Ok(m) => m.clone(),
+            Err(e) => return Err(agent_media::media_error_hint(&msgs, &e)),
+        };
         let tool_calls = msg.get("tool_calls").and_then(|t| t.as_array()).cloned();
         let Some(calls) = tool_calls else {
             // Final answer — append it so persistence includes the reply.
@@ -3400,11 +3674,18 @@ where
                     json!({ "error": e }).to_string()
                 }
             };
+            let (text, image) = agent_media::tool_result_parts(&result, RESULT_CAP);
             msgs.as_array_mut().unwrap().push(json!({
                 "role": "tool",
                 "tool_call_id": tool_id,
-                "content": cap(result),
+                "content": text,
             }));
+            if let Some(img) = image {
+                round_images.push(img);
+            }
+        }
+        for (note, url) in round_images.drain(..) {
+            push_image_turn(&mut msgs, &note, &url);
         }
         persist_session(session_id.as_deref(), &msgs);
     }
@@ -3438,7 +3719,12 @@ fn persist_session(session_id: Option<&str>, msgs: &Value) {
         .into_iter()
         .filter(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
         .collect();
-    let _ = crate::sessions::save_messages(id, &arr);
+    // 图片只活在本次对话里：base64 落盘会让会话文件膨胀，而且每次请求都要
+    // 重发一遍（历史和 token 都白烧）。落盘时换成占位文本。
+    let stored = agent_media::strip_images_for_storage(&Value::Array(arr));
+    if let Some(list) = stored.as_array() {
+        let _ = crate::sessions::save_messages(id, list);
+    }
 }
 
 /// Gateway status for the in-app chat UI: whether an upstream is configured
@@ -3572,9 +3858,10 @@ pub async fn simple_completion(system: &str, user: &str) -> Result<String, Strin
         return Err("AI 网关 base URL 未配置".to_string());
     }
     let url = format!("{}/chat/completions", gw.base_url.trim_end_matches('/'));
+    // 不下发 temperature：推理类模型（o 系 / GPT-5 系等）只接受默认值，
+    // 带上就 400；这条路径只需要一个稳定的 JSON 回答，没必要调温度。
     let body = json!({
         "model": gw.model,
-        "temperature": 0.2,
         "messages": [
             { "role": "system", "content": system },
             { "role": "user", "content": user },
@@ -3596,15 +3883,14 @@ pub async fn simple_completion(system: &str, user: &str) -> Result<String, Strin
     let v: Value =
         serde_json::from_str(&text).map_err(|e| format!("upstream returned invalid JSON: {e}"))?;
     let content = v
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string();
+        .pointer("/choices/0/message")
+        .map(assistant_text)
+        .unwrap_or_default();
     if content.trim().is_empty() {
-        return Err("upstream returned an empty completion".to_string());
+        return Err(format!(
+            "upstream returned an empty completion: {}",
+            cap(v.to_string())
+        ));
     }
     Ok(content)
 }

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, Checkbox } from "@proxyshard/shardx-ui-kit";
 import { invoke } from "@tauri-apps/api/core";
-import { Topbar } from "../../shared/ui/Topbar";
+import { Topbar, PageHead, Panel, CardHead } from "../../shared/ui";
 import { useT } from "../../shared/i18n";
 import { PlayIcon, PauseIcon, StopIcon, SyncIcon, NavBrowsersIcon } from "../../shared/icons";
 import { useProfile } from "../../entities/profile";
@@ -27,27 +27,31 @@ function GroupCard({ group, onChanged }: { group: SyncStatus; onChanged: () => v
     onChanged();
   };
   return (
-    <div className="mb-3.5 rounded-lg bg-bg-white-0 p-[18px] shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
-      <div className="mb-2.5 flex items-center gap-2.5">
-        <SyncIcon className="size-4 shrink-0 text-primary-base" />
-        <div className="flex-1 truncate text-label-sm text-text-strong-950">
-          {group.group}
-          <span className="ml-2 text-paragraph-xs text-text-soft-400">
-            {t("{n} in sync", { n: group.members.length })}
+    <Panel className="mb-3.5">
+      <CardHead
+        title={
+          <span className="flex items-center gap-2.5">
+            <SyncIcon className="size-4 shrink-0 text-primary-base" />
+            {group.group}
           </span>
-        </div>
-        <Button variant="neutral" mode="stroke" size="xsmall" disabled={busy}
-                leftIcon={group.paused ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
-                onClick={() => run(() => syncSetPaused(group.group, !group.paused))}>
-          {group.paused ? t("Resume") : t("Hold")}
-        </Button>
-        <Button variant="error" mode="stroke" size="xsmall" disabled={busy}
-                leftIcon={<StopIcon className="size-3.5" />}
-                onClick={() => run(() => syncStop(group.group))}>
-          {t("Stop all")}
-        </Button>
-      </div>
-      <div className="mb-2.5 flex gap-1.5">
+        }
+        hint={t("{n} in sync", { n: group.members.length })}
+        actions={
+          <>
+            <Button variant="neutral" mode="stroke" size="xsmall" disabled={busy}
+                    leftIcon={group.paused ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
+                    onClick={() => run(() => syncSetPaused(group.group, !group.paused))}>
+              {group.paused ? t("Resume") : t("Hold")}
+            </Button>
+            <Button variant="error" mode="stroke" size="xsmall" disabled={busy}
+                    leftIcon={<StopIcon className="size-3.5" />}
+                    onClick={() => run(() => syncStop(group.group))}>
+              {t("Stop all")}
+            </Button>
+          </>
+        }
+      />
+      <div className="mb-2.5 flex gap-1.5 px-4 pt-3">
         {(["row", "grid", "cascade"] as SyncLayout[]).map((l) => (
           <button key={l} type="button" disabled={busy || group.members.length === 0}
                   onClick={() => run(() => syncArrange(group.group, l))}
@@ -70,7 +74,7 @@ function GroupCard({ group, onChanged }: { group: SyncStatus; onChanged: () => v
           {t("Sync tabs")}: {tabsOn ? t("on") : t("off")}
         </button>
       </div>
-      <div className="flex flex-wrap gap-1">
+      <div className="flex flex-wrap gap-1 px-4 pb-4">
         {group.members.map((m) => (
           <button key={m.profile} type="button" disabled={busy}
                   onClick={() => run(() => syncSetExcluded(group.group, m.profile, !m.excluded))}
@@ -86,7 +90,7 @@ function GroupCard({ group, onChanged }: { group: SyncStatus; onChanged: () => v
           </button>
         ))}
       </div>
-    </div>
+    </Panel>
   );
 }
 
@@ -146,19 +150,19 @@ export function SyncPage() {
   return (
     <section className="flex flex-col">
       <Topbar crumbs={["Workspace", "Window sync"]} />
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <div className="flex min-w-0 flex-1 flex-col gap-3.5">
-          <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Window sync")}</h1>
-        </div>
-        <Button variant="primary" mode="filled" size="small"
-                leftIcon={<SyncIcon className="size-4" />}
-                disabled={busy || picked.size < 2}
-                onClick={startSync}>
-          {picked.size >= 2
-            ? t("Launch synced ({n})", { n: picked.size })
-            : t("Launch synced")}
-        </Button>
-      </div>
+      <PageHead
+        title={t("Window sync")}
+        actions={
+          <Button variant="primary" mode="filled" size="small"
+                  leftIcon={<SyncIcon className="size-4" />}
+                  disabled={busy || picked.size < 2}
+                  onClick={startSync}>
+            {picked.size >= 2
+              ? t("Launch synced ({n})", { n: picked.size })
+              : t("Launch synced")}
+          </Button>
+        }
+      />
 
       {groups.map((g) => (
         <GroupCard key={g.group} group={g} onChanged={() => syncGroups().then(setGroups).catch(() => {})} />
@@ -168,7 +172,7 @@ export function SyncPage() {
         {t("Pick at least two windows, then launch synced — they mirror mouse and keyboard, and can be laid out row / grid / cascade.")}
       </p>
 
-      <div className="overflow-hidden rounded-lg bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+      <Panel>
         <div className="sync-cols border-b border-stroke-soft-200 bg-bg-weak-50 text-subheading-2xs text-text-soft-400">
           <div>
             <Checkbox
@@ -230,7 +234,7 @@ export function SyncPage() {
             {t("No profiles yet — create one on the Browsers page first.")}
           </div>
         )}
-      </div>
+      </Panel>
     </section>
   );
 }

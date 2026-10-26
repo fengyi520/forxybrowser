@@ -81,7 +81,10 @@ export function PacketStatsDrawer({
             <span className="text-text-soft-400"> / 网络失败 {totals.errors}</span>
           </span>
           <span>
-            总大小 <b className="font-medium tabular-nums text-text-strong-950">{fmtBytes(totals.bytes)}</b>
+            真实流量 <b className="font-medium tabular-nums text-text-strong-950">{fmtBytes(totals.net_bytes ?? totals.bytes)}</b>
+          </span>
+          <span>
+            缓存命中 <b className="font-medium tabular-nums text-success-base">{fmtBytes(totals.cache_bytes ?? 0)}</b>
           </span>
           <span>
             平均 <b className="font-medium tabular-nums text-text-strong-950">{fmtMs(totals.avg_ms)}</b>

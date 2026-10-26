@@ -5,6 +5,7 @@ import { Topbar } from "../../shared/ui/Topbar";
 import Badge from "../../shared/ui/Badge";
 import { LockedIcon, StarOutlineIcon, ChevronDownIcon } from "../../shared/icons";
 import { withUtm } from "../../shared/lib/utils";
+import { useT } from "../../shared/i18n";
 import data from "./patchlog.json";
 
 /** The log is data, in patchlog.json; this module only draws it. */
@@ -184,6 +185,7 @@ function ReleasePicker({
 }
 
 function LockNotice() {
+  const t = useT();
   return (
     <div className="mt-2.5 flex flex-col gap-2 rounded-lg bg-warning-alpha-16 p-3 ring-1 ring-inset ring-warning-base/30">
       <div className="flex items-center gap-2 text-label-xs text-text-strong-950">
@@ -191,7 +193,9 @@ function LockNotice() {
           <LockedIcon className="size-[15px]" />
         </span>
         <span>
-          Ships at {data.starsRequired.toLocaleString("en-US")} stars on the repository
+          {t("Ships at {n} stars on the repository", {
+            n: data.starsRequired.toLocaleString("en-US"),
+          })}
         </span>
       </div>
       <p className="m-0 text-paragraph-xs text-text-sub-600">
@@ -250,6 +254,7 @@ function EntryCard({ entry }: { entry: Entry }): ReactNode {
 }
 
 export function PatchLogPage() {
+  const t = useT();
   const [release, setRelease] = useState<Release>(LATEST);
 
   return (
@@ -261,11 +266,15 @@ export function PatchLogPage() {
         <ReleasePicker value={release} onChange={setRelease} />
       </div>
 
+      {/* Translated piecewise: the two <strong> labels sit mid-sentence, and a
+          single key cannot span an element boundary. Chinese keeps the same
+          order, so the split reads correctly in both languages. */}
       <p className="m-0 mb-3.5 max-w-[70ch] text-paragraph-xs text-text-soft-400">
-        What changed, and why. <strong>Browser</strong> entries live in the patched core
-        itself — a page cannot tell them from what a stock Chromium does.{" "}
-        <strong>Launcher</strong> entries are this app: what a profile is made of, and
-        what it starts with.
+        {t("What changed, and why.")}{" "}
+        <strong>{t("Browser")}</strong>{" "}
+        {t("entries live in the patched core itself — a page cannot tell them from what a stock Chromium does.")}{" "}
+        <strong>{t("Launcher")}</strong>{" "}
+        {t("entries are this app: what a profile is made of, and what it starts with.")}
       </p>
 
       <div className="mb-3 flex items-center gap-2.5">

@@ -20,6 +20,16 @@ import { replayImportFromPacket } from "../../entities/replays";
 import { connectPacketStream, STREAM_KEEP, type PacketStreamStatus } from "../../entities/packets/model/stream";
 import type { PacketCaptureStatus, PacketQuery, PacketRecord, PacketSummary } from "../../entities/packets";
 import { mergeOlder } from "../../entities/packets/model/merge";
+import {
+  trafficStatsClear,
+  trafficStatsStart,
+  trafficStatsStartAll,
+  trafficStatsStatus,
+  trafficStatsStop,
+  trafficStatsStopAll,
+  trafficStatsTargets,
+  type TrafficStatsSnapshot,
+} from "../../entities/traffic-stats";
 import { PacketList } from "./PacketList";
 import { PacketDetailPanel, type DetailTab } from "./PacketDetailPanel";
 import { PacketAiPanel } from "./PacketAiPanel";
@@ -29,6 +39,7 @@ import { PacketBreakpointsScreen } from "./PacketBreakpointsScreen";
 import { PacketExportScreen } from "./PacketExportScreen";
 import { PacketGroupedList, PacketTimeline } from "./PacketViews";
 import { PacketStatsDrawer } from "./PacketStatsDrawer";
+import { TrafficStatsDrawer } from "./TrafficStatsDrawer";
 import {
   CaptureEmptyState,
   FilterBar,
@@ -77,8 +88,8 @@ const AGG_INTERVAL_MS = 5000;
 // 按「采不采、看哪些」两层拆开，两个数字口径（全量 / 本页）也各自标明。
 
 /// `embedded` renders the console as the whole content of a floating window:
-/// no page heading (the OS window title already says what it is) and the detail
-/// pane docks below the list instead of beside it.
+/// no page heading (the OS window title already says what it is). The detail
+/// pane docks to the right of the list, same as the main window.
 export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {}) {
   const [profiles, setProfiles] = useState<{ label: string; value: string }[]>([]);
   const [profileId, setProfileId] = useState("");
@@ -121,6 +132,10 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   const [aggBusy, setAggBusy] = useState(false);
   const [aggError, setAggError] = useState("");
   const [statsOpen, setStatsOpen] = useState(false);
+  const [trafficStats, setTrafficStats] = useState<TrafficStatsSnapshot | null>(null);
+  const [trafficStatsOpen, setTrafficStatsOpen] = useState(false);
+  const [trafficStatsBusy, setTrafficStatsBusy] = useState(false);
+  const [trafficStatsError, setTrafficStatsError] = useState("");
 
   /// 被断点拦下的请求数。常驻轮询：断点拦住的是**页面本身**的请求，页面会一直
   /// 转圈，用户必须马上知道 —— 旧版要先点开弹窗才看得见。
@@ -130,7 +145,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   const timerRef = useRef<number | null>(null);
 
   /// 详情面板宽度。左边界 280 是「URL 不被折成三行」的下限，右边界 720 是
-  /// 「列表还看得见」的上限；双击分隔条复位。浮窗里详情是横向铺满的，不参与。
+  /// 「列表还看得见」的上限；双击分隔条复位。主窗口和浮动窗口共用这套宽度。
   const [detailWidth, setDetailWidth] = useState(360);
   const dragRef = useRef<{ startX: number; startW: number } | null>(null);
 
@@ -170,6 +185,36 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     } catch (e) {
       setError(String(e));
       return null;
+    }
+  }, []);
+
+  const refreshTrafficStats = useCallback(async (pid: string) => {
+    try {
+      const s = await trafficStatsStatus(pid);
+      setTrafficStats(s);
+      setTrafficStatsError("");
+      return s;
+    } catch (e) {
+      setTrafficStatsError(String(e));
+      return null;
+    }
+  }, []);
+
+  const refreshTrafficTargets = useCallback(async () => {
+    try {
+      const targets = await trafficStatsTargets();
+      setProfiles((current) => {
+        const known = new Set(current.map((profile) => profile.value));
+        const next = [...current];
+        for (const id of targets) {
+          if (known.has(id)) continue;
+          known.add(id);
+          next.push({ label: `运行/统计 ${id.slice(0, 8)}`, value: id });
+        }
+        return next;
+      });
+    } catch {
+      // The traffic observer is optional; regular profile selection remains available.
     }
   }, []);
 
@@ -262,18 +307,50 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
         const targets = await packetTargets();
         for (const id of targets) {
           if (known.has(id)) continue;
+          known.add(id);
           opts.push({ label: `API/临时 ${id.slice(0, 8)}`, value: id });
         }
       } catch {
         // capture targets unavailable — the plain profiles list still works
       }
+      try {
+        const trafficTargets = await trafficStatsTargets();
+        for (const id of trafficTargets) {
+          if (known.has(id)) continue;
+          known.add(id);
+          opts.push({ label: `运行/统计 ${id.slice(0, 8)}`, value: id });
+        }
+      } catch {
+        // The traffic observer is optional; regular profile selection remains available.
+      }
       setProfiles(opts);
       if (opts.length > 0) {
         setProfileId(opts[0].value);
         void refreshStatus(opts[0].value);
+        void refreshTrafficStats(opts[0].value);
       }
     })();
-  }, [refreshStatus]);
+  }, [refreshStatus, refreshTrafficStats]);
+
+  useEffect(() => {
+    if (!profileId) {
+      setTrafficStats(null);
+      return;
+    }
+    void refreshTrafficStats(profileId);
+  }, [profileId, refreshTrafficStats]);
+
+  useEffect(() => {
+    if (!trafficStatsOpen || !profileId) return;
+    void refreshTrafficStats(profileId);
+    const timer = window.setInterval(() => void refreshTrafficStats(profileId), 1200);
+    void refreshTrafficTargets();
+    const targetsTimer = window.setInterval(() => void refreshTrafficTargets(), 3000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(targetsTimer);
+    };
+  }, [trafficStatsOpen, profileId, refreshTrafficStats, refreshTrafficTargets]);
 
   // 环境变化：列表 + 全量聚合都重新取一次。
   useEffect(() => {
@@ -451,6 +528,65 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     }
   };
 
+  const runTrafficAction = async (action: () => Promise<TrafficStatsSnapshot>) => {
+    if (!profileId) return;
+    setTrafficStatsBusy(true);
+    try {
+      setTrafficStats(await action());
+      setTrafficStatsError("");
+    } catch (e) {
+      setTrafficStatsError(String(e));
+    } finally {
+      setTrafficStatsBusy(false);
+    }
+  };
+
+  const startTrafficStatsForCurrent = () =>
+    void runTrafficAction(() => trafficStatsStart(profileId));
+  const stopTrafficStatsForCurrent = () =>
+    void runTrafficAction(() => trafficStatsStop(profileId));
+
+  const startTrafficStatsForAll = async () => {
+    setTrafficStatsBusy(true);
+    try {
+      const result = await trafficStatsStartAll();
+      const current = profileId ? await trafficStatsStatus(profileId) : null;
+      if (current) setTrafficStats(current);
+      await refreshTrafficTargets();
+      if (result.errors.length > 0) {
+        setTrafficStatsError(`部分环境未能启动：${result.errors.join("；")}`);
+      } else {
+        setTrafficStatsError("");
+        toast.ok(
+          result.started.length > 0
+            ? `已开始统计 ${result.started.length} 个运行环境；之后新启动的环境也会自动加入。`
+            : "已开启全局模式；新启动的环境会自动加入。",
+        );
+      }
+    } catch (e) {
+      setTrafficStatsError(String(e));
+    } finally {
+      setTrafficStatsBusy(false);
+    }
+  };
+
+  const stopTrafficStatsForAll = async () => {
+    setTrafficStatsBusy(true);
+    try {
+      await trafficStatsStopAll();
+      if (profileId) await refreshTrafficStats(profileId);
+      setTrafficStatsError("");
+      toast.ok("已停止全部环境统计；本次运行不再自动跟随新窗口，已记下的数据保留。");
+    } catch (e) {
+      setTrafficStatsError(String(e));
+    } finally {
+      setTrafficStatsBusy(false);
+    }
+  };
+
+  const clearTrafficStatsForCurrent = () =>
+    void runTrafficAction(() => trafficStatsClear(profileId));
+
   const openDetail = useCallback(
     async (id: string) => {
       if (!profileId) return;
@@ -603,7 +739,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   // 照常运行（采集流不断），只是这一屏不渲染。
   if (screen === "breakpoints" && profileId) {
     return (
-      <div className={embedded ? "flex min-h-0 flex-col gap-2.5 p-3" : undefined}>
+      <div className={embedded ? "flex h-full min-h-0 flex-col gap-2.5 overflow-hidden p-3" : undefined}>
         <PacketBreakpointsScreen
           profileId={profileId}
           onClose={() => {
@@ -619,7 +755,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
 
   if (screen === "export" && profileId) {
     return (
-      <div className={embedded ? "flex min-h-0 flex-col gap-2.5 p-3" : undefined}>
+      <div className={embedded ? "flex h-full min-h-0 flex-col gap-2.5 overflow-hidden p-3" : undefined}>
         <PacketExportScreen
           profileId={profileId}
           totals={agg?.totals ?? null}
@@ -634,7 +770,16 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   }
 
   return (
-    <div className={embedded ? "flex min-h-0 flex-col gap-2.5 p-3" : undefined}>
+    // embedded = 浮动窗口的整个内容：必须自己撑满窗口高度（h-full + min-h-0），
+    // 否则 flex-1 的列表拿不到确定高度，整窗跟着内容长高、由外层滚动 —— 用户看到
+    // 的是「表头/工具栏也一起滚」，而不是只有表格区滚。
+    <div
+      className={
+        embedded
+          ? "flex h-full min-h-0 flex-col gap-2.5 overflow-hidden p-3"
+          : "flex min-h-0 flex-1 flex-col gap-3"
+      }
+    >
       {!embedded && (
         <div className="mb-3.5 flex items-end justify-between gap-4">
           <div>
@@ -660,10 +805,19 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
         workerAlive={workerAlive}
         busy={busy}
         onToggleCapture={(next) => void patch({ enabled: next })}
+        trafficStatsEnabled={!!trafficStats?.worker_alive || !!trafficStats?.auto_capture_all}
+        onTrafficStats={() => {
+          setStatsOpen(false);
+          setTrafficStatsOpen((open) => !open);
+          if (profileId) void refreshTrafficStats(profileId);
+        }}
         streamStatus={streamStatus}
         totals={agg?.totals ?? null}
         storeCount={status?.count ?? agg?.totals.count ?? 0}
-        onStats={() => setStatsOpen((v) => !v)}
+        onStats={() => {
+          setTrafficStatsOpen(false);
+          setStatsOpen((v) => !v);
+        }}
         health={health}
         onSettings={() => setShowSettings(true)}
       />
@@ -719,7 +873,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       ) : (
         <>
           {/* ---- list + stats drawer + detail ---- */}
-          <div className={embedded ? "flex min-h-0 flex-1 flex-col gap-3" : "flex min-h-0 flex-1 gap-3"}>
+          <div className="flex min-h-0 flex-1 gap-3">
             <div className="relative flex min-h-0 flex-1 flex-col">
               <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg-white-0 shadow-xs ring-1 ring-inset ring-stroke-soft-200">
                 {filtered.length === 0 && !statsOpen ? (
@@ -789,23 +943,38 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
               </section>
 
               {/* 统计抽屉浮在列表之上：它是一份「全量分布」，不该把列表挤窄。 */}
-              {statsOpen && (
+              {(statsOpen || trafficStatsOpen) && (
                 <div className="absolute inset-y-0 right-0 z-30 flex pl-2">
-                  <PacketStatsDrawer
-                    agg={agg}
-                    by={aggBy}
-                    busy={aggBusy}
-                    error={aggError}
-                    onBy={setAggBy}
-                    onRefresh={() => profileId && void loadAgg(profileId, aggBy)}
-                    onClose={() => setStatsOpen(false)}
-                    onApply={applyBucket}
-                  />
+                  {trafficStatsOpen ? (
+                    <TrafficStatsDrawer
+                      stats={trafficStats}
+                      busy={trafficStatsBusy}
+                      error={trafficStatsError}
+                      onStart={startTrafficStatsForCurrent}
+                      onStop={stopTrafficStatsForCurrent}
+                      onStartAll={() => void startTrafficStatsForAll()}
+                      onStopAll={() => void stopTrafficStatsForAll()}
+                      onClear={clearTrafficStatsForCurrent}
+                      onRefresh={() => profileId && void refreshTrafficStats(profileId)}
+                      onClose={() => setTrafficStatsOpen(false)}
+                    />
+                  ) : (
+                    <PacketStatsDrawer
+                      agg={agg}
+                      by={aggBy}
+                      busy={aggBusy}
+                      error={aggError}
+                      onBy={setAggBy}
+                      onRefresh={() => profileId && void loadAgg(profileId, aggBy)}
+                      onClose={() => setStatsOpen(false)}
+                      onApply={applyBucket}
+                    />
+                  )}
                 </div>
               )}
             </div>
 
-            {showDetail && !statsOpen && !embedded && (
+            {showDetail && !statsOpen && !trafficStatsOpen && (
               <div
                 role="separator"
                 aria-orientation="vertical"
@@ -821,12 +990,10 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
               </div>
             )}
 
-            {showDetail && !statsOpen && (
+            {showDetail && !statsOpen && !trafficStatsOpen && (
               <section
-                style={embedded ? undefined : { width: detailWidth }}
-                className={`flex min-h-0 flex-col overflow-hidden rounded-xl bg-bg-white-0 shadow-xs ring-1 ring-inset ring-stroke-soft-200 ${
-                  embedded ? "h-72 shrink-0" : "shrink-0"
-                }`}
+                style={{ width: detailWidth }}
+                className="flex min-h-0 shrink-0 flex-col overflow-hidden rounded-xl bg-bg-white-0 shadow-xs ring-1 ring-inset ring-stroke-soft-200"
               >
                 <PacketDetailPanel
                   profileId={profileId}

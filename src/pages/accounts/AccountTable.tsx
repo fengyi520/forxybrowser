@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { Button, Checkbox } from "@proxyshard/shardx-ui-kit";
 import Badge from "../../shared/ui/Badge";
+import { Panel } from "../../shared/ui/Panel";
 import { DeleteIcon, EditIcon, RefreshIcon } from "../../shared/icons";
 import { useT } from "../../shared/i18n";
 import { useAccounts, ACCOUNT_STATUSES, type AccountEntry } from "../../entities/account";
@@ -170,7 +171,7 @@ export function AccountTable() {
           ))}
         </div>
       )}
-      <div className="overflow-hidden rounded-12 bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+      <Panel>
         <div className="a-cols w-full border-b border-stroke-soft-200 bg-bg-weak-50 text-subheading-2xs text-text-soft-400">
           <div></div>
           <div>{t("Platform")}</div>
@@ -199,7 +200,7 @@ export function AccountTable() {
             {t("No accounts match the current filters.")}
           </div>
         )}
-      </div>
+      </Panel>
     </div>
   );
 }

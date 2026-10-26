@@ -29,6 +29,25 @@ const LAUNCHER_RELEASE_REPO: &str = "";
 /// Chromium version baked into the current bundle (used for Mac Framework path).
 pub const CHROMIUM_VERSION: &str = "152.0.7977.65";
 
+/// Chromium version of the engine actually installed on this machine.
+///
+/// Everything that advertises a version — the UA strings the extension
+/// importer sends, the `engine_version` telemetry field, the profile migration
+/// target — must go through this rather than the bundle constant. After an
+/// engine upgrade the constant is stale, and using it drags newly-created
+/// profiles back to the version the app was built against.
+pub fn chromium_version() -> String {
+    if let Some(spec) = active_engine_spec() {
+        if let Some(v) = effective_installed_version(&load_manifest(), &spec) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    CHROMIUM_VERSION.to_string()
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ArchiveSpec {
     pub key: String,
@@ -392,17 +411,26 @@ fn installed_version_in(root: &Path) -> Option<String> {
         // feed a bogus version into the update check.
         let looks_like_version =
             |s: &str| s.split('.').count() >= 2 && s.starts_with(|c: char| c.is_ascii_digit());
+        // A previous version's sidecar can still sit next to the new one (the
+        // extractor only overwrites). Take the highest version rather than
+        // whichever entry `read_dir` happens to yield first.
+        let mut best: Option<(Vec<u32>, String)> = None;
         for ent in fs::read_dir(root).ok()?.flatten() {
             let p = ent.path();
             if p.extension().and_then(|s| s.to_str()) == Some("manifest") {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                     if looks_like_version(stem) {
-                        return Some(stem.to_string());
+                        let parts: Vec<u32> =
+                            stem.split('.').filter_map(|x| x.parse().ok()).collect();
+                        let higher = best.as_ref().map(|(b, _)| parts > *b).unwrap_or(true);
+                        if higher {
+                            best = Some((parts, stem.to_string()));
+                        }
                     }
                 }
             }
         }
-        None
+        best.map(|(_, v)| v)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -540,6 +568,53 @@ async fn save_cached_manifest(m: &RemoteManifest) -> Result<()> {
     Ok(())
 }
 
+/// Short-lived cache of CDN HEAD results, keyed by archive key. Opening the
+/// Engines page calls status several times; this keeps it to one probe each.
+static CDN_ETAG_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const CDN_ETAG_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Ask the CDN what ETag it is serving for one archive (HEAD, no body).
+///
+/// This is the fallback update signal when no version manifest is configured:
+/// without it `engine_outdated()` has nothing to compare and the Engines page
+/// permanently reports "up to date" even when the CDN has a newer build.
+async fn probe_cdn_etag(key: &str) -> Option<String> {
+    if let Ok(g) = CDN_ETAG_CACHE.lock() {
+        if let Some((etag, at)) = g.get(key) {
+            if at.elapsed() < CDN_ETAG_TTL {
+                return Some(etag.clone());
+            }
+        }
+    }
+    let url = format!("{PUB_BASE}/{key}");
+    let resp = reqwest::Client::new()
+        .head(&url)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)?
+        .to_str()
+        .ok()?
+        .trim_matches('"')
+        .to_string();
+    if etag.is_empty() {
+        return None;
+    }
+    if let Ok(mut g) = CDN_ETAG_CACHE.lock() {
+        g.insert(key.to_string(), (etag.clone(), std::time::Instant::now()));
+    }
+    Some(etag)
+}
+
 /// Fetch the version manifest: one request yielding every archive's current
 /// etag + the chromium version, so install/status never poll R2/S3 per-archive.
 ///
@@ -549,7 +624,20 @@ async fn save_cached_manifest(m: &RemoteManifest) -> Result<()> {
 /// consulted (built-in engine specs keep everything working).
 async fn fetch_manifest() -> RemoteManifest {
     if MANIFEST_URL.is_empty() {
-        return load_cached_manifest().await;
+        let mut m = load_cached_manifest().await;
+        // No manifest source configured. Probe the public CDN so an engine
+        // update is at least *visible* (ETag flip) instead of the status page
+        // always reading "up to date". The version number still comes off the
+        // extracted engine, so a missing manifest never blocks the upgrade.
+        for spec in builtin_engines() {
+            if m.archives.contains_key(&spec.archive_key) {
+                continue;
+            }
+            if let Some(etag) = probe_cdn_etag(&spec.archive_key).await {
+                m.archives.insert(spec.archive_key, etag);
+            }
+        }
+        return m;
     }
     async fn inner() -> Option<RemoteManifest> {
         let resp = reqwest::Client::new().get(MANIFEST_URL).send().await.ok()?;
@@ -1347,7 +1435,7 @@ fn place_widevine(staging: &Path, engine_dir: &Path, spec: &EngineSpec) -> Resul
         .join("Frameworks")
         .join("ShardX Framework.framework")
         .join("Versions")
-        .join(CHROMIUM_VERSION)
+        .join(chromium_version())
         .join("Libraries")
         .join("WidevineCdm");
     if dst.exists() {
@@ -1592,10 +1680,15 @@ async fn runtime_install_inner(
     // Migrate already-created profiles AND the fingerprint library (incl.
     // user-added) to the new engine descriptor (UA + client_hints incl. grease).
     // Runs only when the version-or-grease signature changed since last time.
+    // Prefer the published manifest, then the version sidecar inside the
+    // freshly extracted engine, then whatever is already installed. Never the
+    // bundle constant on its own: after an upgrade that would migrate every
+    // profile back to the version this build was compiled against.
     let target_ver = remote
         .chromium_version
         .clone()
-        .unwrap_or_else(|| CHROMIUM_VERSION.to_string());
+        .or_else(|| engine_dir(&spec).ok().and_then(|d| installed_version_in(&d)))
+        .unwrap_or_else(chromium_version);
     let sig = format!(
         "{target_ver}|{}|{}|{}",
         remote.grease_brand.as_deref().unwrap_or(""),
@@ -1611,6 +1704,14 @@ async fn runtime_install_inner(
         );
         if n > 0 {
             eprintln!("[runtime] migrated {n} profile/fingerprint file(s) to {sig}");
+        }
+        // The GREASE pair and the TLS ClientHello only move when the manifest
+        // describes them. Saying so beats silently shipping an engine that
+        // claims a new version while its GREASE/TLS still belong to the old one.
+        if remote.grease_brand.is_none() || remote.grease_version.is_none() || remote.tls.is_none() {
+            eprintln!(
+                "[runtime] note: no GREASE/TLS descriptor for {target_ver} — UA + client_hints bumped, GREASE/TLS kept as-is"
+            );
         }
     }
 

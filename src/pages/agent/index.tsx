@@ -1,20 +1,34 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Breadcrumb, Button, Modal, Textarea } from "@proxyshard/shardx-ui-kit";
+import { Breadcrumb, Button, Modal } from "@proxyshard/shardx-ui-kit";
 import { cn } from "@proxyshard/shardx-ui-kit";
 import { Markdown } from "../../shared/ui/Markdown";
 import { useT } from "../../shared/i18n";
+import { useContextMenu } from "../../shared/hooks/useContextMenu";
 import { useNav } from "../../shared/model/navigation";
 import {
   AddIcon,
+  CheckCircleIcon,
   CloseIcon,
   DeleteIcon,
   EditIcon,
   NavAgentIcon,
   PinIconApp,
   PinOffIconApp,
+  SendIcon,
   SparkleIcon,
 } from "../../shared/icons";
 import { pinToolWindow } from "../../shared/lib/toolWindow";
+import { open } from "@tauri-apps/plugin-dialog";
+import { readAgentAttachment } from "../../shared/lib/utils";
+import {
+  MAX_ATTACHMENTS,
+  formatBytes,
+  hasImages,
+  messageImageUrls,
+  messageText,
+  type Attachment,
+} from "../../entities/agent/model/media";
+import { blobToDataUrl, downscaleImageDataUrl } from "../../entities/agent/model/downscale";
 import {
   useAgent,
   agentConfig,
@@ -110,6 +124,11 @@ export function AgentPage({
   const narrow = variant !== "page";
   const isDock = variant === "dock";
   const [input, setInput] = useState("");
+  // 附件（图片/文本文件）：粘贴或选择后先缩放，发送时随消息一起走。
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  /// 点开的图片（放大预览用；Tauri webview 里 window.open 不可靠，走内部浮层）。
+  const [zoom, setZoom] = useState<string | null>(null);
   const [cfg, setCfg] = useState<AgentConfig | null>(null);
   const [renameTarget, setRenameTarget] = useState<AgentSessionMeta | null>(null);
   const [renameName, setRenameName] = useState("");
@@ -130,6 +149,15 @@ export function AgentPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [variant]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  /// 输入框跟着内容长高（1 行起，到 160px 后内部滚动）——单容器样式里
+  /// 不能靠 rows 撑，否则占位文字换行会把容器撑得很高。
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [input]);
 
   useEffect(() => {
     agentConfig().then(setCfg).catch(() => setCfg(null));
@@ -155,11 +183,97 @@ export function AgentPage({
   const activeSessionName =
     sessions.find((s) => s.id === activeSessionId)?.name ?? t("New chat");
 
+  /// 追加附件（图片先缩到视觉模型的有效分辨率，文本按原样内联）。
+  const addAttachments = (next: Attachment[]) => {
+    if (next.length === 0) return;
+    setAttachError(null);
+    setAttachments((prev) => [...prev, ...next].slice(0, MAX_ATTACHMENTS));
+  };
+
+  /// 从磁盘读附件：图片走读 base64 + canvas 缩放，文本直接内联。
+  const addDiskFiles = async (paths: string[]) => {
+    const room = MAX_ATTACHMENTS - attachments.length;
+    if (room <= 0) {
+      setAttachError(t("At most {n} attachments per message.", { n: MAX_ATTACHMENTS }));
+      return;
+    }
+    const picked: Attachment[] = [];
+    for (const path of paths.slice(0, room)) {
+      try {
+        const f = await readAgentAttachment(path);
+        if (f.kind === "image" && f.base64) {
+          const raw = `data:${f.mime};base64,${f.base64}`;
+          const dataUrl = await downscaleImageDataUrl(raw);
+          picked.push({ kind: "image", name: f.name, bytes: f.bytes, dataUrl });
+        } else if (f.kind === "text" && typeof f.text === "string") {
+          picked.push({ kind: "text", name: f.name, bytes: f.bytes, text: f.text });
+        }
+      } catch (e) {
+        setAttachError(e instanceof Error ? e.message : String(e));
+      }
+    }
+    addAttachments(picked);
+  };
+
+  const pickFiles = async () => {
+    try {
+      const picked = await open({
+        multiple: true,
+        directory: false,
+        filters: [
+          {
+            name: t("Images & text"),
+            extensions: [
+              "png", "jpg", "jpeg", "webp", "gif", "bmp", "avif",
+              "txt", "md", "json", "csv", "log", "yaml", "yml", "toml",
+            ],
+          },
+          { name: t("All files"), extensions: ["*"] },
+        ],
+      });
+      const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+      await addDiskFiles(paths);
+    } catch (e) {
+      setAttachError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  /// 剪贴板里的图片（截图后 Ctrl+V）。
+  const onPaste = (e: React.ClipboardEvent) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const images = items.filter((i) => i.kind === "file" && i.type.startsWith("image/"));
+    if (images.length === 0) return;
+    e.preventDefault();
+    void (async () => {
+      const picked: Attachment[] = [];
+      for (const item of images.slice(0, MAX_ATTACHMENTS)) {
+        const file = item.getAsFile();
+        if (!file) continue;
+        try {
+          const raw = await blobToDataUrl(file);
+          const dataUrl = await downscaleImageDataUrl(raw);
+          picked.push({
+            kind: "image",
+            name: file.name || `clipboard-${Date.now()}.png`,
+            bytes: file.size,
+            dataUrl,
+          });
+        } catch (err) {
+          setAttachError(err instanceof Error ? err.message : String(err));
+        }
+      }
+      addAttachments(picked);
+    })();
+  };
+
   const submit = () => {
     const text = input.trim();
-    if (!text || busy) return;
+    if ((!text && attachments.length === 0) || busy) return;
+    const sending = attachments;
     setInput("");
-    void send(text);
+    setAttachments([]);
+    setAttachError(null);
+    void send(text, { attachments: sending });
   };
 
   const needsSetup = cfg !== null && (!cfg.configured || !cfg.enabled);
@@ -364,61 +478,150 @@ export function AgentPage({
             </div>
           ) : (
             <div className="flex flex-col gap-3 py-2">
-              {messages.map((m, i) => (
-                <div key={i} className={cn("flex", m.role === "user" ? "justify-end" : "justify-start")}>
+              {messages.map((m, i) => {
+                const text = messageText(m.content);
+                const images = messageImageUrls(m.content);
+                return (
+                  <div key={i} className={cn("flex", m.role === "user" ? "justify-end" : "justify-start")}>
                     {m.role === "user" ? (
-                      <div className="min-w-0 max-w-[80%] [overflow-wrap:anywhere] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-primary-base px-4 py-2.5 text-paragraph-sm leading-relaxed text-white">
-                        {m.content}
+                      <div className="flex min-w-0 max-w-[78%] flex-col items-end gap-1.5">
+                        {images.length > 0 && (
+                          <div className="flex flex-wrap justify-end gap-1.5">
+                            {images.map((url, j) => (
+                              <img
+                                key={j}
+                                src={url}
+                                alt={t("Attached image")}
+                                className="max-h-40 max-w-[220px] cursor-zoom-in rounded-lg ring-1 ring-inset ring-stroke-soft-200"
+                                onClick={() => setZoom(url)}
+                              />
+                            ))}
+                          </div>
+                        )}
+                        {text ? (
+                          <div className="min-w-0 [overflow-wrap:anywhere] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-primary-base px-4 py-2.5 text-paragraph-sm leading-relaxed text-white">
+                            {text}
+                          </div>
+                        ) : null}
                       </div>
                     ) : (
-                      <div className="min-w-0 max-w-[80%] [overflow-wrap:anywhere] rounded-2xl rounded-bl-sm border border-stroke-soft-200 bg-bg-white-0 px-4 py-2.5 text-paragraph-sm leading-relaxed text-text-strong-950">
-                        {m.content ? <Markdown>{m.content}</Markdown> : null}
+                      <div className="min-w-0 max-w-[78%] [overflow-wrap:anywhere] rounded-2xl rounded-bl-sm border border-stroke-soft-200 bg-bg-white-0 px-4 py-2.5 text-paragraph-sm leading-relaxed text-text-strong-950">
+                        {text ? <Markdown>{text}</Markdown> : null}
                       </div>
                     )}
-                </div>
-              ))}
-              {busy && messages[messages.length - 1]?.role === "assistant" && messages[messages.length - 1]?.content === "" && (
-                <div className="flex justify-start">
-                  <div className="flex items-center gap-1.5 rounded-2xl rounded-bl-sm border border-stroke-soft-200 bg-bg-white-0 px-4 py-3">
-                    <span className="size-1.5 animate-pulse rounded-full bg-text-soft-400" />
-                    <span className="size-1.5 animate-pulse rounded-full bg-text-soft-400 [animation-delay:150ms]" />
-                    <span className="size-1.5 animate-pulse rounded-full bg-text-soft-400 [animation-delay:300ms]" />
-                    <span className="ml-1 text-label-xs text-text-soft-400">
-                      {progress ? progressLabel(t, progress) : t("Thinking…")}
-                    </span>
                   </div>
+                );
+              })}
+              {busy && messages[messages.length - 1]?.role === "assistant" && messageText(messages[messages.length - 1]?.content) === "" && !hasImages(messages[messages.length - 1]?.content) && (
+                <div className="flex justify-start">
+                  <ToolCard progress={progress} t={t} />
                 </div>
               )}
             </div>
           )}
         </div>
 
-        <div className="flex items-end gap-2 border-t border-stroke-soft-200 pt-3">
-          <Textarea
-            rows={2}
-            wrapperClassName="flex-1"
-            placeholder={t("Ask about running windows, profiles, proxies or cookies…")}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                submit();
-              }
-            }}
-          />
-          <Button
-            variant="primary"
-            size="medium"
-            leftIcon={<SparkleIcon className="size-4" />}
-            isLoading={busy}
-            disabled={!input.trim() || busy}
-            onClick={submit}
-          >
-            {busy ? t("Thinking…") : t("Send")}
-          </Button>
+        <div
+          className="flex flex-col gap-2 border-t border-stroke-soft-200 pt-3"
+          onPaste={onPaste}
+        >
+          {attachError && (
+            <p className="m-0 text-paragraph-xs text-error-base">{attachError}</p>
+          )}
+          {/* 单个圆角容器：附件预览 + 无边框输入 + 底部工具栏（对齐 ChatGPT
+              式组装器：占位文字在上，操作全在容器内部）。 */}
+          <div className="rounded-[26px] bg-bg-white-0 px-3 pb-2 pt-3 ring-1 ring-inset ring-stroke-soft-200 transition-shadow focus-within:ring-2 focus-within:ring-primary-base focus-within:shadow-[var(--ring-primary-focus)]">
+            {attachments.length > 0 && (
+              <div className="mb-2 flex flex-wrap gap-2">
+                {attachments.map((a, i) => (
+                  <div key={`${a.name}-${i}`} className="relative">
+                    {a.kind === "image" && a.dataUrl ? (
+                      <img
+                        src={a.dataUrl}
+                        alt={a.name}
+                        className="size-16 rounded-xl object-cover ring-1 ring-inset ring-stroke-soft-200"
+                      />
+                    ) : (
+                      <div className="flex h-16 w-[168px] flex-col justify-center gap-0.5 rounded-xl bg-bg-weak-50 px-2 ring-1 ring-inset ring-stroke-soft-200">
+                        <span className="truncate text-[11px] text-text-sub-600">{a.name}</span>
+                        <span className="text-[10px] text-text-soft-400">{formatBytes(a.bytes)}</span>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      title={t("Remove")}
+                      onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== i))}
+                      className="absolute -right-1.5 -top-1.5 grid size-5 cursor-pointer place-items-center rounded-full bg-bg-white-0 text-text-sub-600 ring-1 ring-inset ring-stroke-soft-200 transition-colors hover:text-error-base"
+                    >
+                      <CloseIcon className="size-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <textarea
+              ref={inputRef}
+              rows={1}
+              placeholder={t("Ask, search or create anything…")}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  submit();
+                }
+              }}
+              className="max-h-40 w-full resize-none bg-transparent text-paragraph-sm leading-relaxed text-text-strong-950 outline-none placeholder:text-text-soft-400"
+            />
+            <div className="mt-1.5 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                title={t("Attach (paste a screenshot with Ctrl+V)")}
+                aria-label={t("Attach")}
+                disabled={busy || attachments.length >= MAX_ATTACHMENTS}
+                onClick={() => void pickFiles()}
+                className="grid size-8 cursor-pointer place-items-center rounded-full text-text-sub-600 transition-colors hover:bg-bg-weak-50 hover:text-text-strong-950 disabled:cursor-not-allowed disabled:text-text-disabled-300"
+              >
+                <AddIcon className="size-4.5" />
+              </button>
+              <div className="flex min-w-0 items-center gap-2">
+                {cfg?.model ? (
+                  <span
+                    title={`${cfg.base_url} · ${cfg.model}`}
+                    className="max-w-[160px] truncate text-[11px] text-text-soft-400"
+                  >
+                    {cfg.model}
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  title={busy ? t("Thinking…") : t("Send")}
+                  aria-label={busy ? t("Thinking…") : t("Send")}
+                  disabled={(!input.trim() && attachments.length === 0) || busy}
+                  onClick={submit}
+                  className="grid size-9 shrink-0 cursor-pointer place-items-center rounded-full bg-primary-base text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:bg-bg-weak-50 disabled:text-text-soft-400"
+                >
+                  {busy ? (
+                    <span className="size-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                  ) : (
+                    <SendIcon className="size-4.5" />
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
+
+      {/* 图片放大预览：Tauri webview 里 window.open 不可靠，用内部浮层 */}
+      {zoom && (
+        <div
+          className="fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/70 p-6"
+          onClick={() => setZoom(null)}
+        >
+          <img src={zoom} alt={t("Attached image")} className="max-h-full max-w-full rounded-lg" />
+        </div>
+      )}
 
       {/* ---- session drawer (narrow hosts: floating window / dock) ---- */}
       {narrow && drawerOpen && (
@@ -533,6 +736,61 @@ function progressLabel(
   return m ? t("Round {x} of {y}", { x: m[1], y: m[2] }) : p.text;
 }
 
+/// A single tool-loop activity card rendered at the tail of the message flow
+/// (just above the composer) while a turn is busy. The store keeps only the
+/// *latest* progress event — there is no retained list of finished tools — so
+/// this renders a single active card rather than a history of completed ones.
+///
+/// Visual: a 26px rounded icon block (primary light fill) on the left, the
+/// localized progress label in the middle, and a status mark on the right —
+/// a pulsing primary dot while running / a green ✓ when done / a solid red
+/// dot on error. Falls back to a "Thinking…" card before the first progress
+/// event arrives. All copy comes from existing i18n keys (no new strings).
+function ToolCard({
+  progress,
+  t,
+}: {
+  progress: AgentProgress | null;
+  t: (key: string, vars?: Record<string, string | number>) => string;
+}) {
+  const status = progress?.status;
+  const isDone = status === "done";
+  const isError = status === "error";
+  const isRunning = !isDone && !isError;
+
+  const iconClass = cn(
+    "grid size-[26px] shrink-0 place-items-center rounded-lg",
+    isDone
+      ? "bg-success-alpha-10 text-success-base"
+      : isError
+        ? "bg-error-alpha-10 text-error-base"
+        : "bg-primary-alpha-10 text-primary-base",
+  );
+  const Icon = isDone ? CheckCircleIcon : isError ? CloseIcon : SparkleIcon;
+
+  const label = progress ? progressLabel(t, progress) : t("Thinking…");
+
+  return (
+    <div className="flex max-w-[78%] items-center gap-2.5 rounded-xl border border-stroke-soft-200 bg-bg-white-0 px-3 py-2">
+      <span className={iconClass}>
+        <Icon className="size-3.5" />
+      </span>
+      <span className="min-w-0 flex-1 truncate text-label-xs text-text-sub-600">
+        {label}
+      </span>
+      <span className="flex shrink-0 items-center">
+        {isRunning ? (
+          <span className="size-1.5 animate-pulse rounded-full bg-primary-base" />
+        ) : isDone ? (
+          <span className="text-label-xs font-medium text-success-base">{"✓"}</span>
+        ) : (
+          <span className="size-1.5 rounded-full bg-error-base" />
+        )}
+      </span>
+    </div>
+  );
+}
+
 // ---- session list (shared by the workspace rail and the window drawer) ----
 
 /// One list, two hosts: the launcher window shows it as a fixed rail, the
@@ -554,6 +812,10 @@ function SessionList({
   onDelete: (s: AgentSessionMeta) => void;
 }) {
   const t = useT();
+  /// Right-click on a row opens the same two actions. The inline buttons are
+  /// hover-revealed, which is undiscoverable on its own and unreachable
+  /// without a pointer; this is the path that always exists.
+  const ctx = useContextMenu();
   return (
     <>
       <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-3">
@@ -588,6 +850,12 @@ function SessionList({
               "group mb-1 flex w-full items-center gap-1 rounded-lg px-1 text-left transition-colors",
               activeSessionId === s.id ? "bg-primary-alpha-10" : "hover:bg-bg-weak-50",
             )}
+            onContextMenu={(e) =>
+              ctx.open(e, [
+                { label: t("Rename"), onClick: () => onRename(s) },
+                { label: t("Delete"), onClick: () => onDelete(s), danger: true },
+              ])
+            }
           >
             <button
               className="flex min-w-0 flex-1 items-center gap-2 px-1.5 py-2"
@@ -607,19 +875,42 @@ function SessionList({
                 {s.scope}
               </span>
             )}
-            <span className="text-label-2xs text-text-soft-300">{s.message_count}</span>
-            <div className="hidden items-center gap-0.5 group-hover:flex">
+            <span className="shrink-0 text-label-2xs text-text-soft-300">{s.message_count}</span>
+            {/* `invisible` rather than `hidden`: the buttons keep their space
+                whether or not they are shown, so revealing them cannot reflow
+                the row out from under the pointer — which is what made the
+                delete click miss. The active session shows them outright, so
+                deletion is discoverable without hunting for a hover target. */}
+            <div
+              className={cn(
+                // `shrink-0` keeps the pair inside the rail: without it a long
+                // session name plus a scope badge can push them past the
+                // container, where the list's overflow clips them away.
+                "flex shrink-0 items-center gap-0.5",
+                activeSessionId === s.id
+                  ? "visible"
+                  : "invisible group-hover:visible group-focus-within:visible",
+              )}
+            >
               <button
                 className="rounded p-1 text-text-soft-400 hover:bg-bg-weak-50 hover:text-text-strong-950"
                 title={t("Rename")}
-                onClick={() => onRename(s)}
+                aria-label={t("Rename")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRename(s);
+                }}
               >
                 <EditIcon className="size-3" />
               </button>
               <button
                 className="rounded p-1 text-text-soft-400 hover:bg-error-alpha-10 hover:text-error-600"
                 title={t("Delete")}
-                onClick={() => onDelete(s)}
+                aria-label={t("Delete session")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDelete(s);
+                }}
               >
                 <DeleteIcon className="size-3" />
               </button>
@@ -627,6 +918,9 @@ function SessionList({
           </div>
         ))}
       </div>
+      {/* The right-click menu is portalled by the hook; rendering it inside
+          the scrolling list would clip it. */}
+      {ctx.node}
     </>
   );
 }

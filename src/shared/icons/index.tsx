@@ -20,6 +20,7 @@ import {
   PinIcon,
   PinOffIcon,
   ArrowUpRight01Icon,
+  ArrowUp02Icon,
   Search01Icon,
   Download04Icon,
   Upload04Icon,
@@ -115,6 +116,8 @@ export const KeyIcon = make(Key01Icon);
 export const EditIcon = make(Edit02Icon);
 export const RefreshIcon = make(ArrowReloadHorizontalIcon);
 export const AddIcon = make(PlusSignIcon);
+/// 发送（AI 助手输入框的圆形上行箭头）。
+export const SendIcon = make(ArrowUp02Icon);
 export const FolderIcon = make(Folder01Icon);
 export const InfoIcon = make(InformationCircleIcon);
 export const StarOutlineIcon = make(StarIcon);

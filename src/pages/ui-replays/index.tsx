@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, DialogModal } from "@proxyshard/shardx-ui-kit";
 import { Topbar } from "../../shared/ui/Topbar";
 import Badge from "../../shared/ui/Badge";
+import { Panel, CardHead } from "../../shared/ui";
 import { Field } from "../../shared/ui/Field";
 import { CSSelect } from "../../shared/ui/CSSelect";
 import { DeleteIcon, EditIcon, FolderIcon, PlayIcon, RecordIcon, StopIcon } from "../../shared/icons";
@@ -31,7 +32,7 @@ import {
 } from "../../entities/ui-replays";
 
 function rowClass() {
-  return "grid grid-cols-[minmax(0,3fr)_64px_120px_minmax(0,2fr)_minmax(320px,1fr)] items-center gap-3 px-2 py-2.5";
+  return "uir-cols";
 }
 
 function RunRow({
@@ -399,10 +400,7 @@ function ProjectBatchDialog({ replay, onClose }: { replay: UiReplay; onClose: ()
               <Button variant="error" mode="stroke" size="xsmall" leftIcon={<StopIcon className="size-3.5" />} onClick={() => void stopBatch()}>
                 {t("Stop batch")}
               </Button>
-              <span className="flex items-center gap-2 text-paragraph-xs text-text-sub-600">
-                <span className="size-1.5 animate-pulse rounded-full bg-success-base" />
-                {t("Replaying…")}
-              </span>
+              <Badge dot color="success">{t("Replaying…")}</Badge>
             </div>
           )}
         </div>
@@ -503,14 +501,15 @@ export function UiReplaysPage() {
   return (
     <section className="flex flex-col gap-4">
       <Topbar crumbs={["Workspace", "UI replays"]} search={search} onSearch={setSearch} />
-      <div className="rounded-12 bg-bg-white-0 p-4 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
-        <div className="mb-3 flex items-center gap-2">
-          <Badge color="primary" variant="light" size="small"><RecordIcon /></Badge>
-          <h3 className="m-0 text-label-sm font-semibold text-text-strong-950">{t("Record a login / signup flow")}</h3>
-        </div>
-        <p className="m-0 mb-3 text-paragraph-xs text-text-soft-400">
-          {t("Annotate the flow once on one live window, then replay it in every window of a project. Click / fill / scroll / navigation are captured as reusable steps.")}
-        </p>
+      <Panel>
+        <CardHead
+          title={t("Record a login / signup flow")}
+          actions={<Badge color="primary" variant="light" size="small"><RecordIcon /></Badge>}
+        />
+        <div className="p-4">
+          <p className="m-0 mb-3 text-paragraph-xs text-text-soft-400">
+            {t("Annotate the flow once on one live window, then replay it in every window of a project. Click / fill / scroll / navigation are captured as reusable steps.")}
+          </p>
         {!recording ? (
           <div className="flex flex-wrap items-end gap-3">
             <div className="w-64">
@@ -544,8 +543,7 @@ export function UiReplaysPage() {
               </Button>
             </div>
             <div className="flex min-w-0 items-center gap-2 rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
-              <span className="size-2 animate-pulse rounded-full bg-error-base" />
-              <span className="text-paragraph-xs font-medium text-text-sub-600">{t("Recording…")}</span>
+              <Badge dot color="error">{t("Recording…")}</Badge>
               <span className="ml-auto shrink-0 text-paragraph-xs tabular-nums text-text-sub-600">{recStepCount} {t("Steps")}</span>
             </div>
             {recSteps.length > 0 && (
@@ -560,15 +558,16 @@ export function UiReplaysPage() {
             )}
           </div>
         )}
-      </div>
+        </div>
+      </Panel>
 
-      <div className="rounded-12 bg-bg-white-0 p-4 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+      <Panel>
         <div className={rowClass()}>
-          <div className="text-label-xs font-medium uppercase tracking-wide text-text-soft-400">{t("Flow")}</div>
-          <div className="text-label-xs font-medium uppercase tracking-wide text-text-soft-400">{t("Steps")}</div>
-          <div className="text-label-xs font-medium uppercase tracking-wide text-text-soft-400">{t("Runs")}</div>
-          <div className="text-label-xs font-medium uppercase tracking-wide text-text-soft-400">{t("Last run")}</div>
-          <div className="text-right text-label-xs font-medium uppercase tracking-wide text-text-soft-400">{t("Actions")}</div>
+          <div className="text-subheading-2xs text-text-soft-400">{t("Flow")}</div>
+          <div className="text-subheading-2xs text-text-soft-400">{t("Steps")}</div>
+          <div className="text-subheading-2xs text-text-soft-400">{t("Runs")}</div>
+          <div className="text-subheading-2xs text-text-soft-400">{t("Last run")}</div>
+          <div className="text-right text-subheading-2xs text-text-soft-400">{t("Actions")}</div>
         </div>
         {replays.length === 0 ? (
           <div className="px-2 py-8 text-center text-paragraph-sm text-text-soft-400">
@@ -581,7 +580,7 @@ export function UiReplaysPage() {
         ) : (
           filtered.map((r) => <RunRow key={r.id} replay={r} profiles={profiles} onDeleted={reload} />)
         )}
-      </div>
+      </Panel>
     </section>
   );
 }

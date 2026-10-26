@@ -136,6 +136,7 @@ impl Tracker {
             // CDP endpoint is gone, so retrying would just spin.
             crate::fetch_intercept::stop_worker(&profile_id);
             crate::packet_capture::stop_worker(&profile_id);
+            crate::traffic_stats::stop_worker(&profile_id);
             // Drop the pooled CDP connection for the page tools: the socket is
             // dead anyway, and a stale entry would make the next launch look up
             // a target on a browser that no longer exists.
@@ -177,6 +178,9 @@ impl Tracker {
                 e.cdp = Some(cdp);
             }
         }
+        // The opt-in light observer follows newly launched profiles while its
+        // global mode is enabled. It uses its own read-only CDP connection.
+        crate::traffic_stats::maybe_spawn_worker(profile_id);
     }
 
     /// CDP endpoint when the profile was launched with remote debugging.

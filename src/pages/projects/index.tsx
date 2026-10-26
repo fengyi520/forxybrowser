@@ -2,6 +2,9 @@ import { useEffect, useState } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import Badge from "../../shared/ui/Badge";
 import { Topbar } from "../../shared/ui/Topbar";
+import { PageHead } from "../../shared/ui/PageHead";
+import { Panel } from "../../shared/ui/Panel";
+import { CardHead } from "../../shared/ui/CardHead";
 import { AddIcon, CopyIcon, DeleteIcon, EditIcon, DownloadIcon, FolderIcon, PlayIcon, EyeIcon } from "../../shared/icons";
 import { useT } from "../../shared/i18n";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
@@ -44,7 +47,7 @@ function ProjectCard({ project }: { project: ProjectStats }) {
   const hitRate = http ? `${(http.hit_rate * 100).toFixed(1)}%` : "—";
 
   return (
-    <div className="flex flex-col rounded-12 bg-bg-white-0 p-4 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+    <Panel className="flex flex-col p-4">
       <div className="flex items-start justify-between gap-2">
         <h3 className="m-0 truncate text-label-sm font-semibold text-text-strong-950" title={project.name}>
           {project.name}
@@ -139,7 +142,7 @@ function ProjectCard({ project }: { project: ProjectStats }) {
         <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
           <div className="text-subheading-2xs text-text-soft-400">{t("Cache used")}</div>
           <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-text-strong-950">
-            {project.cache_mb.toFixed(1)} <span className="text-paragraph-xs font-normal text-text-soft-400">/ {project.cache_budget_mb} MB</span>
+            {(project.cache_mb ?? 0).toFixed(1)} <span className="text-paragraph-xs font-normal text-text-soft-400">/ {project.cache_budget_mb} MB</span>
           </div>
         </div>
         <div className={`rounded-lg px-3 py-2 ring-1 ring-inset ${running ? "bg-success-alpha-10 ring-success-alpha-24" : "bg-bg-weak-50 ring-stroke-soft-200"}`}>
@@ -174,13 +177,13 @@ function ProjectCard({ project }: { project: ProjectStats }) {
         <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
           <div className="text-subheading-2xs text-text-soft-400">{t("Traffic used (this run)")}</div>
           <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-text-strong-950">
-            {http?.current ? `${http.current.net_mb.toFixed(2)} MB` : "—"}
+            {http?.current ? `${(http.current.net_mb ?? 0).toFixed(2)} MB` : "—"}
           </div>
         </div>
         <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
           <div className="text-subheading-2xs text-text-soft-400">{t("Traffic saved (total)")}</div>
           <div className="mt-0.5 text-label-sm font-semibold tabular-nums text-success-base">
-            {http ? `${http.saved_mb.toFixed(2)} MB` : "—"}
+            {http ? `${(http.saved_mb ?? 0).toFixed(2)} MB` : "—"}
           </div>
         </div>
       </div>
@@ -203,7 +206,7 @@ function ProjectCard({ project }: { project: ProjectStats }) {
       </div>
 
       {cacheDlg && <ProjectCacheDialog project={project} onClose={() => setCacheDlg(false)} />}
-    </div>
+    </Panel>
   );
 }
 
@@ -239,31 +242,32 @@ function GlobalCacheCard() {
   const hitRate = stats && stats.hit_rate != null ? `${(stats.hit_rate * 100).toFixed(1)}%` : "—";
 
   return (
-    <div className="mb-3.5 flex flex-col gap-3 rounded-12 bg-bg-white-0 p-4 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
-      <div className="flex items-start justify-between gap-2">
-        <div>
-          <h3 className="m-0 text-label-sm font-semibold text-text-strong-950">{t("Global public cache")}</h3>
-          <p className="m-0 mt-0.5 text-paragraph-xs text-text-soft-400">
-            {t("Public CDN static assets (chatgpt.com/cdn/ JS/CSS) are cached once and shared by every profile & project — no refetch per temporary profile, huge traffic savings.")}
-          </p>
-        </div>
-        <div className="flex shrink-0 gap-1.5">
-          <Button
-            variant="neutral" mode="stroke" size="xsmall"
-            leftIcon={<EyeIcon className="size-3.5" />}
-            onClick={() => setEntriesDlg(true)}
-          >
-            {t("View entries")}
-          </Button>
-          <Button
-            variant="neutral" mode="stroke" size="xsmall"
-            leftIcon={<DeleteIcon className="size-3.5" />}
-            onClick={() => void clearCache()}
-          >
-            {t("Clear")}
-          </Button>
-        </div>
-      </div>
+    <Panel className="mb-3.5">
+      <CardHead
+        title={t("Global public cache")}
+        actions={
+          <>
+            <Button
+              variant="neutral" mode="stroke" size="xsmall"
+              leftIcon={<EyeIcon className="size-3.5" />}
+              onClick={() => setEntriesDlg(true)}
+            >
+              {t("View entries")}
+            </Button>
+            <Button
+              variant="neutral" mode="stroke" size="xsmall"
+              leftIcon={<DeleteIcon className="size-3.5" />}
+              onClick={() => void clearCache()}
+            >
+              {t("Clear")}
+            </Button>
+          </>
+        }
+      />
+      <div className="flex flex-col gap-3 p-4">
+        <p className="m-0 text-paragraph-xs text-text-soft-400">
+          {t("Public CDN static assets (chatgpt.com/cdn/, auth-cdn.oaistatic.com/, cdn.openai.com/ — JS/CSS/fonts across the main site and the auth/registration pages) are cached once and shared by every profile & project — no refetch per temporary profile, huge traffic savings.")}
+        </p>
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
         <div className="rounded-lg bg-bg-weak-50 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
@@ -313,6 +317,41 @@ function GlobalCacheCard() {
               .join("  ")}
           </code>
         </p>
+      )}
+
+      {stats && (stats.recent_events?.length ?? 0) > 0 && (
+        <div className="flex flex-col gap-1 rounded-lg bg-bg-weak-50 p-2 ring-1 ring-inset ring-stroke-soft-200">
+          <div className="text-subheading-2xs font-medium text-text-soft-400">
+            {t("Recent cache decisions (with URL)")}
+          </div>
+          {/* 计数只说「死在哪一类」，这里说「是哪一条」——排查「为什么这个
+              资源没进缓存」不用再抓包取证。最新在前，后端最多留 40 条。 */}
+          {(stats.recent_events ?? []).slice(0, 8).map((e, i) => (
+            <div key={`${e.ts}-${i}`} className="flex items-baseline gap-2 text-[11px]">
+              <span className="shrink-0 tabular-nums text-text-soft-400">
+                {new Date(e.ts).toLocaleTimeString()}
+              </span>
+              <code
+                className={
+                  "shrink-0 rounded px-1 py-0.5 " +
+                  (e.event.startsWith("reject")
+                    ? "bg-error-alpha-10 text-error-base"
+                    : "bg-success-alpha-10 text-success-base")
+                }
+              >
+                {e.event}
+              </code>
+              <span className="truncate text-text-sub-600" title={e.url}>
+                {e.url}
+              </span>
+            </div>
+          ))}
+          {(stats.recent_events?.length ?? 0) > 8 && (
+            <div className="text-[11px] text-text-soft-400">
+              {t("Showing the newest 8 of {n}.", { n: stats.recent_events?.length ?? 0 })}
+            </div>
+          )}
+        </div>
       )}
 
       {(() => {
@@ -371,7 +410,8 @@ function GlobalCacheCard() {
         );
       })()}
       {entriesDlg && <GlobalCacheEntriesDialog onClose={() => setEntriesDlg(false)} />}
-    </div>
+      </div>
+    </Panel>
   );
 }
 
@@ -390,15 +430,17 @@ function HealthChip({
   const color =
     score == null ? "gray" : score >= 90 ? "success" : score >= 70 ? "warning" : "error";
   return (
-    <button
-      type="button"
-      title={score == null ? t("Project health — run a check first") : t("Project health")}
+    <Badge
+      color={color}
+      variant={score == null ? "lighter" : "filled"}
+      size="small"
+      dot
       onClick={onClick}
-      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-stroke-soft-200 bg-transparent px-2 py-1 text-[11px] font-medium text-text-sub-600 transition-colors hover:bg-bg-weak-50"
+      title={score == null ? t("Project health — run a check first") : t("Project health")}
+      className="cursor-pointer"
     >
-      <span className="size-1.5 rounded-full bg-current" style={{ color: score == null ? "var(--color-text-soft-400)" : `var(--color-${color})` }} />
       {score == null ? "—" : Math.round(score)}
-    </button>
+    </Badge>
   );
 }
 
@@ -430,18 +472,18 @@ export function ProjectsPage() {
   return (
     <section className="flex flex-col">
       <Topbar crumbs={["Workspace", "Projects"]} />
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Projects")}</h1>
-        <Button variant="primary" mode="filled" size="small" leftIcon={<AddIcon className="size-4" />} onClick={() => setEditor(newProjectDraft())}>
-          {t("New project")}
-        </Button>
-      </div>
-      <p className="m-0 mb-3.5 max-w-[760px] text-paragraph-xs text-text-soft-400">
-        {t("A project groups batch registration / account-warming profiles behind one shared HTTP cache: public CDN assets (chatgpt.com/cdn/assets JS/CSS) are downloaded once per shard and reused across profiles — no need to refetch with every temporary profile. The shard count and per-shard capacity adapt in real time to the current concurrency; deleting a project deletes its cache.")}
-      </p>
+      <PageHead
+        title={t("Projects")}
+        description={t("A project groups batch registration / account-warming profiles behind one shared HTTP cache: public CDN assets (chatgpt.com/cdn/assets JS/CSS) are downloaded once per shard and reused across profiles — no need to refetch with every temporary profile. The shard count and per-shard capacity adapt in real time to the current concurrency; deleting a project deletes its cache.")}
+        actions={
+          <Button variant="primary" mode="filled" size="small" leftIcon={<AddIcon className="size-4" />} onClick={() => setEditor(newProjectDraft())}>
+            {t("New project")}
+          </Button>
+        }
+      />
       <GlobalCacheCard />
       {projects.length === 0 ? (
-        <div className="flex flex-col items-center gap-2.5 rounded-12 bg-bg-white-0 px-6 py-14 text-center ring-1 ring-inset ring-stroke-soft-200">
+        <Panel className="flex flex-col items-center gap-2.5 px-6 py-14 text-center">
           <div className="grid size-14 place-items-center rounded-[14px] bg-primary-alpha-10 text-primary-base ring-1 ring-inset ring-primary-alpha-24">
             <FolderIcon className="size-7" />
           </div>
@@ -449,7 +491,7 @@ export function ProjectsPage() {
           <p className="m-0 max-w-[460px] text-paragraph-sm text-text-sub-600">
             {t("Create one project for each batch campaign. Optionally bind a fingerprint template so every new profile shares the same tuned fingerprint; unbound projects keep a fresh random fingerprint per profile.")}
           </p>
-        </div>
+        </Panel>
       ) : (
         <div className="grid grid-cols-[repeat(auto-fill,minmax(250px,1fr))] gap-3">
           {projects.map((p) => <ProjectCard key={p.id} project={p} />)}

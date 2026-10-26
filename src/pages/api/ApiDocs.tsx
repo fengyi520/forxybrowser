@@ -90,6 +90,12 @@ const PROJECT_ROWS = [
   { m: "GET", p: "/projects/stats", d: "Live stats: cache MB used, running profiles, effective shards." },
   { m: "GET", p: "/projects/cache-stats", d: "Global public-asset cache stats: hits, misses, hit rate, traffic saved, disk size (cross-project shared CDN assets)." },
   { m: "DELETE", p: "/projects/cache", d: "Clear the global public-asset cache (only frees disk; profile/project caches untouched)." },
+  { m: "GET", p: "/cache-whitelist", d: "Current global public-cache whitelist prefixes (defaults + user-added)." },
+  { m: "PUT", p: "/cache-whitelist", d: "Replace the whitelist. Body: { prefixes: [\"https://cdn.example.com/\"] }. Only https:// static CDN prefixes are allowed; live workers are refreshed immediately." },
+  { m: "POST", p: "/cache-whitelist/reset", d: "Restore the default whitelist prefixes." },
+  { m: "PUT", p: "/cache-whitelist/auto-learn", d: "Enable/disable auto-learning of public static CDN folders. Body: { enabled: true|false }. A folder is learned after two different profiles downloaded static files from it and every response passed the cache gates." },
+  { m: "POST", p: "/cache-whitelist/learned/forget", d: "Forget one auto-learned prefix. Body: { prefix: \"https://cdn.example.com/assets/\" }." },
+  { m: "DELETE", p: "/cache-whitelist/learned", d: "Clear every auto-learned prefix (hand-added prefixes stay)." },
   { m: "POST", p: "/projects/{id}/profiles", d: "Add N fresh profiles inside the project (bound template fingerprint or fresh random)." },
   { m: "PUT", p: "/profiles/{id}/project", d: "Bind a profile to a project (auto-creates it when missing); DELETE unbinds." },
 ];

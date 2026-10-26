@@ -1,6 +1,9 @@
 import { useEffect } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import { Topbar } from "../../shared/ui/Topbar";
+import { PageHead } from "../../shared/ui/PageHead";
+import { StatsRow } from "../../shared/ui/StatsRow";
+import { ToolbarRow } from "../../shared/ui/ToolbarRow";
 import { Metric } from "../../shared/ui/Metric";
 import { AddIcon, ClockIcon, DownloadIcon, RefreshIcon, SyncIcon } from "../../shared/icons";
 import { useT } from "../../shared/i18n";
@@ -59,7 +62,7 @@ function AccountsToolbar() {
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <ToolbarRow>
       <Button variant="primary" mode="filled" size="small" leftIcon={<AddIcon className="size-4" />} onClick={() => setEditing(emptyAccount())}>
         {t("New account")}
       </Button>
@@ -101,7 +104,7 @@ function AccountsToolbar() {
           {t("Delete {n} selected", { n: selectedCount })}
         </Button>
       )}
-    </div>
+    </ToolbarRow>
   );
 }
 
@@ -131,15 +134,13 @@ export function AccountsPage() {
   return (
     <section className="flex flex-col">
       <Topbar crumbs={["Workspace", "Accounts"]} search={search} onSearch={setSearch} />
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Accounts")}</h1>
-        <AccountsToolbar />
-      </div>
-      <div className="mb-4 grid grid-cols-3 gap-[10px]">
+      <PageHead title={t("Accounts")} />
+      <AccountsToolbar />
+      <StatsRow cols={3}>
         <Metric label={t("Total accounts")} value={String(stats?.total ?? 0)} />
         <Metric label={t("Bound profiles")} value={String(stats?.bound_profiles ?? 0)} />
         <Metric label={t("Cookie healthy")} value={String(stats?.cookie_ok ?? 0)} accent />
-      </div>
+      </StatsRow>
       <AccountsDashboard />
       <AccountTable />
       {editing && <AccountEditor initial={editing} onClose={() => setEditing(null)} />}

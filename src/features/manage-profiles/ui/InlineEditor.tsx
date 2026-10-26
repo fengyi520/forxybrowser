@@ -24,7 +24,7 @@ import type { FingerprintEntry } from "../../../entities/fingerprint";
 import { fingerprintNew } from "../../../entities/fingerprint";
 import { parseUpstreamString } from "../../../entities/proxy";
 import type { ProxyEntry } from "../../../entities/proxy";
-import { enrichPicksForPreset, fromStored } from "../../../entities/profile";
+import { enrichPicksForPreset, fromStored, snapDeviceMemory } from "../../../entities/profile";
 
 function SectionHeading({ children }: { children: React.ReactNode }) {
   return (
@@ -175,7 +175,9 @@ export function InlineEditor({
       ...f,
       gpu_preset_id: id,
       hardware_concurrency: picks.hardware_concurrency ?? nav.hardware_concurrency ?? f.hardware_concurrency,
-      device_memory: picks.device_memory ?? nav.device_memory ?? f.device_memory,
+      device_memory: snapDeviceMemory(
+        picks.device_memory ?? nav.device_memory ?? f.device_memory,
+      ),
       platform_version: picks.platform_version ?? f.platform_version,
       user_agent: nav.user_agent ?? f.user_agent,
     });

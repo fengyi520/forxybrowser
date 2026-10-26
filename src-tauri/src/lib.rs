@@ -8,7 +8,9 @@
 
 mod profile_icon;
 mod api_keys;
-mod backup;
+/// pub：集成测试（tests/backup_stores.rs）跑全量备份/恢复的跨机迁移，因为
+/// 该模块自带的单元测试在 Windows 上挂不上（见 Cargo.toml `[lib] test = false`）。
+pub mod backup;
 mod api;
 mod bookmarks;
 mod chain;
@@ -32,24 +34,33 @@ pub mod packet_diff;
 /// 并 re-export `PacketRecord` / `PacketSummary` / `PacketQuery` 以保持
 /// 既有的 `crate::packet_capture::*` 引用路径不变。
 pub mod packet_store;
+/// 独立、只记录 URL/缓存状态/响应字节的轻量流量观察器；与抓包记录生命周期分离。
+pub mod traffic_stats;
 pub mod test_case;
-mod packet_ai;
+/// pub：集成测试（tests/coherence.rs）覆盖脱敏与非图片内容的摘要口径；
+/// lib 单测在 Windows 上挂不上（`[lib] test = false`），约定走 tests/。
+pub mod packet_ai;
 mod packet_replay;
 mod fingerprints;
-mod launch;
+/// pub：集成测试（tests/traffic_stats_live.rs）要让**应用自己的启动路径**起一个
+/// 临时窗口来验证轻量流量观察者会自动跟上它 —— 直接调 `launch_profile_opts`，
+/// 而不是另写一条假的启动流程，否则测的不是真东西。
+pub mod launch;
 mod log;
 mod mcp_setup;
 mod migrate;
 mod openai_api;
 mod process;
-mod profile;
+pub mod profile;
 mod profile_pack;
-mod proxy;
+pub mod proxy;
 mod robot;
 mod scripts;
 mod runtime;
 mod scheduler;
-mod sessions;
+/// pub：集成测试（tests/agent_sessions.rs）用真实会话文件跑增删改查，
+/// 因为该模块没有单元测试入口（见 Cargo.toml `[lib] test = false`）。
+pub mod sessions;
 mod settings;
 mod spawn;
 mod accounts;
@@ -58,15 +69,33 @@ mod agent_script;
 mod agent_tools;
 mod agent_docs;
 mod alerts;
+/// pub：集成测试（tests/coherence.rs）直接覆盖内容块清洗、压缩视图与会话落盘
+/// 的纯函数；lib 单测在 Windows 上挂不上（`[lib] test = false`），约定走 tests/。
+pub mod agent_media;
 mod fingerprint_templates;
 mod projects;
 mod project_health;
-mod public_cache;
+/// pub：集成测试（tests/coherence.rs）直接覆盖落盘判定（字体扩展名兜底）、
+/// 白名单读写与诊断缓冲；lib 单测在 Windows 上挂不上（`[lib] test = false`），
+/// 约定走 tests/。
+pub mod public_cache;
 /// pub：集成测试（tests/coherence.rs）直接覆盖命中统计的落盘/合并逻辑；
 /// lib 单测在 Windows 上挂不上（`[lib] test = false`），约定走 tests/。
 pub mod http_cache_stats;
 mod ui_replay;
-mod proxy_pool;
+pub mod proxy_pool;
+/// Proxy subscriptions + the durable health verdict behind pool rotation.
+/// pub so integration tests can drive the reconciler without a network.
+pub mod proxy_sub;
+pub mod proxy_health;
+/// Mailbox pool + the minimal IMAP client behind it (邮箱池). pub for the
+/// integration tests that cover code extraction and allocation.
+pub mod mail;
+pub mod mail_imap;
+/// RPA workflow graph + its executor (工作流编排). pub so the integration
+/// tests can drive the walker without going through a Tauri command.
+pub mod workflow;
+pub mod workflow_exec;
 mod store;
 /// 供集成测试临时重指 data_root（store 模块私有，见 tests/coherence.rs）。
 #[doc(hidden)]
@@ -392,7 +421,10 @@ pub(crate) fn randomize_hardware(payload: &mut serde_json::Map<String, Value>) {
         let mem = [4u32, 8][pick8() % 2];
         if let Some(nav) = payload.get_mut("navigator").and_then(|v| v.as_object_mut()) {
             nav.insert("hardware_concurrency".into(), Value::from(cores));
-            nav.insert("device_memory".into(), Value::from(mem));
+            nav.insert(
+                "device_memory".into(),
+                Value::from(chrome_device_memory(mem)),
+            );
         }
         return;
     }
@@ -417,18 +449,11 @@ pub(crate) fn randomize_hardware(payload: &mut serde_json::Map<String, Value>) {
         } else {
             cand[pick8() % cand.len()]
         };
-        // deviceMemory: core-tied floor and host-RAM ceiling.
-        let real = host_ram_bucket_gb();
-        let floor = if cores >= 12 { 16 } else { 8 };
-        let mem_cand: Vec<u32> = [8u32, 16, 32]
-            .into_iter()
-            .filter(|&m| m >= floor && m <= real)
-            .collect();
-        let mem = if mem_cand.is_empty() {
-            real
-        } else {
-            mem_cand[pick8() % mem_cand.len()]
-        };
+        // deviceMemory: Chrome reports the real RAM rounded UP to the nearest
+        // power of two, hard-capped at 8 — so 8/16/32 GB machines all report 8.
+        // The profile has to mirror that view: claiming 16 or 32 is a value
+        // stock Chrome can never produce, i.e. an instant "tampered" flag.
+        let mem = host_ram_bucket_gb();
         (cores, mem)
     } else {
         return;
@@ -436,8 +461,23 @@ pub(crate) fn randomize_hardware(payload: &mut serde_json::Map<String, Value>) {
 
     if let Some(nav) = payload.get_mut("navigator").and_then(|v| v.as_object_mut()) {
         nav.insert("hardware_concurrency".into(), Value::from(cores));
-        nav.insert("device_memory".into(), Value::from(mem));
+        nav.insert(
+            "device_memory".into(),
+            Value::from(chrome_device_memory(mem)),
+        );
     }
+}
+
+/// Chrome quantises `navigator.deviceMemory`: the real RAM is rounded UP to the
+/// nearest power of two and hard-capped at 8 GiB. Stock Chrome can therefore
+/// only ever report 0.25 / 0.5 / 1 / 2 / 4 / 8 — a profile claiming 16 or 32 is
+/// a value the browser never produces, i.e. an instant "tampered" signal.
+fn chrome_device_memory(gb: u32) -> u32 {
+    let mut v = 1u32;
+    while v < gb && v < 8 {
+        v *= 2;
+    }
+    v.min(8)
 }
 
 /// True when the config emulates a phone/tablet: client_hints.mobile, a
@@ -1232,6 +1272,84 @@ fn read_text_file(path: String) -> Result<String, String> {
         return Err(format!("file too large (max {} MiB)", MAX_BYTES / 1024 / 1024));
     }
     std::fs::read_to_string(&path).map_err(|e| e.to_string())
+}
+
+/// 给内置 AI 助手读附件：图片返回 base64（前端再缩放后发给模型），文本返回内容。
+/// 与 `read_text_file` 分开：那个只服务导入路径、白名单更窄；这里要覆盖图片与
+/// 常见文本/代码文件，所以把尺寸卡死并只认扩展名白名单，避免变成任意文件读取
+/// 的口子。
+#[tauri::command]
+fn read_agent_attachment(path: String) -> Result<Value, String> {
+    const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+    let p = std::path::PathBuf::from(&path);
+    let meta = std::fs::metadata(&p).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("附件必须是一个文件".into());
+    }
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mime = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    };
+    if let Some(mime) = mime {
+        if meta.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "图片太大（{} MB，上限 {} MB）",
+                meta.len() / 1024 / 1024,
+                MAX_IMAGE_BYTES / 1024 / 1024
+            ));
+        }
+        let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return Ok(json!({
+            "kind": "image", "mime": mime, "name": name,
+            "bytes": bytes.len(), "base64": b64,
+        }));
+    }
+
+    const TEXT_EXTS: &[&str] = &[
+        "txt", "md", "markdown", "json", "csv", "log", "yaml", "yml", "toml", "ini", "cfg",
+        "conf", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rb", "go", "rs", "java", "kt",
+        "c", "h", "cpp", "hpp", "cs", "php", "sh", "ps1", "sql", "html", "htm", "css", "scss",
+        "xml",
+    ];
+    if TEXT_EXTS.contains(&ext.as_str()) {
+        if meta.len() > MAX_TEXT_BYTES {
+            return Err(format!(
+                "文本附件太大（{} KB，上限 {} KB）",
+                meta.len() / 1024,
+                MAX_TEXT_BYTES / 1024
+            ));
+        }
+        let text = std::fs::read_to_string(&p)
+            .or_else(|_| std::fs::read(&p).map(|b| String::from_utf8_lossy(&b).to_string()))
+            .map_err(|e| e.to_string())?;
+        return Ok(json!({
+            "kind": "text", "mime": "text/plain", "name": name,
+            "bytes": meta.len(), "text": text,
+        }));
+    }
+
+    Err(format!(
+        "不支持的文件类型 .{ext}（支持图片与常见文本/代码文件）"
+    ))
 }
 
 // ---- Process tracker ----
@@ -2693,6 +2811,61 @@ fn net_rule_set_apply(profile_id: String, name: String) -> Result<Value, String>
     crate::fetch_intercept::apply_rule_set(&profile_id, &name).map_err(|e| e.to_string())
 }
 
+/// 只重置一个项目的流量统计（累计 + 最近一次运行快照），不动缓存。
+#[tauri::command]
+fn project_traffic_stats_reset(id: String) -> Result<Value, String> {
+    Ok(crate::http_cache_stats::reset_stats(&id))
+}
+
+/// 当前全局公共缓存白名单：手填/默认列表 + 自动学习到的目录 + 学习开关。
+#[tauri::command]
+fn cache_whitelist_list() -> Result<Value, String> {
+    Ok(json!({
+        "prefixes": crate::public_cache::whitelist_prefixes(),
+        "defaults": crate::public_cache::DEFAULT_WHITELIST_PREFIXES,
+        "learned_prefixes": crate::public_cache::learned_prefixes(),
+        "auto_learn": crate::public_cache::auto_learn_enabled(),
+    }))
+}
+
+/// 打开/关闭白名单自动学习（已学到的条目仍然生效）。
+#[tauri::command]
+fn cache_whitelist_auto_learn(enabled: bool) -> Result<Value, String> {
+    crate::public_cache::set_auto_learn(enabled).map_err(|e| e.to_string())
+}
+
+/// 忘掉一条自动学习到的前缀（手填列表不动）。
+#[tauri::command]
+fn cache_whitelist_forget(prefix: String) -> Result<Value, String> {
+    let out = crate::public_cache::forget_learned(&prefix).map_err(|e| e.to_string())?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(out)
+}
+
+/// 清空全部自动学习到的前缀。
+#[tauri::command]
+fn cache_whitelist_clear_learned() -> Result<Value, String> {
+    let out = crate::public_cache::clear_learned().map_err(|e| e.to_string())?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(out)
+}
+
+/// 整体设置全局公共缓存白名单（校验 + 持久化 + 刷新运行中的 worker）。
+#[tauri::command]
+fn cache_whitelist_set(prefixes: Vec<String>) -> Result<Value, String> {
+    let out = crate::public_cache::set_whitelist(prefixes).map_err(|e| e.to_string())?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(out)
+}
+
+/// 恢复默认白名单。
+#[tauri::command]
+fn cache_whitelist_reset() -> Result<Value, String> {
+    let out = crate::public_cache::reset_whitelist().map_err(|e| e.to_string())?;
+    crate::fetch_intercept::refresh_all_workers();
+    Ok(out)
+}
+
 /// Current network shaping for a profile (REST GET /profiles/:id/throttle).
 #[tauri::command]
 fn net_throttle_get(profile_id: String) -> Result<Value, String> {
@@ -2986,6 +3159,42 @@ fn init_script_remove(profile_id: String, index: usize) -> Result<Value, String>
 #[tauri::command]
 fn packet_targets() -> Result<Vec<String>, String> {
     Ok(crate::packet_capture::capture_targets())
+}
+
+/// Running and recently observed profiles for the lightweight traffic panel.
+#[tauri::command]
+fn traffic_stats_targets() -> Result<Vec<String>, String> {
+    Ok(crate::traffic_stats::capture_targets())
+}
+
+#[tauri::command]
+fn traffic_stats_status(profile_id: String) -> Value {
+    crate::traffic_stats::status(&profile_id)
+}
+
+#[tauri::command]
+fn traffic_stats_start(profile_id: String) -> Result<Value, String> {
+    crate::traffic_stats::start(&profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn traffic_stats_stop(profile_id: String) -> Value {
+    crate::traffic_stats::stop(&profile_id)
+}
+
+#[tauri::command]
+fn traffic_stats_start_all() -> Value {
+    crate::traffic_stats::start_all()
+}
+
+#[tauri::command]
+fn traffic_stats_stop_all() -> Value {
+    crate::traffic_stats::stop_all()
+}
+
+#[tauri::command]
+fn traffic_stats_clear(profile_id: String) -> Value {
+    crate::traffic_stats::clear(&profile_id)
 }
 
 /// Capture status for a profile (worker alive, ring buffer size, config).
@@ -3994,6 +4203,487 @@ fn proxy_pool_mark_failure(id: String, proxy_id: String) -> Result<(), String> {
     proxy_pool::mark_failure(&id, &proxy_id).map_err(|e| e.to_string())
 }
 
+/// Per-member breakdown + counters for a pool's detail panel.
+#[tauri::command]
+fn proxy_pool_inspect(
+    id: String,
+) -> Result<(Vec<proxy_pool::PoolMember>, proxy_pool::PoolStats), String> {
+    proxy_pool::inspect(&id).map_err(|e| e.to_string())
+}
+
+/// Start every pool over from a clean failure history.
+#[tauri::command]
+fn proxy_pool_clear_failures(id: String) -> Result<(), String> {
+    proxy_pool::clear_failures(&id).map_err(|e| e.to_string())
+}
+
+/// Drop members whose proxy was deleted, so the pool stops counting a ghost.
+#[tauri::command]
+fn proxy_pool_prune(id: String) -> Result<Vec<String>, String> {
+    let dropped = proxy_pool::prune_missing(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("proxy_pool");
+    Ok(dropped)
+}
+
+/// Hand out one exit per profile — N profiles land on N pool members.
+#[tauri::command]
+fn proxy_pool_assign(id: String, profile_ids: Vec<String>) -> Result<proxy_pool::AssignOutcome, String> {
+    let out = proxy_pool::assign(&id, &profile_ids).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("profiles");
+    Ok(out)
+}
+
+#[tauri::command]
+fn proxy_pool_unbind(profile_ids: Vec<String>) -> Result<usize, String> {
+    let n = proxy_pool::unbind(&profile_ids).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("profiles");
+    Ok(n)
+}
+
+#[tauri::command]
+fn proxy_pool_export(id: String) -> Result<proxy_pool::PoolExport, String> {
+    proxy_pool::export(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn proxy_pool_import(
+    data: proxy_pool::PoolExport,
+) -> Result<(proxy_pool::ProxyPoolEntry, usize), String> {
+    let out = proxy_pool::import(data).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("proxies");
+    crate::notify_store_changed("proxy_pool");
+    Ok(out)
+}
+
+// ---- Proxy subscriptions (代理订阅源) ----
+
+#[tauri::command]
+fn proxy_sub_list() -> Result<Vec<proxy_sub::Subscription>, String> {
+    proxy_sub::list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn proxy_sub_save(sub: proxy_sub::Subscription) -> Result<proxy_sub::Subscription, String> {
+    let out = proxy_sub::save_entry(sub).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("proxies");
+    Ok(out)
+}
+
+/// Delete a source **and** the proxies it owns; returns how many went with it.
+#[tauri::command]
+fn proxy_sub_delete(id: String) -> Result<usize, String> {
+    let n = proxy_sub::delete(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("proxies");
+    return Ok(n);
+}
+
+#[tauri::command]
+fn proxy_sub_owned_count(id: String) -> Result<usize, String> {
+    Ok(proxy_sub::owned_count(&id))
+}
+
+/// Fetch + reconcile one source. `format` on the record decides the reader.
+#[tauri::command]
+async fn proxy_sub_refresh(id: String) -> Result<proxy_sub::RefreshSummary, String> {
+    let out = proxy_sub::refresh(&id).await.map_err(|e| e.to_string())?;
+    crate::notify_store_changed("proxies");
+    Ok(out)
+}
+
+#[tauri::command]
+async fn proxy_sub_refresh_all() -> Result<Vec<proxy_sub::RefreshSummary>, String> {
+    let out = proxy_sub::refresh_due().await;
+    crate::notify_store_changed("proxies");
+    Ok(out)
+}
+
+/// Read a body without saving anything: powers the import preview, including
+/// how many nodes each protocol contributed and which ones cannot be used.
+#[tauri::command]
+fn proxy_sub_preview(
+    body: String,
+    format: proxy_sub::SubFormat,
+) -> Result<proxy_sub::PreviewResult, String> {
+    Ok(proxy_sub::preview(&body, format))
+}
+
+/// Probe a URL's body and preview it in one step (the "paste a URL" flow).
+#[tauri::command]
+async fn proxy_sub_fetch_preview(
+    url: String,
+    format: proxy_sub::SubFormat,
+    user_agent: String,
+) -> Result<proxy_sub::PreviewResult, String> {
+    proxy_sub::fetch_preview(&url, format, &user_agent)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ---- Proxy health (代理健康巡检) ----
+
+#[tauri::command]
+fn proxy_health_stats() -> proxy_health::HealthStats {
+    proxy_health::stats()
+}
+
+#[tauri::command]
+fn proxy_health_records() -> Vec<proxy_health::HealthRecord> {
+    proxy_health::records()
+}
+
+#[tauri::command]
+fn proxy_health_config_get() -> proxy_health::HealthConfig {
+    proxy_health::config()
+}
+
+#[tauri::command]
+fn proxy_health_config_set(cfg: proxy_health::HealthConfig) -> Result<proxy_health::HealthConfig, String> {
+    proxy_health::set_config(cfg).map_err(|e| e.to_string())
+}
+
+/// Probe everything now instead of waiting for the next sweep.
+#[tauri::command]
+async fn proxy_health_sweep() -> Result<usize, String> {
+    let n = proxy_health::sweep().await;
+    crate::notify_store_changed("proxies");
+    Ok(n)
+}
+
+/// Probe an explicit selection in parallel; streams `proxy-health-batch`.
+#[tauri::command]
+async fn proxy_health_batch(ids: Vec<String>) -> Result<proxy_health::BatchOutcome, String> {
+    let out = proxy_health::batch_test(ids).await;
+    crate::notify_store_changed("proxies");
+    Ok(out)
+}
+
+/// Clear one node's verdict and probe it again (the "un-park" action).
+#[tauri::command]
+async fn proxy_health_retry(id: String) -> Result<proxy_health::HealthRecord, String> {
+    proxy_health::reset(&id).map_err(|e| e.to_string())?;
+    let entry = proxy::get(&id).map_err(|e| e.to_string())?;
+    let Some(entry) = entry else {
+        return Err("proxy no longer exists".into());
+    };
+    let outcome = match proxy::probe(&entry).await {
+        Ok(ms) => Ok(ms),
+        Err(e) => Err(format!("{e:#}")),
+    };
+    let rec = proxy_health::record_result(&id, outcome).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("proxies");
+    Ok(rec)
+}
+
+// ---- Mailboxes (邮箱池) ----
+
+#[tauri::command]
+fn mail_list() -> Result<Vec<mail::Mailbox>, String> {
+    mail::list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mail_save(mbox: mail::Mailbox) -> Result<mail::Mailbox, String> {
+    let out = mail::save_entry(mbox).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("mail");
+    Ok(out)
+}
+
+#[tauri::command]
+fn mail_delete(id: String) -> Result<(), String> {
+    mail::delete(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("mail");
+    Ok(())
+}
+
+#[tauri::command]
+fn mail_stats() -> mail::MailStats {
+    mail::stats()
+}
+
+/// Newest messages in a mailbox (empty for a manual one).
+#[tauri::command]
+async fn mail_messages(id: String, limit: Option<usize>) -> Result<Vec<mail::MailMessage>, String> {
+    let out = mail::messages(&id, limit.unwrap_or(25))
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::notify_store_changed("mail");
+    Ok(out)
+}
+
+/// Full text of one message, for the detail view.
+#[tauri::command]
+async fn mail_message_body(id: String, message_id: String) -> Result<String, String> {
+    mail::body_text(&id, &message_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Most recent verification code this mailbox has seen, filtered as asked.
+#[tauri::command]
+async fn mail_find_code(id: String, query: mail::FindCode) -> Result<Option<mail::FoundCode>, String> {
+    let out = mail::find_code(&id, query).await.map_err(|e| e.to_string())?;
+    if out.is_some() {
+        crate::notify_store_changed("mail");
+    }
+    Ok(out)
+}
+
+/// Poll until a code arrives or the deadline passes — the call a workflow's
+/// "wait for email code" node makes.
+#[tauri::command]
+async fn mail_wait_code(
+    id: String,
+    query: mail::FindCode,
+    timeout_secs: Option<u64>,
+    interval_ms: Option<u64>,
+) -> Result<mail::FoundCode, String> {
+    let out = mail::wait_code(
+        &id,
+        query,
+        timeout_secs.unwrap_or(120),
+        interval_ms.unwrap_or(3000),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    crate::notify_store_changed("mail");
+    Ok(out)
+}
+
+/// Record a code that was read by hand, so a manual mailbox behaves like a
+/// polled one in the run log.
+#[tauri::command]
+fn mail_set_manual_code(id: String, code: String, note: String) -> Result<mail::Mailbox, String> {
+    let out = mail::set_manual_code(&id, &code, &note).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("mail");
+    Ok(out)
+}
+
+/// Probe a saved mailbox's provider configuration.
+#[tauri::command]
+async fn mail_test(id: String) -> Result<mail::MailTest, String> {
+    let out = mail::test(&id).await;
+    crate::notify_store_changed("mail");
+    Ok(out)
+}
+
+/// Probe an unsaved configuration (the editor's Test button before saving).
+#[tauri::command]
+async fn mail_test_draft(mbox: mail::Mailbox) -> Result<mail::MailTest, String> {
+    Ok(mail::test_draft(mbox).await)
+}
+
+/// Mint a disposable address and add it to the pool.
+#[tauri::command]
+async fn mail_create_temp(
+    name: String,
+    base_url: String,
+    password: String,
+) -> Result<mail::Mailbox, String> {
+    let out = mail::create_temp(&name, &base_url, &password)
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::notify_store_changed("mail");
+    Ok(out)
+}
+
+#[tauri::command]
+fn mail_imap_presets() -> Vec<mail::ImapPreset> {
+    mail::imap_presets()
+}
+
+// ---- Mailbox pool allocation ----
+
+/// Rent a mailbox for an account/profile pair.
+#[tauri::command]
+fn mail_pool_allocate(
+    mailbox_id: Option<String>,
+    account_id: Option<String>,
+    profile_id: Option<String>,
+) -> Result<mail::Mailbox, String> {
+    let out = mail::allocate(
+        mailbox_id.as_deref(),
+        account_id.as_deref(),
+        profile_id.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    crate::notify_store_changed("mail");
+    Ok(out)
+}
+
+#[tauri::command]
+fn mail_pool_release(id: String) -> Result<mail::Mailbox, String> {
+    let out = mail::release(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("mail");
+    Ok(out)
+}
+
+#[tauri::command]
+fn mail_pool_release_all() -> Result<usize, String> {
+    let n = mail::release_all().map_err(|e| e.to_string())?;
+    crate::notify_store_changed("mail");
+    Ok(n)
+}
+
+/// Release everything an account holds — the "this run is over" hook.
+#[tauri::command]
+fn mail_pool_release_account(account_id: String) -> Result<usize, String> {
+    let n = mail::release_account(&account_id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("mail");
+    Ok(n)
+}
+
+// ---- Workflows (RPA 编排) ----
+
+#[tauri::command]
+fn workflow_list() -> Result<Vec<workflow::Workflow>, String> {
+    workflow::list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn workflow_get(id: String) -> Result<Option<workflow::Workflow>, String> {
+    workflow::get(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn workflow_save(wf: workflow::Workflow) -> Result<workflow::Workflow, String> {
+    let out = workflow::save_entry(wf).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("workflows");
+    Ok(out)
+}
+
+#[tauri::command]
+fn workflow_delete(id: String) -> Result<(), String> {
+    workflow::delete(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("workflows");
+    Ok(())
+}
+
+#[tauri::command]
+fn workflow_duplicate(id: String) -> Result<workflow::Workflow, String> {
+    let out = workflow::duplicate(&id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("workflows");
+    Ok(out)
+}
+
+/// The node palette: every kind this build can actually run, with the fields
+/// the inspector renders and the output ports the canvas draws.
+#[tauri::command]
+fn workflow_node_catalog() -> serde_json::Value {
+    serde_json::json!({
+        "groups": workflow::catalog_groups(),
+        "nodes": workflow::NODE_CATALOG,
+    })
+}
+
+/// Problems in a saved graph — what the designer's panel shows.
+#[tauri::command]
+fn workflow_validate(id: String) -> Result<workflow::Validation, String> {
+    let wf = workflow::get(&id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("workflow not found: {id}"))?;
+    Ok(workflow::validate(&wf))
+}
+
+#[tauri::command]
+fn workflow_version_push(id: String, label: String, note: String) -> Result<workflow::Workflow, String> {
+    let out = workflow::push_version(&id, &label, &note).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("workflows");
+    Ok(out)
+}
+
+#[tauri::command]
+fn workflow_version_restore(id: String, version_id: String) -> Result<workflow::Workflow, String> {
+    let out = workflow::restore_version(&id, &version_id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("workflows");
+    Ok(out)
+}
+
+#[tauri::command]
+fn workflow_version_delete(id: String, version_id: String) -> Result<workflow::Workflow, String> {
+    let out = workflow::delete_version(&id, &version_id).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("workflows");
+    Ok(out)
+}
+
+#[tauri::command]
+fn workflow_export(id: String) -> Result<workflow::WorkflowExport, String> {
+    workflow::export(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn workflow_import(
+    data: workflow::WorkflowExport,
+    rename: Option<String>,
+) -> Result<workflow::Workflow, String> {
+    let out = workflow::import(data, rename).map_err(|e| e.to_string())?;
+    crate::notify_store_changed("workflows");
+    Ok(out)
+}
+
+// ---- Workflow runs ----
+
+/// Start a run. Returns the run id at once; progress arrives as
+/// `workflow-run` events.
+#[tauri::command]
+fn workflow_run(
+    id: String,
+    profile_id: Option<String>,
+    trigger: Option<String>,
+) -> Result<String, String> {
+    workflow_exec::start(&id, profile_id, trigger.as_deref().unwrap_or("manual"))
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn workflow_run_stop(run_id: String) -> Result<(), String> {
+    workflow_exec::cancel(&run_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn workflow_run_pause(run_id: String, paused: bool) -> Result<(), String> {
+    workflow_exec::set_paused(&run_id, paused).map_err(|e| e.to_string())
+}
+
+/// Every run currently in flight.
+#[tauri::command]
+fn workflow_running() -> Vec<workflow_exec::RunState> {
+    workflow_exec::running()
+}
+
+#[tauri::command]
+fn workflow_run_state(run_id: String) -> Option<workflow_exec::RunState> {
+    workflow_exec::state_of(&run_id)
+}
+
+#[tauri::command]
+fn workflow_run_history(filter: workflow_exec::RunFilter) -> Vec<workflow_exec::RunRecord> {
+    workflow_exec::history(filter)
+}
+
+#[tauri::command]
+fn workflow_run_get(run_id: String) -> Option<workflow_exec::RunRecord> {
+    workflow_exec::get_run(&run_id)
+}
+
+#[tauri::command]
+fn workflow_run_clear(workflow_id: String) -> Result<usize, String> {
+    workflow_exec::clear_history(&workflow_id).map_err(|e| e.to_string())
+}
+
+/// Test every mailbox in the pool, for the batch "test all" action.
+#[tauri::command]
+async fn mail_batch_test() -> Result<Vec<mail::MailTest>, String> {
+    let boxes = mail::list().map_err(|e| e.to_string())?;
+    use futures_util::stream::StreamExt;
+    let out: Vec<mail::MailTest> =
+        futures_util::stream::iter(boxes.into_iter().map(|m| async move { mail::test(&m.id).await }))
+            .buffer_unordered(4)
+            .collect()
+            .await;
+    crate::notify_store_changed("mail");
+    Ok(out)
+}
+
 #[cfg(not(test))]
 pub fn run() {
     tauri::Builder::default()
@@ -4067,6 +4757,7 @@ pub fn run() {
             fingerprint_delete,
             fingerprint_dir,
             read_text_file,
+            read_agent_attachment,
             process_list,
             process_kill,
             proxy_list,
@@ -4122,6 +4813,13 @@ pub fn run() {
             net_rule_set_save,
             net_rule_set_delete,
             net_rule_set_apply,
+            cache_whitelist_list,
+            cache_whitelist_set,
+            cache_whitelist_reset,
+            cache_whitelist_auto_learn,
+            project_traffic_stats_reset,
+            cache_whitelist_forget,
+            cache_whitelist_clear_learned,
             net_throttle_get,
             net_throttle_set,
             har_baseline_create,
@@ -4155,6 +4853,13 @@ pub fn run() {
             init_script_inject,
             init_script_remove,
             packet_targets,
+            traffic_stats_targets,
+            traffic_stats_status,
+            traffic_stats_start,
+            traffic_stats_stop,
+            traffic_stats_start_all,
+            traffic_stats_stop_all,
+            traffic_stats_clear,
             packet_status,
             packet_configure,
             packet_list,
@@ -4282,6 +4987,66 @@ pub fn run() {
             proxy_pool_next,
             proxy_pool_resolve,
             proxy_pool_mark_failure,
+            proxy_pool_inspect,
+            proxy_pool_clear_failures,
+            proxy_pool_prune,
+            proxy_pool_assign,
+            proxy_pool_unbind,
+            proxy_pool_export,
+            proxy_pool_import,
+            proxy_sub_list,
+            proxy_sub_save,
+            proxy_sub_delete,
+            proxy_sub_owned_count,
+            proxy_sub_refresh,
+            proxy_sub_refresh_all,
+            proxy_sub_preview,
+            proxy_sub_fetch_preview,
+            proxy_health_stats,
+            proxy_health_records,
+            proxy_health_config_get,
+            proxy_health_config_set,
+            proxy_health_sweep,
+            proxy_health_batch,
+            proxy_health_retry,
+            mail_list,
+            mail_save,
+            mail_delete,
+            mail_stats,
+            mail_messages,
+            mail_message_body,
+            mail_find_code,
+            mail_wait_code,
+            mail_set_manual_code,
+            mail_test,
+            mail_test_draft,
+            mail_create_temp,
+            mail_imap_presets,
+            mail_pool_allocate,
+            mail_pool_release,
+            mail_pool_release_all,
+            mail_pool_release_account,
+            mail_batch_test,
+            workflow_list,
+            workflow_get,
+            workflow_save,
+            workflow_delete,
+            workflow_duplicate,
+            workflow_node_catalog,
+            workflow_validate,
+            workflow_version_push,
+            workflow_version_restore,
+            workflow_version_delete,
+            workflow_export,
+            workflow_import,
+            workflow_run,
+            workflow_run_stop,
+            workflow_run_pause,
+            workflow_running,
+            workflow_run_state,
+            workflow_run_history,
+            workflow_run_get,
+            workflow_run_clear,
             sms_settings_get,
             sms_settings_set,
             sms_profile,
@@ -4393,6 +5158,11 @@ pub fn run() {
 
             // Scheduled tasks (定时任务养号) run regardless of the API toggle.
             scheduler::ensure_running();
+
+            // Proxy health monitor: periodic probe sweep + subscription
+            // refresh. Shares the scheduler's supervisor pattern so a
+            // panicking sweep cannot take the loop down.
+            proxy_health::ensure_running();
 
             // Auto-project TTL reaper: API/Agent-auto-created projects are
             // removed (together with their shared cache) once they sit idle

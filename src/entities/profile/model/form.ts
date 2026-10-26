@@ -6,6 +6,17 @@ import {
 } from "../../../shared/constants";
 import { deriveAcceptLanguage, deriveLanguagesArray } from "../../../shared/lib/utils";
 
+/// Chrome quantises navigator.deviceMemory: the real RAM is rounded up to the
+/// nearest power of two and hard-capped at 8 GiB, so the only values a genuine
+/// browser can report are 0.25 / 0.5 / 1 / 2 / 4 / 8. Legacy profiles written by
+/// older builds carry 16 / 32, which no real Chrome ever emits — snap them here
+/// so the editor and the saved payload both show a stock value.
+const DM_STEPS = [0.25, 0.5, 1, 2, 4, 8];
+export const snapDeviceMemory = (v?: number | null): number => {
+  if (!v || v <= 0) return 8;
+  return DM_STEPS.find((s) => s >= v) ?? 8;
+};
+
 export const defaultForm = (): ProfileForm => ({
   id: "",
   name: "",
@@ -26,7 +37,9 @@ export const defaultForm = (): ProfileForm => ({
   user_agent:
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
   hardware_concurrency: 8,
-  device_memory: 16,
+  // Chrome caps navigator.deviceMemory at 8, so 8 is the only truthful value for
+  // any machine with 8 GB or more. 16/32 are values the real browser never emits.
+  device_memory: 8,
   // Empty = inherit donor; setGpu refreshes via enrich_picks_for_preset.
   platform_version: "",
   device_mode: "desktop",
@@ -77,7 +90,7 @@ export function fromStored(stored: any): ProfileForm {
   f.gpu_preset_id = stored?._meta?.gpu_preset_id ?? "";
   f.user_agent = stored?.navigator?.user_agent ?? f.user_agent;
   f.hardware_concurrency = stored?.navigator?.hardware_concurrency ?? 8;
-  f.device_memory = stored?.navigator?.device_memory ?? 16;
+  f.device_memory = snapDeviceMemory(stored?.navigator?.device_memory);
   f.platform_version = stored?.navigator?.platform_version ?? "";
   // Mobile is authoritative on disk via _meta.device_mode or client_hints.mobile.
   const chMobile = stored?.client_hints?.mobile === true;

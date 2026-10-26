@@ -226,7 +226,7 @@ pub async fn import_url(raw: &str) -> Result<ExtensionEntry> {
     let client = reqwest::Client::builder()
         .user_agent(format!(
             "Mozilla/5.0 Chrome/{}",
-            crate::runtime::CHROMIUM_VERSION
+            crate::runtime::chromium_version()
         ))
         .build()?;
     let resp = client
@@ -266,7 +266,7 @@ fn resolve_download_url(raw: &str) -> Result<String> {
     if let Some(id) = webstore_id(raw) {
         return Ok(format!(
             "https://clients2.google.com/service/update2/crx?response=redirect&acceptformat=crx2,crx3&prodversion={}&x=id%3D{}%26uc",
-            crate::runtime::CHROMIUM_VERSION,
+            crate::runtime::chromium_version(),
             id,
         ));
     }

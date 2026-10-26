@@ -6,7 +6,10 @@
 use forxybrowser_lib::coherence::{
     check_static, normalize_plat, platform_matches, platform_value_matches, score, CoherenceIssue,
 };
-use forxybrowser_lib::{http_cache_stats as hcs, set_config_root_for_test, set_data_root};
+use forxybrowser_lib::{
+    agent_media as am, http_cache_stats as hcs, packet_ai as pai, packet_store as ps,
+    public_cache as pc, set_config_root_for_test, set_data_root,
+};
 use serde_json::{json, Map, Value};
 
 const UA_WIN: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
@@ -253,6 +256,1169 @@ fn http_cache_stats_net_bytes_and_last_run_snapshot() {
 
     set_data_root(None);
     let _ = fs::remove_dir_all(&root);
+}
+
+/// 净流量按 resourceType 的分解账：随 session/last_run/累计文件一起出去，
+/// 不再只是 stderr 里打一句就丢。
+#[test]
+fn http_cache_stats_net_by_type_breakdown() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("netbytype");
+    set_data_root(Some(root.clone()));
+    fs::create_dir_all(root.join("projects").join("p4")).unwrap();
+
+    hcs::bump_net_typed(Some("p4"), "profT", 3_000, "Script");
+    hcs::bump_net_typed(Some("p4"), "profT", 1_000, "Stylesheet");
+    hcs::bump_net_typed(Some("p4"), "profT", 2_000, ""); // 无类型 -> other
+    hcs::bump_net_typed(Some("p4"), "profT", 0, "Image"); // 0 不入账
+
+    let s = hcs::session_by_project().get("p4").cloned().unwrap();
+    assert_eq!(s.net_bytes, 6_000);
+    assert_eq!(s.net_by_type.get("Script"), Some(&3_000));
+    assert_eq!(s.net_by_type.get("other"), Some(&2_000));
+    assert_eq!(s.net_by_type.get("Image"), None);
+
+    // flush 后累计文件与 last_run 都带分解账（MB 视图给前端）
+    hcs::flush_profile("profT");
+    let v = hcs::project_stats("p4");
+    assert_eq!(v.pointer("/total/net_by_type/Script").and_then(|x| x.as_u64()), Some(3_000));
+    assert_eq!(v.pointer("/total/net_by_type_mb/Script").and_then(|x| x.as_f64()), Some(0.0));
+    assert_eq!(v.pointer("/last_run/net_by_type/Stylesheet").and_then(|x| x.as_u64()), Some(1_000));
+    // 合并视图（累计 + 会话）也带分解账
+    assert_eq!(v.pointer("/net_by_type/other").and_then(|x| x.as_u64()), Some(2_000));
+
+    // 旧版累计文件（没有 net_by_type 字段）仍能读回：serde default 生效
+    fs::write(
+        root.join("projects").join("p4").join("http-cache-stats.json"),
+        r#"{"hits":5,"mem_hits":0,"misses":2,"saved_bytes":100,"public_hits":1,"net_bytes":2048}"#,
+    )
+    .unwrap();
+    let v = hcs::project_stats("p4");
+    assert_eq!(v.pointer("/total/hits").and_then(|x| x.as_u64()), Some(5));
+    assert!(v.pointer("/total/net_by_type").is_some());
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 全局公共缓存的落盘判定：白名单前缀 + 静态 resourceType 之外，
+/// 「不透明二进制 MIME（octet-stream / 旧式字体类型）+ 静态扩展名」也要放行
+/// —— cdn.openai.com 的 OpenAISans 字体就是 application/octet-stream
+/// （实测 2026-09-22），纯 MIME 判定会把 ~0.6MB 字体挡在缓存外，每轮重下。
+#[test]
+fn public_cache_accepts_octet_stream_static_assets_by_extension() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("pubcache");
+    let _ = pc::reset_whitelist();
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    let pc = pc::reset_whitelist().expect("defaults");
+    assert!(pc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) >= 4);
+    let wl = pc::whitelist_prefixes();
+    assert!(wl.iter().any(|p| p == "https://cdn.openai.com/"));
+
+    // 真实响应头：字体本体是 octet-stream + max-age=31536000
+    let font = "https://cdn.openai.com/common/fonts/openai-sans/v3/OpenAISans-Medium.woff2";
+    assert!(pc::eligible(font, "GET", "Font"));
+    assert!(pc::is_cachable_static(font, "application/octet-stream"));
+    assert!(pc::is_cachable_static(font, "binary/octet-stream"));
+    let body = vec![0x77u8, 0x4f, 0x46, 0x32];
+    let stored = pc::store(
+        font,
+        200,
+        &[
+            json!({ "name": "Content-Type", "value": "application/octet-stream" }),
+            json!({ "name": "Cache-Control", "value": "public, max-age=31536000" }),
+        ],
+        &body,
+        Some("p1"),
+        "profF",
+    )
+    .expect("store");
+    assert!(stored, "字体应当落盘");
+    let hit = pc::lookup(font).expect("lookup hit");
+    assert_eq!(hit.body, body);
+    // TTL 上限 30 天（对齐 CDN 的 max-age，旧的 7 天上限会让周级间隔的
+    // 批量注册把全部静态资源重下）
+    let ttl = hit.entry.expires_at - hit.entry.fetched_at;
+    assert_eq!(ttl, pc::DEFAULT_TTL_SECS);
+    assert_eq!(ttl, 30 * 24 * 60 * 60);
+    // 回放头里绝不带 Set-Cookie，且保留 content-type
+    assert!(hit.entry.headers.iter().all(|[n, _]| !n.eq_ignore_ascii_case("set-cookie")));
+
+    // 扩编兜底不能变成通用放行：非静态扩展名 / 白名单之外一律拒绝
+    let json_url = "https://cdn.openai.com/common/fonts/openai-sans/v2/openai-sans-regular.full.typeface.json";
+    assert!(pc::eligible(json_url, "GET", "Other"));
+    assert!(!pc::is_cachable_static(json_url, "application/octet-stream"));
+    assert!(!pc::store(json_url, 200, &[
+        json!({ "name": "Content-Type", "value": "application/octet-stream" }),
+    ], b"{}", Some("p1"), "profF").expect("store"));
+    assert!(pc::lookup(json_url).is_none());
+    // application/json 永远不缓存（动态数据）
+    assert!(!pc::is_cachable_static("https://cdn.openai.com/api/data.js", "application/json"));
+    // 白名单之外：连静态类型都不放行
+    assert!(!pc::eligible("https://evil.example.com/x.js", "GET", "Script"));
+    assert!(!pc::is_cachable_static("https://evil.example.com/x.woff2", "application/octet-stream"));
+    // 非 GET / 动态 resourceType 依旧拒绝
+    assert!(!pc::eligible(font, "POST", "Font"));
+    assert!(!pc::eligible(font, "GET", "XHR"));
+    // 白名单下的 SV G 被引擎标成 Other 也要认（旧账：sprites-*.svg 曾整批漏掉）
+    assert!(pc::eligible("https://chatgpt.com/cdn/assets/sprites-core-ba6869f7.svg", "GET", "Other"));
+    // 带会话 cookie 的响应一票否决，技术性 cookie 剥离后放行
+    let sc = |v: &str| json!({ "name": "set-cookie", "value": v });
+    assert!(pc::has_disallowed_set_cookie(&[sc("sessionid=x; Path=/")]));
+    assert!(!pc::has_disallowed_set_cookie(&[sc("__cf_bm=x; Path=/")]));
+
+    // max-age=0 不落盘（parse_max_age 的路径）
+    assert!(!pc::store(font, 200, &[
+        json!({ "name": "Content-Type", "value": "application/octet-stream" }),
+        json!({ "name": "Cache-Control", "value": "no-cache, max-age=0" }),
+    ], &body, Some("p1"), "profF").expect("store"));
+
+    let _ = pc::reset_whitelist();
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 白名单读写：校验（https + 有效域名）、去重去空、持久化到
+/// cache-whitelist.json、恢复默认。
+#[test]
+fn public_cache_whitelist_roundtrip_and_validation() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("whitelist");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+
+    let out = pc::set_whitelist(vec![
+        "  https://cdn.example.com/  ".into(),
+        "https://cdn.example.com/".into(), // 去重
+        "   ".into(),                      // 去空
+    ])
+    .expect("set");
+    assert_eq!(out.get("count").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(pc::whitelist_prefixes(), vec!["https://cdn.example.com/".to_string()]);
+    let saved = fs::read_to_string(root.join("cache-whitelist.json")).expect("persisted");
+    assert!(saved.contains("https://cdn.example.com/"));
+
+    // 非法前缀：非 https / 没有点号的域名
+    assert!(pc::set_whitelist(vec!["http://cdn.example.com/".into()]).is_err());
+    assert!(pc::set_whitelist(vec!["https://localhost/".into()]).is_err());
+    // 校验失败不应改动已生效的白名单
+    assert_eq!(pc::whitelist_prefixes(), vec!["https://cdn.example.com/".to_string()]);
+
+    // 恢复默认：文件被默认值覆盖，且默认前缀里包含注册流程用到的三家 CDN
+    let out = pc::reset_whitelist().expect("reset");
+    assert!(out.get("count").and_then(|v| v.as_u64()).unwrap_or(0) >= 4);
+    for p in [
+        "https://chatgpt.com/cdn/",
+        "https://chatgpt.com/unauth-mweb/assets/",
+        "https://cdn.oaistatic.com/",
+        "https://auth-cdn.oaistatic.com/",
+        "https://cdn.openai.com/",
+    ] {
+        assert!(pc::whitelist_prefixes().iter().any(|x| x == p), "missing default {p}");
+    }
+
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 诊断事件带 URL：拒绝原因只留计数回答不了「是哪一条」，stats() 里给出
+/// 最近若干条（环形，最新在前，上限固定）。
+#[test]
+fn public_cache_recent_events_carry_urls() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("recent");
+    set_data_root(Some(root.clone()));
+    pc::reset_counters();
+    pc::bump_event_url(
+        "reject:content-type",
+        "https://cdn.openai.com/x.typeface.json",
+        Some("p1"),
+        "profR",
+    );
+    let s = pc::stats();
+    assert_eq!(s.pointer("/events/reject:content-type").and_then(|v| v.as_u64()), Some(1));
+    let recent = s.get("recent_events").and_then(|v| v.as_array()).expect("recent_events");
+    let first = recent.first().expect("one event");
+    assert_eq!(first.get("url").and_then(|v| v.as_str()), Some("https://cdn.openai.com/x.typeface.json"));
+    assert_eq!(first.get("event").and_then(|v| v.as_str()), Some("reject:content-type"));
+    assert_eq!(first.get("project").and_then(|v| v.as_str()), Some("p1"));
+    assert!(first.get("ts").and_then(|v| v.as_str()).is_some());
+    // 环形上限：塞 60 条只剩 40，最新在前
+    for i in 0..60 {
+        pc::bump_event_url("reject:too-big", &format!("https://chatgpt.com/cdn/{i}.js"), None, "profR");
+    }
+    let s = pc::stats();
+    let recent = s.get("recent_events").and_then(|v| v.as_array()).expect("recent_events");
+    assert_eq!(recent.len(), 40);
+    assert!(recent[0].get("url").and_then(|v| v.as_str()).unwrap().ends_with("59.js"));
+    assert_eq!(s.pointer("/events/reject:too-big").and_then(|v| v.as_u64()), Some(60));
+    pc::reset_counters();
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 缓存回放的头必须与真实 body 一致：本引擎的 `Fetch.getResponseBody` 返回的是
+/// **已解压** 的 body（实测 2026-09-22：2371 条声明 br 的条目，0 条 body 真的是
+/// brotli 流），而响应头仍带 `content-encoding: br`。原样回放等于让浏览器去解压
+/// 一份明文 —— 靠引擎"fulfill 的 body 原样使用"才没出事。
+#[test]
+fn public_cache_drops_stale_content_encoding() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("encoding");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    pc::reset_whitelist().expect("defaults");
+
+    let plain: Vec<u8> = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec();
+    let hdr = |n: &str, v: &str| [n.to_string(), v.to_string()];
+
+    // 落盘路径：content-length（压缩后的长度）与 body 长度不一致 → 已解压 → 丢掉头
+    let stored = pc::strip_stale_content_encoding(
+        &[
+            hdr("Content-Type", "image/svg+xml"),
+            hdr("Content-Encoding", "br"),
+            hdr("Cache-Control", "public, max-age=31536000"),
+        ],
+        &plain,
+        Some(120), // 声明 120 字节压缩流，实际拿到 43 字节明文
+    );
+    assert!(stored.iter().all(|[n, _]| !n.eq_ignore_ascii_case("content-encoding")));
+    assert!(stored.iter().any(|[n, _]| n.eq_ignore_ascii_case("content-type")));
+    assert!(stored.iter().any(|[n, _]| n.eq_ignore_ascii_case("cache-control")));
+
+    // 回放路径（老条目没存 content-length）：明文 body 一律不带头
+    let replayed = pc::strip_stale_content_encoding(
+        &[hdr("Content-Encoding", "br"), hdr("Content-Type", "text/css")],
+        &plain,
+        None,
+    );
+    assert!(replayed.iter().all(|[n, _]| !n.eq_ignore_ascii_case("content-encoding")));
+
+    // 反向：body 确实还是压缩流时必须保留该头，否则浏览器拿到的是压缩垃圾
+    let gz = [0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02, 0x03];
+    let kept = pc::strip_stale_content_encoding(
+        &[hdr("Content-Encoding", "gzip"), hdr("Content-Type", "text/css")],
+        &gz,
+        None,
+    );
+    assert!(kept.iter().any(|[n, _]| n.eq_ignore_ascii_case("content-encoding")));
+    // content-length 与 body 一致 = 还压着 → 同样保留
+    let kept2 = pc::strip_stale_content_encoding(
+        &[hdr("Content-Encoding", "gzip")],
+        &gz,
+        Some(gz.len() as u64),
+    );
+    assert!(kept2.iter().any(|[n, _]| n.eq_ignore_ascii_case("content-encoding")));
+    // 没有 content-encoding 的条目不受影响
+    let untouched = pc::strip_stale_content_encoding(&[hdr("Content-Type", "image/webp")], &plain, Some(1));
+    assert_eq!(untouched.len(), 1);
+
+    // 端到端：store() 写出来的条目里不能再有那个假声明，且 body 仍能原样取回
+    let url = "https://chatgpt.com/cdn/assets/probe-strip.br.js";
+    assert!(pc::store(
+        url,
+        200,
+        &[
+            json!({ "name": "Content-Type", "value": "application/javascript" }),
+            json!({ "name": "Content-Encoding", "value": "br" }),
+            json!({ "name": "Content-Length", "value": "500" }),
+            json!({ "name": "Cache-Control", "value": "public, max-age=2592000" }),
+        ],
+        &plain,
+        Some("p1"),
+        "profE",
+    )
+    .expect("store"));
+    let hit = pc::lookup(url).expect("hit");
+    assert_eq!(hit.body, plain);
+    assert!(
+        hit.entry.headers.iter().all(|[n, _]| !n.eq_ignore_ascii_case("content-encoding")),
+        "假的 content-encoding 不该落盘：{:?}",
+        hit.entry.headers
+    );
+    assert!(hit.entry.headers.iter().any(|[n, _]| n.eq_ignore_ascii_case("content-type")));
+
+    pc::reset_counters();
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// entries() 的 URL 过滤不能因为"某一条不匹配"就跳过同目录剩下的文件
+/// （原来是 `continue 'outer`，每个分片只看到开头连续匹配的几条，带查询的
+/// 列表静默少给结果）。分片按 key 前 2 位分目录，所以这里挑一对同分片、
+/// 且不匹配那条文件名（= key 后 62 位）排在匹配那条前面的 URL。
+#[test]
+fn public_cache_entry_search_scans_the_whole_shard() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("search");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    pc::reset_whitelist().expect("defaults");
+
+    // 匹配的那条：URL 里带 needle；注意是「URL 含 needle」而不是文件名。
+    let hit_url = "https://chatgpt.com/cdn/assets/needle-probe-0000.js";
+    let hit_key = pc::cache_key(hit_url);
+    let shard = &hit_key[..2];
+    let hit_suffix = hit_key[2..].to_string();
+    // 同一个分片里放一条不匹配的条目，并让它按文件名排在前面。hash 不好精确
+    // 构造，就顺序试到撞上为止（同前缀 1/16 命中，取最小的那个后缀）。
+    let mut blocker: Option<(String, String)> = None; // (url, suffix)
+    for i in 0..4000 {
+        let u = format!("https://chatgpt.com/cdn/assets/filler-{i}.js");
+        let k = pc::cache_key(&u);
+        if &k[..2] != shard {
+            continue;
+        }
+        let suffix = k[2..].to_string();
+        if suffix >= hit_suffix {
+            continue;
+        }
+        if blocker.as_ref().map(|(_, s)| suffix < *s).unwrap_or(true) {
+            blocker = Some((u, suffix));
+        }
+    }
+    let (blocker_url, blocker_suffix) = blocker.expect("同分片且文件名排在前面的 URL");
+
+    let body = b"/* probe */".to_vec();
+    let hdrs = [
+        json!({ "name": "Content-Type", "value": "application/javascript" }),
+        json!({ "name": "Cache-Control", "value": "public, max-age=3600" }),
+    ];
+    assert!(pc::store(hit_url, 200, &hdrs, &body, Some("p1"), "profS").expect("store hit"));
+    assert!(pc::store(&blocker_url, 200, &hdrs, &body, Some("p1"), "profS").expect("store blocker"));
+    assert!(blocker_suffix < pc::cache_key(hit_url)[2..].to_string());
+
+    let found = pc::entries(Some("needle-probe-0000")).expect("entries");
+    assert_eq!(
+        found.len(),
+        1,
+        "带查询的列表把同目录后面那条匹配漏掉了（命中 {found:?}）"
+    );
+    let url = found[0].get("url").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(url.contains("needle-probe-0000"), "拿到的是 {url}");
+    // 全量列表两条都在
+    assert_eq!(pc::entries(None).expect("all").len(), 2);
+
+    pc::reset_counters();
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 自动学习：非白名单的公开静态目录要被自动收进白名单（手填那部分不动），
+/// 且必须过与落盘同一套闸门、并被 ≥2 个不同 profile 确认过。
+#[test]
+fn public_cache_auto_learns_public_static_dirs() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("autolearn");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    pc::reset_counters();
+    pc::reset_whitelist().expect("defaults");
+    pc::clear_learned().expect("clear");
+    pc::set_auto_learn(true).expect("auto on");
+
+    let url = "https://auth-cdn.example.com/assets/v2/chunk-abc123.js";
+    let ok_headers = json!({
+        "content-type": "application/javascript",
+        "cache-control": "public, max-age=2592000",
+    });
+
+    // 一个 profile 见过：先记着，不落定（防单账号独有资源被跨环境复用）
+    assert!(pc::learn_from_observation(url, 200, &ok_headers, "profA").is_none());
+    assert!(pc::learned_prefixes().is_empty());
+
+    // 第二个 profile 确认：落定并立即生效
+    let learned = pc::learn_from_observation(url, 200, &ok_headers, "profB").expect("learned");
+    assert_eq!(learned, "https://auth-cdn.example.com/assets/v2/");
+    assert!(pc::learned_prefixes().contains(&learned));
+    assert!(pc::whitelist_prefixes().iter().any(|p| p == &learned), "学习结果要参与缓存判定");
+    assert!(pc::eligible("https://auth-cdn.example.com/assets/v2/other.js", "GET", "Script"));
+
+    // 落盘：手填列表没被覆盖，learned / auto_learn 都在
+    let saved = fs::read_to_string(root.join("cache-whitelist.json")).expect("file");
+    assert!(saved.contains("auth-cdn.example.com/assets/v2/"), "{saved}");
+    assert!(saved.contains("\"auto_learn\": true"), "{saved}");
+    assert!(saved.contains("https://cdn.oaistatic.com/"), "手填/默认那部分不能被覆盖：{saved}");
+
+    // 已覆盖的目录不重复学：默认白名单里的目录（含本轮的 unauth-mweb）直接跳过
+    assert!(pc::learn_from_observation(
+        "https://auth-cdn.example.com/assets/v2/other.js",
+        200,
+        &ok_headers,
+        "profC"
+    )
+    .is_none());
+    for p in ["pD1", "pD2"] {
+        assert!(
+            pc::learn_from_observation(
+                "https://chatgpt.com/unauth-mweb/assets/other.js",
+                200,
+                &ok_headers,
+                p
+            )
+            .is_none(),
+            "已被默认白名单覆盖的目录不该再学：{p}"
+        );
+    }
+
+    // 闸门：query（可能带账号签名）/ 非静态 MIME / 非 200 / 会话 Cookie / no-store
+    assert!(pc::learn_from_observation("https://a.example.com/x/chunk.js?token=1", 200, &ok_headers, "p1").is_none());
+    assert!(pc::learn_from_observation(
+        "https://a.example.com/x/api.json",
+        200,
+        &json!({ "content-type": "application/json" }),
+        "p1"
+    )
+    .is_none());
+    assert!(pc::learn_from_observation("https://a.example.com/x/chunk.js", 404, &ok_headers, "p1").is_none());
+    assert!(pc::learn_from_observation(
+        "https://a.example.com/x/chunk.js",
+        200,
+        &json!({ "content-type": "application/javascript", "set-cookie": "sessionid=abc; Path=/" }),
+        "p1"
+    )
+    .is_none());
+    assert!(pc::learn_from_observation(
+        "https://a.example.com/x/chunk.js",
+        200,
+        &json!({ "content-type": "application/javascript", "cache-control": "no-store" }),
+        "p1"
+    )
+    .is_none());
+    assert!(pc::learn_from_observation("https://host.example.com/only.js", 200, &ok_headers, "p1").is_none());
+    for p in ["p1", "p2"] {
+        assert!(
+            pc::learn_from_observation("https://host.example.com/only.js", 200, &ok_headers, p).is_none(),
+            "根目录粒度太粗，不学：{p}"
+        );
+    }
+
+    // 关掉开关后不再学（已学到的仍然生效）
+    pc::set_auto_learn(false).expect("auto off");
+    assert!(!pc::auto_learn_enabled());
+    for p in ["pE", "pF"] {
+        assert!(pc::learn_from_observation("https://b.example.com/y/chunk.js", 200, &ok_headers, p).is_none());
+    }
+    assert!(pc::whitelist_prefixes().iter().any(|p| p == &learned), "关掉开关不影响已学到的");
+
+    // 忘掉单条 / 清空
+    pc::forget_learned(&learned).expect("forget");
+    assert!(pc::learned_prefixes().is_empty());
+    assert!(!pc::whitelist_prefixes().iter().any(|p| p == &learned));
+    pc::set_auto_learn(true).ok();
+
+    pc::reset_counters();
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 未预置白名单的公开静态响应也应能被被动捕获；只有在目录经两个
+/// profile 验证后，才进入请求阶段回放。私有/带签名的资源始终不共享。
+#[test]
+fn public_cache_observes_unlisted_public_static_assets() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("observe-public-static");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    pc::reset_whitelist().expect("defaults");
+    pc::clear_learned().expect("clear");
+    pc::set_auto_learn(true).expect("auto on");
+
+    let url = "https://assets.example.com/build/app-abc123.js";
+    let headers = json!({
+        "content-type": "application/javascript",
+        "cache-control": "public, max-age=3600",
+    });
+    assert!(!pc::eligible(url, "GET", "Script"));
+    assert!(pc::observed_capture_eligible(url, 200, &headers, "GET", "Script"));
+    assert!(pc::observed_capture_eligible(
+        "https://assets.example.com/build/font.woff2",
+        200,
+        &json!({"content-type":"application/octet-stream","cache-control":"public, max-age=3600"}),
+        "GET",
+        "Font",
+    ));
+    assert!(pc::observed_capture_eligible(
+        "https://assets.example.com/build/icons.svg",
+        200,
+        &json!({"content-type":"image/svg+xml","cache-control":"public, max-age=3600"}),
+        "GET",
+        "Other",
+    ));
+    assert!(!pc::is_observable_static(
+        "https://assets.example.com/api/account",
+        "Other",
+        "application/json",
+    ));
+    let list = vec![
+        json!({ "name": "content-type", "value": "application/javascript" }),
+        json!({ "name": "cache-control", "value": "public, max-age=3600" }),
+    ];
+    assert!(pc::store(url, 200, &list, b"console.log(1)", None, "profA").unwrap());
+    assert!(pc::lookup(url).is_some(), "first response body should be saved");
+    assert!(pc::store(
+        "https://assets.example.com/build/font.woff2",
+        200,
+        &[
+            json!({"name":"content-type","value":"application/octet-stream"}),
+            json!({"name":"cache-control","value":"public, max-age=3600"}),
+        ],
+        b"font-body",
+        None,
+        "profA",
+    ).unwrap());
+    assert!(pc::learn_from_observation(url, 200, &headers, "profA").is_none());
+    assert!(pc::learn_from_observation(url, 200, &headers, "profB").is_some());
+    assert!(pc::eligible(url, "GET", "Script"), "next run can replay it");
+
+    for (bad_url, status, bad_headers, method, rt) in [
+        (url, 200, json!({"content-type":"application/javascript","cache-control":"private, max-age=3600"}), "GET", "Script"),
+        (url, 200, json!({"content-type":"application/javascript","cache-control":"no-store"}), "GET", "Script"),
+        (url, 200, json!({"content-type":"application/javascript","cache-control":"public, max-age=3600","vary":"Cookie"}), "GET", "Script"),
+        (url, 200, json!({"content-type":"application/javascript","cache-control":"public, max-age=3600","set-cookie":"sid=x; Path=/"}), "GET", "Script"),
+        (url, 200, json!({"content-type":"application/javascript","cache-control":"public, max-age=3600","set-cookie":"__cf_bm=x; Path=/\nsid=x; Path=/"}), "GET", "Script"),
+        (url, 200, json!({"content-type":"application/javascript","cache-control":"max-age=3600"}), "GET", "Script"),
+        ("https://assets.example.com/build/app.js?token=x", 200, headers.clone(), "GET", "Script"),
+        (url, 200, headers.clone(), "POST", "Script"),
+        (url, 200, headers.clone(), "GET", "XHR"),
+        (url, 404, headers.clone(), "GET", "Script"),
+    ] {
+        assert!(!pc::observed_capture_eligible(bad_url, status, &bad_headers, method, rt));
+    }
+
+    pc::clear_learned().expect("clear learned");
+    pc::reset_whitelist().expect("restore defaults");
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn public_cache_does_not_reuse_private_or_stale_responses() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("policy");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    pc::reset_whitelist().unwrap();
+    pc::clear_learned().unwrap();
+    let base = |cache_control: &str| vec![
+        json!({ "name": "Content-Type", "value": "application/javascript" }),
+        json!({ "name": "Cache-Control", "value": cache_control }),
+    ];
+    let url = "https://cdn.oaistatic.com/policy.js";
+    for status in [206, 404] {
+        assert!(!pc::store(url, status, &base("public, max-age=3600"), b"asset", None, "p").unwrap());
+        assert!(pc::lookup(url).is_none());
+    }
+    for (name, cc) in [
+        ("private", "private, max-age=3600"),
+        ("no-cache", "no-cache"),
+        ("shared-stale", "max-age=3600, s-maxage=0"),
+    ] {
+        assert!(!pc::store(url, 200, &base(cc), b"asset", None, "p").unwrap(), "{name}");
+        assert!(pc::lookup(url).is_none(), "{name}");
+    }
+    let mut varied = base("public, max-age=3600");
+    varied.push(json!({ "name": "Vary", "value": "Cookie" }));
+    assert!(!pc::store(url, 200, &varied, b"asset", None, "p").unwrap());
+
+    assert!(pc::store(url, 200, &base("public, max-age=5"), b"asset", None, "p").unwrap());
+    let entry = pc::lookup(url).unwrap().entry;
+    assert_eq!(entry.expires_at - entry.fetched_at, 5);
+
+    let aged_url = "https://cdn.oaistatic.com/aged.js";
+    let mut aged = base("public, max-age=120");
+    aged.push(json!({ "name": "Age", "value": "115" }));
+    assert!(pc::store(aged_url, 200, &aged, b"asset", None, "p").unwrap());
+    let entry = pc::lookup(aged_url).unwrap().entry;
+    assert_eq!(entry.expires_at - entry.fetched_at, 5);
+
+    pc::reset_counters();
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn public_cache_ignores_legacy_entries_without_request_policy() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("legacy-cache");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    pc::reset_whitelist().unwrap();
+    let url = "https://cdn.oaistatic.com/legacy.js";
+    let headers = [
+        json!({ "name": "Content-Type", "value": "application/javascript" }),
+        json!({ "name": "Cache-Control", "value": "public, max-age=3600" }),
+    ];
+    assert!(pc::store(url, 200, &headers, b"old", None, "p").unwrap());
+    let key = pc::cache_key(url);
+    let meta = root.join("global-cache").join(&key[..2])
+        .join(format!("{}.meta.json", &key[2..]));
+    let mut old: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("body_sha256");
+    fs::write(&meta, serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(pc::lookup(url).is_none(), "legacy entries cannot prove Vary was safe");
+    assert!(meta.exists(), "keep legacy data until a fresh response replaces it");
+
+    pc::reset_counters();
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn public_cache_rejects_a_mismatched_body_and_meta_pair() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("corrupt-cache");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    pc::reset_whitelist().unwrap();
+    let url = "https://cdn.oaistatic.com/integrity.js";
+    let headers = [
+        json!({ "name": "Content-Type", "value": "application/javascript" }),
+        json!({ "name": "Cache-Control", "value": "public, max-age=3600" }),
+    ];
+    assert!(pc::store(url, 200, &headers, b"original", None, "p").unwrap());
+    let key = pc::cache_key(url);
+    let dir = root.join("global-cache").join(&key[..2]);
+    let body = dir.join(format!("{}.bin", &key[2..]));
+    let meta = dir.join(format!("{}.meta.json", &key[2..]));
+    fs::write(&body, b"tampered").unwrap();
+    assert!(pc::lookup(url).is_none());
+    assert!(!body.exists() && !meta.exists());
+
+    pc::reset_counters();
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn public_cache_concurrent_writes_keep_body_and_meta_together() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("concurrent-cache");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+    pc::reset_whitelist().unwrap();
+    let url = "https://cdn.oaistatic.com/concurrent.js";
+    let headers = |n: u8| vec![
+        json!({ "name": "Content-Type", "value": "application/javascript" }),
+        json!({ "name": "Cache-Control", "value": "public, max-age=3600" }),
+        json!({ "name": "ETag", "value": n.to_string() }),
+    ];
+    pc::store(url, 200, &headers(65), &vec![65; 128 * 1024], None, "warm").unwrap();
+    let start = Arc::new(Barrier::new(4));
+    let done = Arc::new(AtomicUsize::new(0));
+    let bad = Arc::new(AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for n in 65..68u8 {
+        let start = start.clone();
+        let done = done.clone();
+        let bad = bad.clone();
+        let hs = headers(n);
+        writers.push(std::thread::spawn(move || {
+            let body = vec![n; 128 * 1024];
+            start.wait();
+            for _ in 0..40 {
+                if pc::store(url, 200, &hs, &body, None, "writer").is_err() {
+                    bad.store(true, Ordering::SeqCst);
+                }
+            }
+            done.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    start.wait();
+    while done.load(Ordering::SeqCst) < 3 {
+        match pc::lookup(url) {
+            Some(r) => {
+                let tag = r.entry.headers.iter()
+                    .find(|[name, _]| name.eq_ignore_ascii_case("etag"))
+                    .and_then(|[_, value]| value.parse::<u8>().ok());
+                if r.body.len() != r.entry.bytes as usize
+                    || tag.is_none()
+                    || r.body.iter().any(|b| Some(*b) != tag)
+                {
+                    bad.store(true, Ordering::SeqCst);
+                }
+            }
+            None => bad.store(true, Ordering::SeqCst),
+        }
+    }
+    for writer in writers { writer.join().unwrap(); }
+    assert!(!bad.load(Ordering::SeqCst), "concurrent writes corrupted a cache entry");
+
+    pc::reset_counters();
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 抓包台搜索语法在后端要有一份等价实现：agent 的 packets_query 只有一条字符串
+/// 入口，模型照控制台语法写（status:>=400 domain:x.com）时必须筛出同样的结果。
+#[test]
+fn console_query_grammar_parses_like_the_console() {
+    let q = ps::parse_console_query("status:>=400 domain:api.example.com method:post type:json", Some(30));
+    assert_eq!(q.status.as_deref(), Some(">=400"));
+    assert_eq!(q.domain.as_deref(), Some("api.example.com"));
+    assert_eq!(q.method.as_deref(), Some("POST"), "方法统一大写");
+    assert_eq!(q.mime.as_deref(), Some("json"));
+    assert_eq!(q.limit, Some(30));
+    assert!(q.q.is_none(), "全是结构化条件时没有自由文本");
+
+    // 大小/耗时带单位；body: 是显式全文词
+    let q = ps::parse_console_query("larger-than:2kb slower-than:1s body:signature login", None);
+    assert_eq!(q.min_size, Some(2048));
+    assert_eq!(q.slower_than, Some(1000));
+    assert_eq!(q.q.as_deref(), Some("signature login"));
+
+    // 认不出的前缀整条当关键词（与前端 search.ts 一致）
+    let q = ps::parse_console_query("weird:thing status:5xx", None);
+    assert_eq!(q.status.as_deref(), Some("5xx"));
+    assert_eq!(q.q.as_deref(), Some("weird:thing"));
+
+    // 空串 / 只有空白：不产生任何条件
+    let q = ps::parse_console_query("   ", None);
+    assert!(q.status.is_none() && q.q.is_none() && q.mime.is_none());
+}
+
+/// 「最近一次运行」快照不能被 worker 重启切碎：同一次运行（同一 profile）的
+/// 后续 flush 必须累加。实测覆盖会导致快照里 public_hits=0、misses 只有后半段，
+/// UI 上就变成「缓存一直在命中，消耗却和命中量同量级」的错账。
+#[test]
+fn last_run_accumulates_across_flushes_of_one_run() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("lastrun-merge");
+    set_data_root(Some(root.clone()));
+    fs::create_dir_all(root.join("projects").join("p9")).unwrap();
+
+    // 同一次运行的前半段：公共缓存命中了 487 个资源
+    for _ in 0..487 {
+        hcs::bump_public(Some("p9"), "profRun", 120_000);
+    }
+    hcs::flush_profile("profRun"); // worker 重启 → 第一次 flush
+    let v = hcs::project_stats("p9");
+    assert_eq!(v.pointer("/last_run/public_hits").and_then(|x| x.as_u64()), Some(487));
+
+    // 后半段：只有少量真实下载 + 流量（模拟 worker 重启后继续跑）
+    hcs::bump(Some("p9"), "profRun", false, false, 0);
+    hcs::bump_net_typed(Some("p9"), "profRun", 900_000, "Script");
+    hcs::flush_profile("profRun"); // 第二次 flush
+    let v = hcs::project_stats("p9");
+    // 累加而不是覆盖：487 次命中 + 后半段的 1 次未命中
+    assert_eq!(v.pointer("/last_run/public_hits").and_then(|x| x.as_u64()), Some(487));
+    assert_eq!(v.pointer("/current/public_hits").and_then(|x| x.as_u64()), Some(487), "current 回退到 last_run 也要完整");
+    assert_eq!(v.pointer("/last_run/misses").and_then(|x| x.as_u64()), Some(1));
+    assert_eq!(v.pointer("/last_run/net_bytes").and_then(|x| x.as_u64()), Some(900_000));
+    assert_eq!(v.pointer("/last_run/profile_id").and_then(|x| x.as_str()), Some("profRun"));
+
+    // 换 profile = 新的一次运行：覆盖，不能把上一次的命中带过来
+    hcs::bump(Some("p9"), "profNext", false, false, 0);
+    hcs::flush_profile("profNext");
+    let v = hcs::project_stats("p9");
+    assert_eq!(v.pointer("/last_run/public_hits").and_then(|x| x.as_u64()), Some(0));
+    assert_eq!(v.pointer("/last_run/misses").and_then(|x| x.as_u64()), Some(1));
+    assert_eq!(v.pointer("/last_run/profile_id").and_then(|x| x.as_str()), Some("profNext"));
+
+    hcs::reset_project("p9");
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 只重置流量统计：累计与 lastrun 清零，**磁盘缓存必须原样留着**。
+#[test]
+fn traffic_stats_reset_keeps_the_cache() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("stats-reset");
+    set_data_root(Some(root.clone()));
+    let pdir = root.join("projects").join("p7");
+    fs::create_dir_all(&pdir).unwrap();
+    // 造一份"磁盘缓存"（模拟 Chromium 分片目录）与两份统计文件
+    let shard = pdir.join("http-cache").join("shard-00").join("Cache_Data");
+    fs::create_dir_all(&shard).unwrap();
+    fs::write(shard.join("data_0"), b"cached-bytes").unwrap();
+    hcs::bump(Some("p7"), "profZ", false, false, 0);
+    hcs::bump_net_typed(Some("p7"), "profZ", 1_000, "Script");
+    hcs::flush_profile("profZ");
+    assert!(pdir.join("http-cache-stats.json").exists());
+    assert!(pdir.join("http-cache-lastrun.json").exists());
+
+    let out = hcs::reset_stats("p7");
+    assert_eq!(out.get("removed_files").and_then(|v| v.as_u64()), Some(2));
+    assert!(!pdir.join("http-cache-stats.json").exists(), "累计文件应删除");
+    assert!(!pdir.join("http-cache-lastrun.json").exists(), "快照应删除");
+    assert!(shard.join("data_0").exists(), "缓存文件必须原样保留");
+
+    // 统计清零后视图归零，但缓存目录仍在
+    let v = hcs::project_stats("p7");
+    assert_eq!(v.pointer("/total/net_bytes").and_then(|x| x.as_u64()), Some(0));
+    assert_eq!(v.pointer("/current/net_bytes").and_then(|x| x.as_u64()), Some(0));
+    assert!(shard.exists());
+
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 本地合成响应的判据来自回放响应头，不再依赖 session::requestId 对齐。
+/// "本地合成"的三层判据：Network 侧 id 最可靠（Fetch 侧的 id 与它不同源）。
+#[test]
+fn served_locally_matches_by_network_id_first() {
+    use std::collections::HashSet;
+    let mut fulfilled: HashSet<String> = HashSet::new();
+    let mut fulfilled_rid: HashSet<String> = HashSet::new();
+    let mut synthesized: HashSet<String> = HashSet::new();
+
+    // 实测场景：Fetch.fulfillRequest 的 id 与 Network 事件的 id 不是同一个
+    fulfilled.insert("sess1::fetch-id".to_string());
+    synthesized.insert("sess1::net-id".to_string());
+    assert!(pc::is_served_locally(
+        "sess1::net-id",
+        "net-id",
+        &mut fulfilled,
+        &mut fulfilled_rid,
+        &mut synthesized
+    ));
+    // 命中即移除，同一 requestId 的重复事件不会再命中
+    assert!(!pc::is_served_locally(
+        "sess1::net-id",
+        "net-id",
+        &mut fulfilled,
+        &mut fulfilled_rid,
+        &mut synthesized
+    ));
+
+    // 只记了裸 requestId（session 失配的兜底）也能命中
+    fulfilled_rid.insert("rid-only".to_string());
+    assert!(pc::is_served_locally(
+        "other-session::rid-only",
+        "rid-only",
+        &mut fulfilled,
+        &mut fulfilled_rid,
+        &mut synthesized
+    ));
+    assert!(!pc::is_served_locally(
+        "other-session::rid-only",
+        "rid-only",
+        &mut fulfilled,
+        &mut fulfilled_rid,
+        &mut synthesized
+    ));
+
+    // 真下载：三个集合都没有 → 不算本地合成（照常计消耗）
+    assert!(!pc::is_served_locally(
+        "sess2::real",
+        "real",
+        &mut fulfilled,
+        &mut fulfilled_rid,
+        &mut synthesized
+    ));
+    // requestId 缺失也不能因为空串误判
+    assert!(!pc::is_served_locally(
+        "sess2::empty",
+        "",
+        &mut fulfilled,
+        &mut fulfilled_rid,
+        &mut synthesized
+    ));
+}
+
+/// A fulfilled response can be reported by Network as "Other" and carry a
+/// different requestId from Fetch. It still must not add its body to net_bytes.
+#[test]
+fn locally_fulfilled_other_response_is_not_network_traffic() {
+    use std::collections::HashSet;
+    let mut fulfilled = HashSet::new();
+    let mut fulfilled_rid = HashSet::new();
+    let mut synthesized = HashSet::new();
+
+    let response = json!({
+        "requestId": "network-42",
+        "type": "Other",
+        "response": { "headers": { "x-forxy-cache": "HIT" } },
+    });
+    assert!(pc::record_synthesized_network_response(
+        &response, "session-1", &mut synthesized
+    ));
+    assert!(pc::is_served_locally(
+        "session-1::network-42", "network-42",
+        &mut fulfilled, &mut fulfilled_rid, &mut synthesized
+    ));
+    assert!(!pc::is_served_locally(
+        "session-1::network-42", "network-42",
+        &mut fulfilled, &mut fulfilled_rid, &mut synthesized
+    ));
+
+    // Some engine builds do not echo the marker in Network.responseReceived.
+    // Fetch.requestPaused.networkId gives the exact Network requestId then.
+    pc::record_fulfilled_network_ids(
+        "session-1", "fetch-7", Some("network-7"),
+        &mut fulfilled, &mut fulfilled_rid,
+    );
+    assert!(pc::is_served_locally(
+        "session-1::network-7", "network-7",
+        &mut fulfilled, &mut fulfilled_rid, &mut synthesized
+    ));
+
+    // A duplicated signal must be consumed together, or the same ID can be
+    // incorrectly excluded a second time after the next request.
+    fulfilled.insert("session-1::network-8".into());
+    synthesized.insert("session-1::network-8".into());
+    assert!(pc::is_served_locally(
+        "session-1::network-8", "network-8",
+        &mut fulfilled, &mut fulfilled_rid, &mut synthesized
+    ));
+    assert!(!pc::is_served_locally(
+        "session-1::network-8", "network-8",
+        &mut fulfilled, &mut fulfilled_rid, &mut synthesized
+    ));
+}
+
+#[test]
+fn synthesized_response_marker_is_recognized() {
+    assert!(pc::is_synthesized_response(&json!({ "x-forxy-cache": "HIT" })));
+    assert!(pc::is_synthesized_response(&json!({ "X-Forxy-Cache": "hit" })));
+    assert!(pc::is_synthesized_response(&json!({ "x-forxy-cache": "MOCK" })));
+    assert!(pc::is_synthesized_response(&json!({ "x-forxy-cache": "rule" })));
+    assert!(!pc::is_synthesized_response(&json!({ "x-forxy-cache": "MISS" })), "未知值不算，避免被站点伪造");
+    assert!(!pc::is_synthesized_response(&json!({ "content-type": "application/javascript" })));
+    assert!(!pc::is_synthesized_response(&json!({})));
+    assert!(!pc::is_synthesized_response(&json!("not an object")));
+}
+
+/// 抓包外发闸门 + 脱敏 + 列表摘要：AI 分析和 agent 的抓包工具共用同一套口径。
+/// 「配好网关但 AI 分析用不了」最常见的原因就是闸门默认关闭，所以错误必须
+/// 给出可操作的指引。
+#[test]
+fn packet_ai_gate_masking_and_brief() {
+    let _g = ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let root = temp_root("packet-ai");
+    set_config_root_for_test(Some(root.clone()));
+    set_data_root(Some(root.clone()));
+
+    // 没有 settings.json 时就是默认值（关闭），错误要指路到设置页
+    let err = pai::ensure_enabled().expect_err("默认必须是关闭的");
+    let msg = err.to_string();
+    assert!(msg.contains("外发分析已关闭"), "{msg}");
+    assert!(msg.contains("设置"), "要指向设置页：{msg}");
+
+    // 脱敏：敏感头与敏感 query 只留前后 4 位，body 截断，二进制体只留说明
+    let rec = json!({
+        "id": "p1",
+        "method": "POST",
+        "url": "https://api.example.com/v1/login?token=abcdefghijklmnop&q=1",
+        "type": "Fetch",
+        "status": 200,
+        "duration_ms": 123,
+        "protocol": "h2",
+        "request_headers": { "Cookie": "session=supersecretvalue", "Accept": "*/*" },
+        "response_headers": { "authorization": "Bearer abcdefghijklmnop" },
+        "post_data": "a".repeat(2_500),
+        "body_text": "b".repeat(2_500),
+    });
+    let sanitized = pai::sanitize_record(&rec);
+    let text = sanitized.to_string();
+    assert!(!text.contains("supersecretvalue"), "cookie 必须脱敏：{text}");
+    assert!(text.contains("sess****alue"), "脱敏保留前后 4 位：{text}");
+    assert!(!text.contains("abcdefghijklmnop"), "token 必须脱敏：{text}");
+    assert!(text.contains("[truncated]"), "超长 body 要截断：{text}");
+    assert!(text.contains("\"Accept\":\"*/*\""), "普通头保持原样：{text}");
+
+    let bin = pai::sanitize_record(&json!({
+        "id": "p2", "method": "GET", "url": "https://a/b.png", "type": "Image",
+        "response_body_b64": "AAAA",
+    }));
+    assert_eq!(bin["response_body"], "<binary body omitted>");
+
+    // 列表摘要：只留判断需要的字段，不带 body/头
+    let brief = pai::brief(&json!({
+        "id": "p3", "seq": 7, "ts": "2026-09-22T00:00:00Z", "method": "GET",
+        "type": "Script", "status": 200, "mime_type": "application/javascript",
+        "url": "https://cdn.example.com/a/b.js?x=1", "encoded_data_length": 4096,
+        "duration_ms": 88, "cached": true,
+        "request_headers": { "cookie": "x" }, "body_text": "secret",
+    }));
+    assert_eq!(brief["id"], "p3");
+    assert_eq!(brief["host"], "cdn.example.com");
+    assert_eq!(brief["status"], 200);
+    assert_eq!(brief["size"], 4096);
+    assert_eq!(brief["cached"], true);
+    assert!(brief.get("body_text").is_none(), "摘要不带 body：{brief}");
+    assert!(brief.get("request_headers").is_none(), "摘要不带头：{brief}");
+
+    set_config_root_for_test(None);
+    set_data_root(None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 内置 AI 助手的图片回灌：工具结果里的图片不能塞进 tool 消息（规范只允许
+/// 字符串），要能识别出来单独走一条 user 消息。
+#[test]
+fn agent_media_extracts_tool_image_payload() {
+    let data_url = "data:image/png;base64,iVBORw0KGgo=";
+    let payload = am::tool_image_payload(
+        "元素 #captcha 的截图",
+        data_url,
+        json!({ "profile_id": "p1", "bytes": 8 }),
+    )
+    .to_string();
+    let (note, url) = am::extract_tool_image(&payload).expect("payload recognized");
+    assert_eq!(url, data_url);
+    assert!(note.contains("#captcha"));
+    // 普通工具结果不会被误判
+    assert!(am::extract_tool_image(r#"{"ok":true,"path":"x.jpg"}"#).is_none());
+    assert!(am::extract_tool_image("not json").is_none());
+    // 非图片的 data URL 也不算
+    let bogus =
+        json!({ am::TOOL_IMAGE_KEY: { "data_url": "data:text/plain;base64,AA" } }).to_string();
+    assert!(am::extract_tool_image(&bogus).is_none());
+}
+
+/// 工具结果的拆分：tool 文本里不能有 base64（规范只允许字符串），图片单独
+/// 返回给调用方，由它在整轮 tool 消息之后回灌成一条 user 消息。
+#[test]
+fn agent_media_splits_tool_text_from_image() {
+    let data_url = "data:image/jpeg;base64,/9j/4AAQ";
+    let payload = am::tool_image_payload(
+        "当前页面截图",
+        data_url,
+        json!({ "profile_id": "p1", "path": "C:/tmp/shot.jpg", "bytes": 7 }),
+    )
+    .to_string();
+    let (text, image) = am::tool_result_parts(&payload, 12_000);
+    assert!(!text.contains("base64"), "tool 文本里不该有 base64：{text}");
+    assert!(text.contains("当前页面截图"));
+    assert!(text.contains("shot.jpg"), "路径要留给用户/模型参考：{text}");
+    let (note, url) = image.expect("图片应单独回灌");
+    assert_eq!(url, data_url);
+    assert!(note.contains("截图"));
+
+    // 普通结果原样返回，不产生图片
+    let (text, image) = am::tool_result_parts(r#"{"ok":true}"#, 12_000);
+    assert_eq!(text, r#"{"ok":true}"#);
+    assert!(image.is_none());
+
+    // 超限图片不随消息发送，但 tool 文本要说明
+    let big = format!("data:image/png;base64,{}", "A".repeat(am::MAX_IMAGE_URL_CHARS + 1));
+    let payload = am::tool_image_payload("超大截图", &big, json!({})).to_string();
+    let (text, image) = am::tool_result_parts(&payload, 12_000);
+    assert!(image.is_none());
+    assert!(text.contains("过大"), "要明确告知未发送：{text}");
+
+    // 截断仍然生效
+    let long = "x".repeat(200);
+    let (text, _) = am::tool_result_parts(&long, 50);
+    assert!(text.ends_with("[truncated]"));
+    assert!(text.chars().count() < 80);
+}
+
+/// 配了纯文本模型时，带图请求的失败要有可读的指引；不带图/不像拒绝的错误
+/// 不能被改写。
+#[test]
+fn agent_media_explains_image_rejections() {
+    let with_image = json!([{ "role": "user", "content": [
+        { "type": "text", "text": "这是什么" },
+        { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA" } },
+    ]}]);
+    let text_only = json!([{ "role": "user", "content": "你好" }]);
+    assert!(am::conversation_has_images(&with_image));
+    assert!(!am::conversation_has_images(&text_only));
+
+    let hinted = am::media_error_hint(&with_image, "upstream 400 Bad Request: invalid content type");
+    assert!(hinted.contains("多模态"), "要指向模型配置：{hinted}");
+    assert!(hinted.contains("invalid content type"), "上游原文要保留：{hinted}");
+
+    // 网络类错误不改写
+    let net = "upstream request failed: connection reset";
+    assert_eq!(am::media_error_hint(&with_image, net), net);
+    // 不带图的消息不改写
+    let plain = "upstream 400 Bad Request";
+    assert_eq!(am::media_error_hint(&text_only, plain), plain);
+}
+
+/// 入站清洗：超限图片降级、未知块丢弃、图片数量封顶、空 content 有兜底。
+#[test]
+fn agent_media_sanitizes_inbound_content() {
+    let big = format!("data:image/png;base64,{}", "A".repeat(am::MAX_IMAGE_URL_CHARS + 1));
+    let ok = "data:image/png;base64,AAAA".to_string();
+    let mut msgs = json!([
+        { "role": "user", "content": [
+            { "type": "text", "text": "这是什么" },
+            { "type": "image_url", "image_url": { "url": ok } },
+            { "type": "image_url", "image_url": { "url": big } },
+            { "type": "image_url", "image_url": { "url": "data:text/html;base64,AA" } },
+            { "type": "weird_block", "foo": 1 },
+        ]},
+        { "role": "user", "content": "纯字符串消息不受影响" },
+        { "role": "user", "content": [ { "type": "text", "text": "   " } ] },
+    ]);
+    let touched = am::sanitize_messages(&mut msgs);
+    assert!(touched > 0, "应当有降级发生");
+    let first = msgs[0]["content"].as_array().unwrap();
+    assert_eq!(
+        first.iter().filter(|b| b["type"] == "image_url").count(),
+        1,
+        "只有合规且未超限的图片能留下: {first:?}"
+    );
+    assert!(first
+        .iter()
+        .any(|b| b["type"] == "text" && b["text"].as_str().unwrap_or("").contains(am::IMAGE_PLACEHOLDER)));
+    assert!(first.iter().all(|b| b["type"] == "text" || b["type"] == "image_url"));
+    assert_eq!(msgs[1]["content"].as_str(), Some("纯字符串消息不受影响"));
+    let third = msgs[2]["content"].as_array().unwrap();
+    assert_eq!(third[0]["text"], am::EMPTY_CONTENT_PLACEHOLDER);
+
+    // 图片数量封顶
+    let mut many = json!([{ "role": "user", "content": (0..am::MAX_IMAGES_PER_MESSAGE + 2)
+        .map(|_| json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,AA" } }))
+        .collect::<Vec<_>>() }]);
+    am::sanitize_messages(&mut many);
+    assert_eq!(
+        many[0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "image_url")
+            .count(),
+        am::MAX_IMAGES_PER_MESSAGE
+    );
+}
+
+/// 压缩与落盘都只看文本视图：图片换成占位文本，base64 既进不了摘要也不会
+/// 写进会话文件。
+#[test]
+fn agent_media_text_views_drop_image_bytes() {
+    let content = json!([
+        { "type": "text", "text": "看这张图" },
+        { "type": "image_url", "image_url": { "url": "data:image/png;base64,QUJD" } },
+    ]);
+    let view = am::text_only_view(&content);
+    assert!(view.contains("看这张图"));
+    assert!(view.contains(am::IMAGE_PLACEHOLDER));
+    assert!(!view.contains("base64"), "文本视图里不该出现 base64：{view}");
+
+    let msgs = json!([{ "role": "user", "content": content }]);
+    let stored = am::strip_images_for_storage(&msgs);
+    let text = serde_json::to_string(&stored).unwrap();
+    assert!(!text.contains("base64"), "落盘视图不该含 base64：{text}");
+    assert!(text.contains(am::IMAGE_PLACEHOLDER));
+    assert!(text.contains("看这张图"));
+
+    // 字符成本：图片按固定折算，不按 base64 长度
+    let cost = am::content_char_cost(&content);
+    assert_eq!(cost, "看这张图".chars().count() + am::IMAGE_CHAR_COST);
+    let huge = json!([{ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", "A".repeat(1_000_000)) } }]);
+    assert_eq!(am::content_char_cost(&huge), am::IMAGE_CHAR_COST);
+    assert_eq!(am::content_char_cost(&json!("abc")), 3);
 }
 
 /// capture_targets 返回落盘 JSONL 的 profile id（含已删的临时 profile），
@@ -2673,7 +3839,7 @@ fn breakpoint_rules_support_multiple_targets_and_hit_budgets() {
 
     // 响应侧规则要落到 Fetch.enable 的 Response-stage pattern 上；不带 `*` 的
     // URL 必须补成 `*x*`，否则 CDP 会当成「完全相等」而永远匹配不上。
-    let pats = fi::bp_fetch_patterns(&pid);
+    let pats = fi::rule_fetch_patterns(&pid).1;
     assert!(
         pats.iter().any(|p| p["urlPattern"] == "*api.example.com*"
             && p["requestStage"] == "Response"),
@@ -2686,7 +3852,7 @@ fn breakpoint_rules_support_multiple_targets_and_hit_budgets() {
     let mut off = mk("r-5xx", "api.example.com", "", &[], "response", ">=400", 0);
     off.enabled = false;
     fi::upsert_breakpoint_rule(&pid, off).expect("upsert");
-    assert!(fi::bp_fetch_patterns(&pid).is_empty());
+    assert!(fi::rule_fetch_patterns(&pid).1.is_empty());
     assert_eq!(fi::list_holds(&pid)["count"], 2, "停用规则不该把已停住的请求丢掉");
 
     // 删除 + 校验。
@@ -2845,4 +4011,217 @@ fn packet_export_formats_scopes_and_redaction() {
 
     // 成功路径不该留下 .part 中间文件。
     assert!(!out_dir.join("all.csv.part").exists(), "临时文件必须被改名掉");
+}
+
+// ---------------------------------------------------------------------------
+// UA-CH / WebGL / 字体：平台一致性与「服务端视角」校验
+// ---------------------------------------------------------------------------
+
+use forxybrowser_lib::coherence::{check_live, webgl_family_mismatch};
+
+const UA_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
+const GL_APPLE: &str = "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)";
+const GL_NVIDIA: &str = "ANGLE (NVIDIA, NVIDIA GeForce GTX 1080 Direct3D11 vs_5_0 ps_5_0, D3D11)";
+
+fn mac_cfg() -> Map<String, Value> {
+    obj(json!({
+        "navigator": {
+            "platform": "macOS",
+            "platform_value": "MacIntel",
+            "user_agent": UA_MAC,
+            "language": "pl-PL"
+        },
+        "client_hints": {
+            "brand": "Google Chrome",
+            "brand_version": "152",
+            "platform_version": "15.6.1",
+            "architecture": "arm",
+            "bitness": "64",
+            "mobile": false
+        },
+        "webgl": { "vendor": "Google Inc. (Apple)", "renderer": GL_APPLE }
+    }))
+}
+
+fn mac_live() -> Value {
+    json!({
+        "platform": "MacIntel",
+        "userAgent": UA_MAC,
+        "language": "pl-PL",
+        "uaClientHints": {
+            "platform": "macOS",
+            "mobile": false,
+            "brands": [
+                { "brand": "Not?A_Brand", "version": "24" },
+                { "brand": "Chromium", "version": "152" },
+                { "brand": "Google Chrome", "version": "152" }
+            ]
+        },
+        "uaClientHintsHigh": {
+            "platformVersion": "15.6.1",
+            "architecture": "arm",
+            "bitness": "64"
+        },
+        "webgl": { "vendor": "Google Inc. (Apple)", "renderer": GL_APPLE },
+        "fonts": ["Arial", "PingFang SC", "SF Pro Display", "Menlo"]
+    })
+}
+
+/// 平台族判定：Apple 的渲染器不能出现在 Windows/Linux 档案上，反之亦然。
+#[test]
+fn webgl_family_matrix() {
+    assert!(webgl_family_mismatch("macOS", GL_NVIDIA, "Google Inc. (NVIDIA)").is_some());
+    assert!(webgl_family_mismatch("macOS", GL_APPLE, "Google Inc. (Apple)").is_none());
+    assert!(webgl_family_mismatch("Windows", GL_APPLE, "Google Inc. (Apple)").is_some());
+    assert!(webgl_family_mismatch("Windows", GL_NVIDIA, "Google Inc. (NVIDIA)").is_none());
+    assert!(webgl_family_mismatch("Linux", GL_NVIDIA, "Google Inc. (NVIDIA)").is_some());
+    // 未知平台不做判断，避免误伤。
+    assert!(webgl_family_mismatch("FreeBSD", GL_NVIDIA, "").is_none());
+}
+
+/// 静态校验：macOS 档案配 NVIDIA/Direct3D 必须报 error（旧实现只认 Apple/Microsoft）。
+#[test]
+fn static_flags_cross_family_gpu() {
+    let mut cfg = mac_cfg();
+    cfg["webgl"] = json!({ "vendor": "Google Inc. (NVIDIA)", "renderer": GL_NVIDIA });
+    let issues = check_static(&cfg);
+    let hit = issues.iter().find(|i| i.field == "webgl.renderer").expect("应报 WebGL 跨族");
+    assert_eq!(hit.severity, "error");
+    assert!(hit.message.contains("macOS"));
+
+    // 同族配置不应报 WebGL 问题。
+    let clean = check_static(&mac_cfg());
+    assert!(clean.iter().all(|i| !i.field.starts_with("webgl")));
+}
+
+/// 服务端视角：Sec-CH-UA-Platform 报 Windows 而配置是 macOS，是硬泄漏。
+#[test]
+fn live_flags_wire_platform_mismatch() {
+    let cfg = mac_cfg();
+    let mut live = mac_live();
+    live["uaClientHints"]["platform"] = json!("Windows");
+    live["httpHeaders"] = json!({
+        "ok": true,
+        "headers": {
+            "user-agent": UA_MAC,
+            "sec-ch-ua-platform": "\"Windows\"",
+            "sec-ch-ua": "\"Not?A_Brand\";v=\"24\", \"Chromium\";v=\"152\", \"Google Chrome\";v=\"152\"",
+            "sec-ch-ua-platform-version": "\"15.6.1\"",
+            "accept-language": "pl-PL,pl;q=0.9"
+        }
+    });
+
+    let issues = check_live(&cfg, &live, false, None);
+    let wire = issues
+        .iter()
+        .find(|i| i.field == "client_hints.platform.wire")
+        .expect("HTTP 层平台不符必须报");
+    assert_eq!(wire.severity, "error");
+    assert!(wire.actual.as_deref().unwrap().contains("Windows"));
+
+    // JS 侧同步也要报。
+    assert!(issues.iter().any(|i| i.field == "client_hints.platform.live"));
+}
+
+/// UA-CH 头一致时不该有 error（GREASE 与版本都对上）。
+#[test]
+fn live_accepts_consistent_wire() {
+    let cfg = mac_cfg();
+    let mut live = mac_live();
+    live["httpHeaders"] = json!({
+        "ok": true,
+        "headers": {
+            "user-agent": UA_MAC,
+            "sec-ch-ua-platform": "\"macOS\"",
+            "sec-ch-ua": "\"Not?A_Brand\";v=\"24\", \"Chromium\";v=\"152\", \"Google Chrome\";v=\"152\"",
+            "sec-ch-ua-platform-version": "\"15.6.1\"",
+            "accept-language": "pl-PL,pl;q=0.9"
+        }
+    });
+    let issues = check_live(&cfg, &live, false, None);
+    let errors: Vec<&CoherenceIssue> = issues.iter().filter(|i| i.severity == "error").collect();
+    assert!(errors.is_empty(), "一致的指纹不该报 error：{errors:?}");
+}
+
+/// WebGL：配置 Apple、实际 NVIDIA —— 典型「引擎没吃到配置」。
+#[test]
+fn live_flags_webgl_drift() {
+    let cfg = mac_cfg();
+    let mut live = mac_live();
+    live["webgl"] = json!({ "vendor": "Google Inc. (NVIDIA)", "renderer": GL_NVIDIA });
+    let issues = check_live(&cfg, &live, false, None);
+    let hit = issues
+        .iter()
+        .find(|i| i.field == "webgl.renderer.live")
+        .expect("WebGL 漂移必须报");
+    assert_eq!(hit.severity, "error");
+}
+
+/// 字体：macOS 档案探到 Segoe UI / 微软雅黑 = 字体表没跟平台走。
+#[test]
+fn live_flags_foreign_fonts() {
+    let cfg = mac_cfg();
+    let mut live = mac_live();
+    live["fonts"] = json!(["Arial", "Segoe UI", "Microsoft YaHei", "SimSun"]);
+    let issues = check_live(&cfg, &live, false, None);
+    let hit = issues.iter().find(|i| i.field == "fonts.live").expect("字体泄漏必须报");
+    assert_eq!(hit.severity, "error");
+    assert!(hit.message.contains("Segoe UI"));
+
+    // Windows 档案反过来看到 Monaco/Menlo 也要报。
+    let mut win_cfg = mac_cfg();
+    win_cfg["navigator"]["platform"] = json!("Windows");
+    win_cfg["navigator"]["platform_value"] = json!("Win32");
+    win_cfg["webgl"] = json!({ "vendor": "Google Inc. (NVIDIA)", "renderer": GL_NVIDIA });
+    let mut win_live = mac_live();
+    win_live["platform"] = json!("Win32");
+    win_live["uaClientHints"]["platform"] = json!("Windows");
+    win_live["webgl"] = json!({ "vendor": "Google Inc. (NVIDIA)", "renderer": GL_NVIDIA });
+    win_live["fonts"] = json!(["Segoe UI", "Menlo", "Monaco"]);
+    let issues = check_live(&win_cfg, &win_live, false, None);
+    assert!(issues.iter().any(|i| i.field == "fonts.live"));
+}
+
+/// deviceMemory：Chrome 把真实内存向上取到 2 的幂、封顶 8，所以真实浏览器只会
+/// 报 0.25/0.5/1/2/4/8。16 或 32 是任何正经 Chrome 都产不出的值 —— 伪造铁证。
+#[test]
+fn device_memory_must_be_chrome_quantised() {
+    // 静态：16 必须报 error，且要指出合法集合。
+    let mut cfg = mac_cfg();
+    cfg["navigator"]["device_memory"] = json!(16);
+    let issues = check_static(&cfg);
+    let hit = issues
+        .iter()
+        .find(|i| i.field == "device_memory")
+        .expect("deviceMemory=16 必须报非法");
+    assert_eq!(hit.severity, "error");
+    assert!(hit.message.contains("0.25"));
+
+    // 合法值不得误报（配置里是数字，不是字符串 —— 旧实现读不出来正是这个 bug）。
+    for ok in [0.25f64, 0.5, 1.0, 2.0, 4.0, 8.0] {
+        cfg["navigator"]["device_memory"] = json!(ok);
+        assert!(
+            check_static(&cfg).iter().all(|i| i.field != "device_memory"),
+            "deviceMemory={ok} 合法，不该报"
+        );
+    }
+
+    // 实测：配置 8、浏览器真报 16 → 引擎没吃到配置，真实容量泄漏。
+    let mut cfg8 = mac_cfg();
+    cfg8["navigator"]["device_memory"] = json!(8);
+    let mut live = mac_live();
+    live["deviceMemory"] = json!(16);
+    let issues = check_live(&cfg8, &live, false, None);
+    let hit = issues
+        .iter()
+        .find(|i| i.field == "device_memory.live")
+        .expect("引擎未按配置遮蔽 deviceMemory 必须报");
+    assert_eq!(hit.severity, "error");
+    assert_eq!(hit.actual.as_deref(), Some("16"));
+
+    // 一致时不报。
+    live["deviceMemory"] = json!(8);
+    assert!(check_live(&cfg8, &live, false, None)
+        .iter()
+        .all(|i| i.field != "device_memory.live"));
 }

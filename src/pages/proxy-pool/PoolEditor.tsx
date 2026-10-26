@@ -68,6 +68,7 @@ export function PoolEditor({ initial, onClose }: { initial: ProxyPoolEntry; onCl
     const strategy: ProxyPoolEntry["strategy"] =
       strategyType === "country" ? { type: "country", country: cc } :
       strategyType === "random" ? { type: "random" } :
+      strategyType === "fastest" ? { type: "fastest" } :
       { type: "round_robin" };
     await save({
       ...initial,
@@ -102,6 +103,7 @@ export function PoolEditor({ initial, onClose }: { initial: ProxyPoolEntry; onCl
             options={[
               { value: "round_robin", label: t("Round robin") },
               { value: "random", label: t("Random") },
+              { value: "fastest", label: t("Fastest") },
               { value: "country", label: t("Country") },
             ]}
           />

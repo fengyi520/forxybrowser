@@ -3,6 +3,7 @@ import { Button } from "@proxyshard/shardx-ui-kit";
 import { Topbar } from "../../shared/ui/Topbar";
 import { SettingsCard } from "../../shared/ui/SettingsCard";
 import { CSSelect } from "../../shared/ui/CSSelect";
+import { PageHead, Panel, CardHead } from "../../shared/ui";
 import { RefreshIcon, PlayIcon } from "../../shared/icons";
 import { toast } from "../../shared/model/toast";
 import { useT } from "../../shared/i18n";
@@ -203,31 +204,33 @@ export function FingerprintCheckPage() {
     <section className="flex flex-col">
       <Topbar crumbs={["Library", "Fingerprint check"]} />
 
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Fingerprint check")}</h1>
-        <div className="flex items-end gap-2.5">
-          <div className="w-[260px]">
-            <CSSelect
-              title={t("Profile")}
-              value={profileId}
-              options={options}
-              onChange={setProfileId}
-              placeholder={t("Pick a profile")}
-              isSearchable
-            />
-          </div>
-          <Button
-            variant="neutral"
-            mode="stroke"
-            size="small"
-            leftIcon={<RefreshIcon className="size-4" />}
-            onClick={handleRun}
-            disabled={isBusy || !profileId}
-          >
-            {checking ? t("Checking…") : t("Run check")}
-          </Button>
-        </div>
-      </div>
+      <PageHead
+        title={t("Fingerprint check")}
+        actions={
+          <>
+            <div className="w-[260px]">
+              <CSSelect
+                title={t("Profile")}
+                value={profileId}
+                options={options}
+                onChange={setProfileId}
+                placeholder={t("Pick a profile")}
+                isSearchable
+              />
+            </div>
+            <Button
+              variant="neutral"
+              mode="stroke"
+              size="small"
+              leftIcon={<RefreshIcon className="size-4" />}
+              onClick={handleRun}
+              disabled={isBusy || !profileId}
+            >
+              {checking ? t("Checking…") : t("Run check")}
+            </Button>
+          </>
+        }
+      />
 
       <p className="m-0 mb-3.5 text-paragraph-xs text-text-soft-400">
         {t("Reads the fingerprint the running browser actually exposes — UA, timezone, screen, canvas/WebGL/audio hashes, fonts. Start the window first, or let the button launch it for you.")}
@@ -257,44 +260,48 @@ export function FingerprintCheckPage() {
       )}
 
       {coherence && (
-        <div className="mb-3.5 rounded-lg bg-bg-white-0 p-[18px] shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
-          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="m-0 text-label-sm text-text-strong-950">{t("Fingerprint coherence")}</h3>
-            <span className={`rounded-md px-2 py-0.5 text-label-xs font-semibold ring-1 ring-inset ${scoreCls(coherence.score)}`}>
-              {coherence.score}/100
-            </span>
-          </div>
-          <p className="m-0 mb-2.5 text-paragraph-xs text-text-soft-400">
-            {coherence.live_checked
-              ? t("Compared the stored fingerprint against what the running browser actually exposes — every item below is a real or potential leak.")
-              : t("Static self-consistency only. Start the window, or connect CDP, to also compare against the live browser.")}
-          </p>
-          {coherence.issues.length === 0 ? (
-            <p className="m-0 text-paragraph-xs text-success-base">
-              {t("No contradictions found — the fingerprint is internally consistent.")}
+        <Panel className="mb-3.5">
+          <CardHead
+            title={t("Fingerprint coherence")}
+            actions={
+              <span className={`rounded-md px-2 py-0.5 text-label-xs font-semibold ring-1 ring-inset ${scoreCls(coherence.score)}`}>
+                {coherence.score}/100
+              </span>
+            }
+          />
+          <div className="p-[18px]">
+            <p className="m-0 mb-2.5 text-paragraph-xs text-text-soft-400">
+              {coherence.live_checked
+                ? t("Compared the stored fingerprint against what the running browser actually exposes — every item below is a real or potential leak.")
+                : t("Static self-consistency only. Start the window, or connect CDP, to also compare against the live browser.")}
             </p>
-          ) : (
-            <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
-              {coherence.issues.map((iss, i) => (
-                <li
-                  key={`${iss.field}-${i}`}
-                  className={`flex items-start gap-2 rounded-md px-2.5 py-1.5 text-paragraph-xs ring-1 ring-inset ${issueCls(iss.severity)}`}
-                >
-                  <span className="mt-0.5 size-1.5 shrink-0 rounded-full bg-current" />
-                  <span className="min-w-0 break-all">
-                    <span className="mr-1.5 font-mono text-label-2xs opacity-70">{iss.field}</span>
-                    {iss.message}
-                    {iss.expected != null && iss.actual != null && (
-                      <span className="ml-1.5 opacity-70">
-                        ({t("expected {v}", { v: iss.expected })} → {t("actual {v}", { v: iss.actual })})
-                      </span>
-                    )}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
+            {coherence.issues.length === 0 ? (
+              <p className="m-0 text-paragraph-xs text-success-base">
+                {t("No contradictions found — the fingerprint is internally consistent.")}
+              </p>
+            ) : (
+              <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+                {coherence.issues.map((iss, i) => (
+                  <li
+                    key={`${iss.field}-${i}`}
+                    className={`flex items-start gap-2 rounded-md px-2.5 py-1.5 text-paragraph-xs ring-1 ring-inset ${issueCls(iss.severity)}`}
+                  >
+                    <span className="mt-0.5 size-1.5 shrink-0 rounded-full bg-current" />
+                    <span className="min-w-0 break-all">
+                      <span className="mr-1.5 font-mono text-label-2xs opacity-70">{iss.field}</span>
+                      {iss.message}
+                      {iss.expected != null && iss.actual != null && (
+                        <span className="ml-1.5 opacity-70">
+                          ({t("expected {v}", { v: iss.expected })} → {t("actual {v}", { v: iss.actual })})
+                        </span>
+                      )}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </Panel>
       )}
 
       {result && (

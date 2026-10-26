@@ -34,6 +34,13 @@ _fix/
 _newlogos/
 _*.txt
 
+# 抓包取证用的本地 MITM 试验台（含自签私钥 mitm_key.pem，绝不能入库）
+_wdtest/
+
+# 私钥 / 证书（任何位置）
+*.pem
+*.key
+
 # WorkBuddy 本地工作区（记忆、任务、技能缓存，不入库）
 .workbuddy/
 

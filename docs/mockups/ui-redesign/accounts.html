@@ -229,6 +229,20 @@
   .legend .lg{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--t-sub)}
   .legend .lg .d{width:9px;height:9px;border-radius:3px}
   .legend .lg b{color:var(--t-strong);font-variant-numeric:tabular-nums}
+  /* ===== 全局修正：去原生控件黑边 + 统一留白节奏 ===== */
+  input,textarea,select{border:0;outline:none;font-family:inherit;color:inherit}
+  input:focus,textarea:focus,select:focus{outline:none}
+  textarea{resize:vertical}
+  .page{padding:24px 32px 36px}
+  .topbar{padding:12px 32px}
+  .card-head{padding:14px 18px}
+  .card-body{padding:16px 18px}
+  .toolbar{padding:12px 18px}
+  .thead,.trow{padding:0 18px}
+  .tbl-foot{padding:12px 18px}
+  .metric{padding:16px 18px}
+  .input{padding:0 12px}
+  .modal .mb{padding:12px 18px 18px}
 </style>
 </head>
 <body>

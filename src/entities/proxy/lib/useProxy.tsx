@@ -83,6 +83,8 @@ export type ProxyStore = {
     bulkImportClipboard: () => Promise<void>,
     /** Binds the selected proxies to `profileIds`, one each; returns how many. */
     distribute: (profileIds: string[]) => Promise<number>,
+    /** One-click: set `use_upstream` on every selected proxy. */
+    bulkSetUpstream: (enabled: boolean) => Promise<void>,
 }
 export const useProxy = create<ProxyStore>((set, get) => ({
     status: 'idle',
@@ -289,6 +291,27 @@ export const useProxy = create<ProxyStore>((set, get) => ({
         storeBus.emit('profiles');
         toast.ok(`Bound ${bound} profile${bound === 1 ? '' : 's'}`);
         return bound;
+    },
+
+    // One-click: prepend the Settings → Network environment as a hop before
+    // every selected proxy. Skips rows already in the target state.
+    bulkSetUpstream: async (enabled) => {
+        const { proxySel, proxies } = get();
+        const targets = proxies.filter((p) => proxySel.has(p.id) && p.use_upstream !== enabled);
+        if (targets.length === 0) {
+            toast.info(enabled ? "Selected proxies already use the network environment." : "Selected proxies don't use the network environment.");
+            return;
+        }
+        let done = 0;
+        for (const p of targets) {
+            try {
+                await proxySave({ ...p, use_upstream: enabled });
+                done++;
+            } catch (e) { toast.err(String(e)); }
+        }
+        get().reload();
+        storeBus.emit('proxies');
+        toast.ok(`${done} prox${done === 1 ? "y" : "ies"} ${enabled ? "now chain via" : "no longer chain via"} the network environment.`);
     },
 
     // Import from clipboard (one per line, bulkExport format).

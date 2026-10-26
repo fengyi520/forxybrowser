@@ -24,6 +24,10 @@ export type Settings = {
   minimize_to_tray?: boolean;
   /** Appended to every launch, one per line. Applied last, so a repeat wins. */
   extra_args?: string;
+  /** Keep the engine's own background fetches (extension auto-updates) off the wire. */
+  trim_background_traffic?: boolean;
+  /** Also skip component-update checks/downloads. Costs the Widevine CDM, i.e. DRM playback. */
+  disable_component_update?: boolean;
   /** Network environment for windows with no proxy of their own. */
   network_mode?: string;
   /** The custom upstream proxy, used when network_mode === "custom". */

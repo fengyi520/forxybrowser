@@ -44,6 +44,10 @@
   .pcard .meta p{margin:5px 0 0;font-size:11.5px;color:var(--t-sub);line-height:1.65;display:-webkit-box;
     -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
   .foot{margin-top:40px;font-size:11.5px;color:var(--t-soft);text-align:center}
+  /* ===== 全局修正：去原生控件黑边 + 统一留白节奏 ===== */
+  input,textarea,select{border:0;outline:none;font-family:inherit;color:inherit}
+  input:focus,textarea:focus,select:focus{outline:none}
+  textarea{resize:vertical}
 </style>
 </head>
 <body>

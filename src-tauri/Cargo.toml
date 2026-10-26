@@ -1,6 +1,6 @@
 [package]
 name = "forxybrowser"
-version = "2.0.8"
+version = "2.0.13"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -67,6 +67,12 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # Per-profile window icon: static brand PNGs, no runtime composition needed.
 tokio-tungstenite = "0.23"
 futures-util = "0.3"
+# Mailbox pool (mail.rs). The IMAP client is hand-rolled in mail_imap.rs on
+# these two, which reqwest's rustls-tls already pulls in, so the tree does not
+# grow. `regex` backs the user-supplied verification-code pattern.
+tokio-rustls = "0.26"
+webpki-roots = "1"
+regex = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -142,6 +142,10 @@ export type PacketAggregateTotals = {
   errors: number;
   problems: number;
   bytes: number;
+  /** 缓存命中请求的字节（未走真实网络，公共缓存 X-Forxy-Cache: HIT 或 Chromium 磁盘/内存缓存）。 */
+  cache_bytes?: number;
+  /** 真实网络流量 = bytes - cache_bytes。老后端无此字段时退回 bytes。 */
+  net_bytes?: number;
   total_ms: number;
   avg_ms: number;
   max_ms: number;

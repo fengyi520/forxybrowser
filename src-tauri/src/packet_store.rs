@@ -58,6 +58,10 @@ pub struct PacketRecord {
     pub error: Option<String>,
     /// Network.loadingFinished encodedDataLength (not always present).
     pub encoded_data_length: Option<i64>,
+    /// 命中缓存（公共缓存 X-Forxy-Cache: HIT，或 Chromium 磁盘/内存缓存）。
+    /// 未走真实网络；聚合时不计入网络流量。旧 JSONL 无此字段 → false。
+    #[serde(default)]
+    pub cached: bool,
     /// Wall-clock duration in ms: loadingFinished/loadingFailed timestamp
     /// minus requestWillBeSent timestamp. None when CDP timestamps are
     /// missing (older persisted JSONL lines).
@@ -120,6 +124,82 @@ pub struct PacketSummary {
 
 /// Structured capture query. The console's search box and the REST query
 /// parameters both land here, so the two cannot drift apart.
+/// 抓包台搜索语法 → `PacketQuery`（与前端 `search.ts` 同一套语法）。
+///
+/// 前端那份解析跑在浏览器里；agent 的抓包工具只有一条字符串入口，所以在后端
+/// 补一份等价实现 —— 这样「模型照控制台语法写」也能得到同样的筛选结果：
+///   status:200 | status:4xx | status:>=500 | status:error
+///   domain:api.example.com（host 子串）、host: 同义
+///   method:POST
+///   mime:json、type: 同义
+///   larger-than:100k（b/kb/mb）
+///   slower-than:500（ms/s）
+///   body:signature（显式全文词）
+/// 其余 token 当全文关键词，空格分隔表示 AND。
+pub fn parse_console_query(input: &str, limit: Option<usize>) -> PacketQuery {
+    fn parse_size(v: &str) -> Option<usize> {
+        let v = v.trim();
+        let (num, unit) = match v.find(|c: char| c.is_ascii_alphabetic()) {
+            Some(i) => (&v[..i], &v[i..]),
+            None => (v, ""),
+        };
+        let n: f64 = num.trim().parse().ok()?;
+        let mult = match unit.trim().to_ascii_lowercase().as_str() {
+            "kb" | "k" => 1024.0,
+            "mb" | "m" => 1024.0 * 1024.0,
+            _ => 1.0,
+        };
+        Some((n * mult).round() as usize)
+    }
+    fn parse_ms(v: &str) -> Option<i64> {
+        let v = v.trim();
+        let (num, unit) = match v.find(|c: char| c.is_ascii_alphabetic()) {
+            Some(i) => (&v[..i], &v[i..]),
+            None => (v, ""),
+        };
+        let n: f64 = num.trim().parse().ok()?;
+        let mult = if unit.trim().eq_ignore_ascii_case("s") { 1000.0 } else { 1.0 };
+        Some((n * mult).round() as i64)
+    }
+
+    let mut q = PacketQuery { limit, ..Default::default() };
+    let mut terms: Vec<String> = Vec::new();
+    for raw in input.trim().split_whitespace() {
+        let (key, val) = match raw.split_once(':') {
+            Some((k, v)) if !v.trim().is_empty() && k.chars().all(|c| c.is_ascii_alphabetic() || c == '-') => {
+                (k.to_ascii_lowercase(), v.trim().to_string())
+            }
+            _ => {
+                terms.push(raw.to_ascii_lowercase());
+                continue;
+            }
+        };
+        match key.as_str() {
+            "status" => q.status = Some(val),
+            "domain" | "host" => q.domain = Some(val),
+            "method" => q.method = Some(val.to_ascii_uppercase()),
+            "mime" | "type" => q.mime = Some(val),
+            "larger-than" => {
+                if let Some(n) = parse_size(&val) {
+                    q.min_size = Some(n);
+                }
+            }
+            "slower-than" => {
+                if let Some(n) = parse_ms(&val) {
+                    q.slower_than = Some(n);
+                }
+            }
+            "body" => terms.push(val.to_ascii_lowercase()),
+            // 认不出的前缀整条当关键词（与前端一致）
+            _ => terms.push(raw.to_ascii_lowercase()),
+        }
+    }
+    if !terms.is_empty() {
+        q.q = Some(terms.join(" "));
+    }
+    q
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct PacketQuery {
     pub limit: Option<usize>,

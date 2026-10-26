@@ -1,11 +1,10 @@
 import { invoke, Channel } from "@tauri-apps/api/core";
 
-export type AgentRole = "user" | "assistant" | "system";
-
-export type AgentMessage = {
-  role: AgentRole;
-  content: string;
-};
+// 消息类型统一放在 media.ts：带附件的消息 content 是内容块数组
+// （`{type:"image_url"}` / `{type:"text"}`），纯文本消息仍是字符串。
+export type { AgentRole, AgentMessage, AgentContent, AgentContentPart } from "./media";
+export type { Attachment } from "./media";
+import type { AgentMessage } from "./media";
 
 /** Mirrors the Rust-side `gateway_status()` value. */
 export type AgentConfig = {

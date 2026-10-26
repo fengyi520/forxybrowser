@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Alert, Button, Input } from "@proxyshard/shardx-ui-kit";
 import { packetAnalyze } from "../../entities/packets";
+import { settingsGet, settingsSave } from "../../entities/settings";
 import type { PacketAnalysis, PacketRecord } from "../../entities/packets";
 
 const ROLE_LABEL: Record<string, string> = {
@@ -59,6 +60,10 @@ export function PacketAiPanel({ profileId, record }: { profileId: string; record
   const [analysis, setAnalysis] = useState<PacketAnalysis | null>(null);
   const [raw, setRaw] = useState("");
   const [error, setError] = useState("");
+  /// 一键打开「允许抓包数据外发分析」：这个开关默认关闭，是 AI 分析「配好了
+  /// 网关却用不了」最常见的原因，所以错误里直接给一个可点的出口。
+  const [enabling, setEnabling] = useState(false);
+  const gateOff = error.includes("外发分析已关闭");
 
   const run = async () => {
     if (!record) return;
@@ -73,6 +78,20 @@ export function PacketAiPanel({ profileId, record }: { profileId: string; record
       setAnalysis(null);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const enableAndRetry = async () => {
+    setEnabling(true);
+    try {
+      const s = await settingsGet();
+      await settingsSave({ ...s, ai_packet_analysis: true });
+      setError("");
+      await run();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setEnabling(false);
     }
   };
 
@@ -98,7 +117,23 @@ export function PacketAiPanel({ profileId, record }: { profileId: string; record
         {analysis ? "重新分析" : "开始分析"}
       </Button>
 
-      {error && <Alert status="error" title={error} />}
+      {error &&
+        (gateOff ? (
+          <div className="flex flex-col gap-2 rounded-lg bg-warning-alpha-10 p-2.5 ring-1 ring-inset ring-warning-alpha-24">
+            <span className="text-paragraph-xs leading-relaxed text-text-sub-600">{error}</span>
+            <Button
+              variant="primary"
+              mode="filled"
+              size="small"
+              isLoading={enabling}
+              onClick={() => void enableAndRetry()}
+            >
+              开启并重试
+            </Button>
+          </div>
+        ) : (
+          <Alert status="error" title={error} />
+        ))}
 
       {analysis && (
         <div className="flex flex-col gap-3">

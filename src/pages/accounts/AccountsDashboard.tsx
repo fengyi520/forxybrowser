@@ -1,5 +1,7 @@
 import { useMemo } from "react";
+import { cn } from "@proxyshard/shardx-ui-kit";
 import Badge from "../../shared/ui/Badge";
+import { Panel } from "../../shared/ui/Panel";
 import { useT } from "../../shared/i18n";
 import { useAccounts, ACCOUNT_STATUSES, type AccountEntry } from "../../entities/account";
 
@@ -35,6 +37,8 @@ export function AccountsDashboard() {
 
   const total = stats?.total ?? 0;
 
+  const isActive = (status: AccountEntry["status"]) => statusFilter === status;
+
   const segments = useMemo(
     () =>
       ACCOUNT_STATUSES.map((status) => ({ status, count: stats?.by_status[status] ?? 0 })),
@@ -57,23 +61,29 @@ export function AccountsDashboard() {
   if (total === 0) return null;
 
   return (
-    <div className="mb-4 rounded-12 bg-bg-white-0 px-5 py-4 ring-1 ring-inset ring-stroke-soft-200 shadow-[var(--shadow-xs)]">
+    <Panel className="mb-4 px-5 py-4">
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="min-w-0">
           <div className="text-subheading-2xs text-text-soft-400">{t("Status distribution")}</div>
           <div className="mt-2.5 flex h-2.5 w-full overflow-hidden rounded-full bg-bg-weak-50">
             {segments
               .filter((s) => s.count > 0)
-              .map((s) => (
-                <button
-                  key={s.status}
-                  type="button"
-                  onClick={() => setStatusFilter(statusFilter === s.status ? "all" : s.status)}
-                  title={t("Filter by status")}
-                  className="h-full cursor-pointer border-0 p-0 transition-opacity hover:opacity-80"
-                  style={{ width: `${(s.count / total) * 100}%`, background: BAR_COLOR[s.status] }}
-                />
-              ))}
+              .map((s) => {
+                const dimmed = statusFilter !== "all" && !isActive(s.status);
+                return (
+                  <button
+                    key={s.status}
+                    type="button"
+                    onClick={() => setStatusFilter(statusFilter === s.status ? "all" : s.status)}
+                    title={t("Filter by status")}
+                    className={cn(
+                      "h-full cursor-pointer border-0 p-0 transition-opacity",
+                      dimmed ? "opacity-50 hover:opacity-80" : "opacity-100",
+                    )}
+                    style={{ width: `${(s.count / total) * 100}%`, background: BAR_COLOR[s.status] }}
+                  />
+                );
+              })}
           </div>
           <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1.5">
             {segments.map((s) =>
@@ -82,7 +92,12 @@ export function AccountsDashboard() {
                   key={s.status}
                   type="button"
                   onClick={() => setStatusFilter(statusFilter === s.status ? "all" : s.status)}
-                  className="flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-label-xs text-text-sub-600 transition-colors hover:text-text-strong-950"
+                  className={cn(
+                    "flex cursor-pointer items-center gap-1.5 rounded-md border-0 p-1 transition-colors",
+                    isActive(s.status)
+                      ? "bg-primary-alpha-10 text-primary-base"
+                      : "text-text-sub-600 hover:text-text-strong-950",
+                  )}
                 >
                   <Badge color={BADGE_COLOR[s.status]} variant="filled" size="small">
                     {t(`Account status: ${s.status}`)}
@@ -138,6 +153,6 @@ export function AccountsDashboard() {
           </div>
         </div>
       </div>
-    </div>
+    </Panel>
   );
 }

@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import Badge from "../../shared/ui/Badge";
 import { Topbar } from "../../shared/ui/Topbar";
+import { PageHead, Panel } from "../../shared/ui";
 import { AddIcon, DeleteIcon, DownloadIcon } from "../../shared/icons";
 import { useT } from "../../shared/i18n";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
@@ -15,7 +16,7 @@ function TemplateCard({ template }: { template: FingerprintTemplateSummary }) {
   const remove = useTemplates((s) => s.remove);
 
   return (
-    <div className="flex flex-col rounded-12 bg-bg-white-0 p-4 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+    <Panel className="flex flex-col p-4">
       <div className="flex items-start justify-between gap-2">
         <h3 className="m-0 truncate text-label-sm font-semibold text-text-strong-950">{template.label || t("Untitled template")}</h3>
         <div className="flex shrink-0 gap-1">
@@ -41,7 +42,7 @@ function TemplateCard({ template }: { template: FingerprintTemplateSummary }) {
           {t("Apply")}
         </Button>
       </div>
-    </div>
+    </Panel>
   );
 }
 
@@ -61,17 +62,19 @@ export function FingerprintTemplatesPage() {
   return (
     <section className="flex flex-col">
       <Topbar crumbs={["Library", "Templates"]} />
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Fingerprint templates")}</h1>
-        <Button variant="primary" mode="filled" size="small" leftIcon={<AddIcon className="size-4" />} onClick={() => setSaveOpen(true)}>
-          {t("Save from profile")}
-        </Button>
-      </div>
+      <PageHead
+        title={t("Fingerprint templates")}
+        actions={
+          <Button variant="primary" mode="filled" size="small" leftIcon={<AddIcon className="size-4" />} onClick={() => setSaveOpen(true)}>
+            {t("Save from profile")}
+          </Button>
+        }
+      />
       <p className="m-0 mb-3.5 text-paragraph-xs text-text-soft-400">
         {t("Save a tuned fingerprint (platform + Chrome version + timezone + GPU) once and apply it to any number of new profiles.")}
       </p>
       {templates.length === 0 ? (
-        <div className="flex flex-col items-center gap-2.5 rounded-12 bg-bg-white-0 px-6 py-14 text-center ring-1 ring-inset ring-stroke-soft-200">
+        <Panel className="flex flex-col items-center gap-2.5 px-6 py-14 text-center">
           <div className="grid size-14 place-items-center rounded-[14px] bg-primary-alpha-10 text-primary-base ring-1 ring-inset ring-primary-alpha-24">
             <span className="text-title-h3">🧬</span>
           </div>
@@ -79,7 +82,7 @@ export function FingerprintTemplatesPage() {
           <p className="m-0 max-w-[420px] text-paragraph-sm text-text-sub-600">
             {t("Tune a profile once, save it here as a template, then mint new profiles from it with one click.")}
           </p>
-        </div>
+        </Panel>
       ) : (
         <div className="grid grid-cols-[repeat(auto-fill,minmax(230px,1fr))] gap-3">
           {templates.map((tpl) => <TemplateCard key={tpl.id} template={tpl} />)}

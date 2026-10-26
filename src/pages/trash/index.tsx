@@ -1,8 +1,7 @@
 import { useEffect } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
-import { Topbar } from "../../shared/ui/Topbar";
+import { Topbar, PageHead, Panel, Badge } from "../../shared/ui";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
-import Badge from "../../shared/ui/Badge";
 import { DeleteIcon, NavTrashIcon, RestoreIcon } from "../../shared/icons";
 import { daysUntil, fmtBytes, fmtTs } from "../../shared/lib/utils";
 import { useTrash } from "../../entities/trash";
@@ -24,27 +23,25 @@ export function TrashPage() {
     <section className="flex flex-col">
       <Topbar crumbs={["System", "Trash"]} />
 
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <div>
-          <h1 className="m-0 text-title-h5 text-text-strong-950">Trash</h1>
-          <p className="m-0 mt-1 max-w-[70ch] text-paragraph-xs text-text-soft-400">
-            A deleted profile waits here for seven days. What is kept is the account —
-            cookies, logins, site storage, preferences — not the caches, so a profile
-            that took a gigabyte comes back as a few megabytes.
-          </p>
-        </div>
-        {items.length > 0 && (
-          <Button
-            variant="error" mode="stroke" size="small"
-            leftIcon={<DeleteIcon className="size-4" />}
-            onClick={empty}
-          >
-            Empty trash
-          </Button>
-        )}
-      </div>
+      <PageHead
+        title="Trash"
+        description={
+          "A deleted profile waits here for seven days. What is kept is the account — cookies, logins, site storage, preferences — not the caches, so a profile that took a gigabyte comes back as a few megabytes."
+        }
+        actions={
+          items.length > 0 ? (
+            <Button
+              variant="error" mode="stroke" size="small"
+              leftIcon={<DeleteIcon className="size-4" />}
+              onClick={empty}
+            >
+              Empty trash
+            </Button>
+          ) : undefined
+        }
+      />
 
-      <div className="overflow-hidden rounded-12 bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+      <Panel>
         {items.length > 0 && (
           <div className="grid grid-cols-[1fr_120px_150px_120px_180px] items-center gap-3 border-b border-stroke-soft-200 bg-bg-weak-50 px-4 py-2 text-subheading-2xs text-text-soft-400">
             <div>Name</div>
@@ -106,7 +103,7 @@ export function TrashPage() {
             </p>
           </div>
         )}
-      </div>
+      </Panel>
     </section>
   );
 }

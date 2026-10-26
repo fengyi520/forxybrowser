@@ -414,6 +414,7 @@ async fn probe_chain(up: &UpstreamProxy, bound: &ProxyEntry) -> ChainProbe {
         country: String::new(),
         notes: String::new(),
         use_upstream: false,
+        source_id: String::new(),
     };
     let geo = crate::proxy::geo_check_via(Some(&loopback), None).await;
     chain.stop();
@@ -545,6 +546,7 @@ mod tests {
             username: String::new(), password: String::new(),
             country: String::new(), notes: String::new(),
             use_upstream: false,
+            source_id: String::new(),
         }
     }
 

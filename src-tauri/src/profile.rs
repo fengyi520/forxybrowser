@@ -390,6 +390,19 @@ pub fn add_runtime(id: &str, ms: u64) -> Result<()> {
     Ok(())
 }
 
+/// Bind (or clear) the profile's proxy.
+///
+/// Takes the IO lock itself and writes through `save_raw_locked`. Callers must
+/// NOT hold `profile_io_lock()` when calling this — it is a non-reentrant
+/// mutex, so composing it with `save_raw` would deadlock the thread. Pool
+/// assignment goes through here for exactly that reason.
+pub fn set_proxy_id(id: &str, proxy_id: Option<&str>) -> Result<()> {
+    let _g = profile_io_lock();
+    let mut p = load_raw(id)?;
+    p.meta.proxy_id = proxy_id.map(|s| s.to_string());
+    save_raw_locked(&mut p)
+}
+
 /// Touch last_launched_at; optionally switch bound proxy.
 pub fn touch_launched(id: &str, proxy_id: Option<String>) -> Result<()> {
     let _g = profile_io_lock();

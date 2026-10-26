@@ -1,4 +1,5 @@
 import Badge from "../../shared/ui/Badge";
+import { Panel } from "../../shared/ui";
 import { AppleOsIcon, WindowsOsIcon, LinuxOsIcon } from "../../shared/icons";
 import { useFingerprint, useFingerprintGroups, FingerprintCard } from "../../entities/fingerprint";
 import { FingerprintCardActions } from "../../features/manage-fingerprints";
@@ -22,9 +23,9 @@ export function FingerprintLibrary() {
 
   if (isEmpty) {
     return (
-      <div className="rounded-12 bg-bg-white-0 px-6 py-14 text-center text-paragraph-sm text-text-sub-600 ring-1 ring-inset ring-stroke-soft-200">
+      <Panel className="px-6 py-14 text-center text-paragraph-sm text-text-sub-600">
         Library is empty — click "Import from file" or "Paste JSON".
-      </div>
+      </Panel>
     );
   }
 

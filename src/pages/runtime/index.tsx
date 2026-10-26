@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@proxyshard/shardx-ui-kit";
 import { Topbar } from "../../shared/ui/Topbar";
-import { Metric } from "../../shared/ui/Metric";
-import { EmptyState, LoadError } from "../../shared/ui";
+import { Metric, EmptyState, LoadError, PageHead, StatsRow, Panel, Badge } from "../../shared/ui";
 import { useT } from "../../shared/i18n";
 import { fmtUptime } from "../../shared/lib/utils";
 import { toast } from "../../shared/model/toast";
@@ -91,38 +90,36 @@ export function RuntimePage() {
   return (
     <section className="flex flex-col">
       <Topbar crumbs={["Workspace", "Running"]} />
-      <div className="mb-5 grid grid-cols-3 gap-3">
+      <PageHead
+        title={t("Running")}
+        description={t("Every engine instance this launcher currently owns. Stop a window here, or copy its CDP endpoint for automation.")}
+        actions={
+          <>
+            <Button
+              variant="neutral"
+              mode="stroke"
+              size="small"
+              onClick={() => void refresh()}
+            >
+              {t("Refresh")}
+            </Button>
+            <Button
+              variant="error"
+              mode="stroke"
+              size="small"
+              disabled={running.length === 0}
+              onClick={() => void stopAll()}
+            >
+              {t("Stop all")}
+            </Button>
+          </>
+        }
+      />
+      <StatsRow cols={3}>
         <Metric label={t("Running windows")} value={String(running.length)} accent />
         <Metric label={t("Total uptime")} value={fmtUptime(totalUptime)} />
         <Metric label={t("Tracked profiles")} value={String(profiles.length)} />
-      </div>
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <div>
-          <h1 className="m-0 text-title-h5 text-text-strong-950">{t("Running")}</h1>
-          <p className="mt-1 max-w-[520px] text-paragraph-xs text-text-soft-400">
-            {t("Every engine instance this launcher currently owns. Stop a window here, or copy its CDP endpoint for automation.")}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="neutral"
-            mode="stroke"
-            size="small"
-            onClick={() => void refresh()}
-          >
-            {t("Refresh")}
-          </Button>
-          <Button
-            variant="error"
-            mode="stroke"
-            size="small"
-            disabled={running.length === 0}
-            onClick={() => void stopAll()}
-          >
-            {t("Stop all")}
-          </Button>
-        </div>
-      </div>
+      </StatsRow>
 
       {error && (
         <LoadError
@@ -132,7 +129,7 @@ export function RuntimePage() {
         />
       )}
 
-      <div className="overflow-hidden rounded-8 bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+      <Panel>
         <div className="grid grid-cols-[minmax(160px,1.4fr)_100px_90px_110px_100px_92px_72px] items-center gap-3 border-b border-stroke-soft-200 bg-bg-weak-50 px-4 py-2.5 text-subheading-2xs text-text-soft-400">
           <div>{t("Name")}</div>
           <div>{t("Status")}</div>
@@ -148,7 +145,7 @@ export function RuntimePage() {
           return (
             <div key={r.profile_id} className="grid grid-cols-[minmax(160px,1.4fr)_100px_90px_110px_100px_92px_72px] items-center gap-3 border-t border-stroke-soft-200 px-4 py-2.5 text-label-xs text-text-strong-950 first:border-t-0">
               <div className="min-w-0 truncate">{meta?.name || r.profile_id.slice(0, 8)}</div>
-              <div><span className="inline-flex items-center gap-1.5 text-label-xs text-success-base"><span className="size-1.5 rounded-full bg-success-base" />{t("Running")}</span></div>
+              <div><Badge dot color="success" variant="light">{t("Running")}</Badge></div>
               <div className="font-mono text-text-sub-600">{r.pid}</div>
               <div>{fmtUptime(r.uptime_ms)}</div>
               <div className="min-w-0">
@@ -205,7 +202,7 @@ export function RuntimePage() {
             {t("Loading...")}
           </div>
         )}
-      </div>
+      </Panel>
     </section>
   );
 }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, Checkbox, DialogModal, Switch, cn } from "@proxyshard/shardx-ui-kit";
-import { Topbar } from "../../shared/ui/Topbar";
+import { Topbar, PageHead, Panel } from "../../shared/ui";
 import { Field } from "../../shared/ui/Field";
 import { CSSelect } from "../../shared/ui/CSSelect";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
@@ -22,6 +22,7 @@ import type { AccountScope, ScheduledTask, TaskInput, ScheduleTrigger, Translate
 import { accountsList } from "../../entities/account/model/api";
 import { ACCOUNT_STATUSES } from "../../entities/account/model/types";
 import { scriptsList, type Script } from "../../entities/script";
+import { workflowList, type Workflow } from "../../entities/workflow";
 
 /// Cached robot-enabled state per profile, so the list does not re-fetch every render.
 const robotCache = new Map<string, boolean | null>();
@@ -69,6 +70,13 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
   const t = useT();
   const save = useSchedules((s) => s.save);
   const profiles = useProfile((s) => s.profiles);
+  const [workflows, setWorkflows] = useState<Workflow[]>([]);
+  /// Narrows once, outside the JSX, so the callbacks below can spread it
+  /// without TypeScript losing the discriminant.
+  const patchWorkflowAction = (p: Partial<{ workflow_id: string; wait: boolean; wait_timeout_secs: number }>) => {
+    if (d.action.kind !== "workflow") return;
+    setD({ ...d, action: { ...d.action, ...p } });
+  };
   const [d, setD] = useState<TaskInput>(() => ({
     action: initial.action ?? { kind: "robot" },
     name: initial.name,
@@ -82,6 +90,8 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
   const [scripts, setScripts] = useState<Script[]>([]);
   useEffect(() => {
     scriptsList().then(setScripts).catch(() => setScripts([]));
+    // The workflow list feeds the action picker's third option.
+    workflowList().then(setWorkflows).catch(() => setWorkflows([]));
   }, []);
   const [intervalMins, setIntervalMins] = useState(
     initial.trigger.type === "interval" ? Math.round(initial.trigger.interval_ms / 60_000) : 60,
@@ -254,11 +264,22 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
                 value={d.action.kind}
                 onChange={(kind) => {
                   if (kind === "robot") setD({ ...d, action: { kind: "robot" } });
-                  else setD({ ...d, action: { kind: "script", script_id: scripts[0]?.id ?? "" } });
+                  else if (kind === "workflow") {
+                    setD({
+                      ...d,
+                      action: {
+                        kind: "workflow",
+                        workflow_id: workflows[0]?.id ?? "",
+                        wait: false,
+                        wait_timeout_secs: 600,
+                      },
+                    });
+                  } else setD({ ...d, action: { kind: "script", script_id: scripts[0]?.id ?? "" } });
                 }}
                 options={[
                   { value: "robot", label: t("Cookies robot") },
                   { value: "script", label: t("Automation script") },
+                  { value: "workflow", label: t("RPA workflow") },
                 ]}
               />
             </div>
@@ -275,6 +296,39 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
                   isSearchable
                 />
               </div>
+            )}
+            {d.action.kind === "workflow" && (
+              <>
+                <div className="w-64">
+                  <CSSelect
+                    title={t("Workflow")}
+                    value={d.action.workflow_id}
+                    onChange={(workflow_id) => patchWorkflowAction({ workflow_id })}
+                    options={[
+                      { value: "", label: t("Pick a workflow") },
+                      ...workflows.map((w) => ({ value: w.id, label: w.name || w.id })),
+                    ]}
+                    isSearchable
+                  />
+                </div>
+                <div className="flex items-end gap-3 pb-1">
+                  <Checkbox
+                    label={t("Wait for each run")}
+                    checked={d.action.wait}
+                    onChange={(e) => patchWorkflowAction({ wait: e.target.checked })}
+                  />
+                  {d.action.wait && (
+                    <div className="w-36">
+                      <Field
+                        label={t("Timeout (s)")}
+                        type="number"
+                        value={String(d.action.wait_timeout_secs)}
+                        onChange={(v) => patchWorkflowAction({ wait_timeout_secs: Number(v) || 600 })}
+                      />
+                    </div>
+                  )}
+                </div>
+              </>
             )}
           </div>
         </div>
@@ -398,7 +452,9 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
         <p className="m-0 text-paragraph-xs text-text-soft-400">
           {d.action.kind === "script"
             ? t("Runs the selected automation script on each environment when due, using that profile's own fingerprint, proxy and cookies.")
-            : t("The cookies robot uses each profile's own robot.json - scroll speed, dwell time, no-images / no-videos, close-after and headless are read automatically when the schedule fires. Turn the robot on per profile in its robot settings.")}
+            : d.action.kind === "workflow"
+              ? t("Runs the selected workflow on each environment when due. With \"wait\" off the schedule only starts the runs; with it on each slot waits for its run to settle, so a long flow becomes a bounded queue instead of a burst.")
+              : t("The cookies robot uses each profile's own robot.json - scroll speed, dwell time, no-images / no-videos, close-after and headless are read automatically when the schedule fires. Turn the robot on per profile in its robot settings.")}
         </p>
       </div>
     </DialogModal>
@@ -454,23 +510,21 @@ export function SchedulesPage() {
     <section className="flex flex-col">
       <Topbar crumbs={["Automation", "Schedules"]} search={search} onSearch={setSearch} />
 
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <div>
-          <h1 className="m-0 text-title-h5 text-text-strong-950">{tr("Schedules")}</h1>
-          <p className="m-0 mt-1 max-w-[70ch] text-paragraph-xs text-text-soft-400">
-            定时任务：选一批环境，到点自动跑 cookies 机器人养号，机器人参数用每个环境自己的设置。
-          </p>
-        </div>
-        <Button
-          variant="primary" mode="filled" size="small"
-          leftIcon={<AddIcon className="size-4" />}
-          onClick={() => setEditing(newTask())}
-        >
-          {tr("New schedule")}
-        </Button>
-      </div>
+      <PageHead
+        title={tr("Schedules")}
+        description="定时任务：选一批环境，到点自动跑 cookies 机器人养号，机器人参数用每个环境自己的设置。"
+        actions={
+          <Button
+            variant="primary" mode="filled" size="small"
+            leftIcon={<AddIcon className="size-4" />}
+            onClick={() => setEditing(newTask())}
+          >
+            {tr("New schedule")}
+          </Button>
+        }
+      />
 
-      <div className="overflow-hidden rounded-12 bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+      <Panel>
         <div className={cn(col, "border-b border-stroke-soft-200 bg-bg-weak-50/60 px-4 py-2 text-subheading-2xs text-text-soft-400")}>
           <div>{tr("Name")}</div>
           <div>{tr("Trigger")}</div>
@@ -583,7 +637,7 @@ export function SchedulesPage() {
             </p>
           </div>
         )}
-      </div>
+      </Panel>
 
       {editing && <Editor initial={editing} onClose={() => setEditing(null)} />}
     </section>

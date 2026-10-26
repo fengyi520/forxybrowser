@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Alert, Button, DialogModal, Select, Switch, Textarea } from "@proxyshard/shardx-ui-kit";
-import { Topbar } from "../../shared/ui/Topbar";
-import { Field } from "../../shared/ui/Field";
+import { Alert, Button, DialogModal, Select, Switch, Textarea, PageHead, Panel, CardHead, Badge, Field, Topbar, type BadgeColor } from "../../shared/ui";
 import { AddIcon, DeleteIcon, EditIcon, FilterIcon, InfoIcon, RefreshIcon } from "../../shared/icons";
 import { profileList } from "../../entities/profile/model/api";
 import type { ProfileMeta } from "../../entities/profile/model/types";
+import { open } from "@tauri-apps/plugin-dialog";
+import { saveTextAs, readTextFile } from "../../shared/lib/utils";
+import { toast } from "../../shared/lib/toast";
 
 // ---- data shapes (mirror Rust fetch_intercept::NetRule / cdp_min lists) ----
 
@@ -61,25 +62,25 @@ const BLOCK_REASONS = [
 
 // ---- rule tag helpers ----
 
-type TagSpec = { label: string; cls: string };
+type TagSpec = { label: string; color: BadgeColor };
 function ruleTags(r: NetRule): TagSpec[] {
   const out: TagSpec[] = [];
   if (r.block) {
-    out.push({ label: "Block", cls: "bg-error-alpha-10 text-error-base ring-error-alpha-24" });
+    out.push({ label: "Block", color: "error" });
   }
   if (r.response?.mock !== undefined && r.response?.mock !== null) {
-    out.push({ label: "Mock", cls: "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24" });
+    out.push({ label: "Mock", color: "primary" });
   }
   const req = r.request;
   if (req && (req.url || req.method || (req.headers && Object.keys(req.headers).length) || req.post_data)) {
-    out.push({ label: "Req改写", cls: "bg-bg-weak-50 text-text-sub-600 ring-stroke-soft-200" });
+    out.push({ label: "Req改写", color: "gray" });
   }
   const resp = r.response;
   if (resp && (resp.status || resp.content_type || (resp.headers && Object.keys(resp.headers).length))) {
-    out.push({ label: "Resp改写", cls: "bg-bg-weak-50 text-text-sub-600 ring-stroke-soft-200" });
+    out.push({ label: "Resp改写", color: "gray" });
   }
   if (resp?.body) {
-    out.push({ label: "替换body", cls: "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24" });
+    out.push({ label: "替换body", color: "primary" });
   }
   const f = r.fault;
   if (f && (f.delay_ms || f.error_rate)) {
@@ -88,7 +89,7 @@ function ruleTags(r: NetRule): TagSpec[] {
     if (f.error_rate) bits.push(`${f.error_rate}%失败`);
     out.push({
       label: `注入 ${bits.join(" ")}`,
-      cls: "bg-warning-alpha-10 text-warning-base ring-warning-alpha-24",
+      color: "warning",
     });
   }
   return out;
@@ -604,6 +605,82 @@ export function NetworkHooksPage() {
     }
   };
 
+  // ---- rule-set import / export (share one setup as a .json file) ----
+  const [ioBusy, setIoBusy] = useState(false);
+
+  const exportSet = async () => {
+    if (!setPick) return;
+    const set = ruleSets.find((s) => s.name === setPick);
+    if (!set) return;
+    setIoBusy(true);
+    setError("");
+    try {
+      const stamp = new Date().toISOString().replace(/[-:T]/g, "").replace(/\.\d{3}/, "").replace("Z", "");
+      const payload = {
+        type: "forxybrowser/net-rules",
+        version: 1,
+        name: set.name,
+        exported_at: new Date().toISOString(),
+        count: set.rules.length,
+        rules: set.rules,
+      };
+      const safe = set.name.replace(/[^\w\u4e00-\u9fa5-]+/g, "-").replace(/^-+|-+$/g, "") || "rules";
+      const saved = await saveTextAs(
+        `net-rules-${safe}-${stamp}.json`,
+        JSON.stringify(payload, null, 2),
+        [{ name: "JSON", extensions: ["json"] }],
+      );
+      if (saved) toast.ok(`已导出规则集「${set.name}」（${set.rules.length} 条）`);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setIoBusy(false);
+    }
+  };
+
+  const importSet = async () => {
+    setIoBusy(true);
+    setError("");
+    try {
+      const picked = await open({
+        multiple: false,
+        directory: false,
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (typeof picked !== "string") return;
+      const raw = await readTextFile(picked);
+      const data = JSON.parse(raw) as {
+        type?: string;
+        version?: number;
+        name?: string;
+        rules?: NetRule[];
+      };
+      if (data.type !== "forxybrowser/net-rules" || !Array.isArray(data.rules) || data.rules.length === 0) {
+        setError("不是有效的规则集文件（缺少 type: forxybrowser/net-rules 或 rules 为空）");
+        return;
+      }
+      for (const r of data.rules) {
+        if (!r || typeof r.id !== "string" || !r.id.trim() || typeof r.url !== "string" || !r.url.trim()) {
+          setError("规则集文件里有无效规则（id/url 缺失）");
+          return;
+        }
+        if (!r.block && !r.request && !r.response && !r.fault) {
+          setError(`规则「${r.url}」没有任何动作（block/request/response/fault）`);
+          return;
+        }
+      }
+      const name = (data.name ?? "imported").trim() || "imported";
+      await invoke("net_rule_set_save", { name, rules: data.rules });
+      await refreshRuleSets();
+      setSetPick(name);
+      toast.ok(`已导入规则集「${name}」（${data.rules.length} 条规则）`);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setIoBusy(false);
+    }
+  };
+
   // ---- network shaping ----
 
   const applyThrottle = async () => {
@@ -656,45 +733,44 @@ export function NetworkHooksPage() {
     <div>
       <Topbar crumbs={["Workspace", "Network hooks"]} />
 
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <div>
-          <h2 className="m-0 text-title-h6 text-text-strong-950">网络拦截 / 引擎级注入</h2>
-          <p className="m-0 mt-1 text-paragraph-xs text-text-soft-400">
-            给指定环境配置协议级请求/响应改写（方案B）、故障注入（延迟 / 失败率 / 弱网）与引擎级初始化脚本（方案A）。
-            规则与规则集写入 net-rules.json，环境启动时自动重放；初始化脚本需要环境处于运行状态。
-          </p>
-        </div>
-      </div>
-
-      <div className="mb-4 flex max-w-xl flex-col gap-3">
-        <div className="flex items-end gap-3">
-          <div className="min-w-0 flex-1">
-            <Select
-              label="选择环境"
+      <PageHead
+        title="网络拦截 / 引擎级注入"
+        description="给指定环境配置协议级请求/响应改写（方案B）、故障注入（延迟 / 失败率 / 弱网）与引擎级初始化脚本（方案A）。规则与规则集写入 net-rules.json，环境启动时自动重放；初始化脚本需要环境处于运行状态。"
+        actions={
+          <>
+            <div className="min-w-56">
+              <Select
+                label="选择环境"
+                size="small"
+                isSearchable
+                searchPlaceholder="搜索环境名称…"
+                value={profileId}
+                onChange={(v) => {
+                  setProfileId(v);
+                  void refresh(v);
+                }}
+                placeholder="选择一个环境"
+                options={profileOptions}
+              />
+            </div>
+            <Button
+              variant="neutral"
+              mode="ghost"
               size="small"
-              isSearchable
-              searchPlaceholder="搜索环境名称…"
-              value={profileId}
-              onChange={(v) => {
-                setProfileId(v);
-                void refresh(v);
-              }}
-              placeholder="选择一个环境"
-              options={profileOptions}
-            />
-          </div>
-          <Button
-            variant="neutral"
-            mode="ghost"
-            size="small"
-            leftIcon={<RefreshIcon className="size-4" />}
-            onClick={() => profileId && void refresh(profileId)}
-          >
-            刷新
-          </Button>
+              leftIcon={<RefreshIcon className="size-4" />}
+              onClick={() => profileId && void refresh(profileId)}
+            >
+              刷新
+            </Button>
+          </>
+        }
+      />
+
+      {error && (
+        <div className="mb-4 max-w-xl">
+          <Alert status="error" title={error} />
         </div>
-        {error && <Alert status="error" title={error} />}
-      </div>
+      )}
 
       {!profileId ? (
         <div className="rounded-xl bg-bg-white-0 p-8 text-center text-paragraph-sm text-text-soft-400 ring-1 ring-inset ring-stroke-soft-200">
@@ -703,42 +779,40 @@ export function NetworkHooksPage() {
       ) : (
         <div className="grid items-start gap-4 [grid-template-columns:1.5fr_1fr]">
           {/* ---- 网络拦截规则（方案B） ---- */}
-          <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
-            <div className="mb-3 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-1.5 text-label-xs text-text-strong-950">
-                <FilterIcon className="size-4 text-primary-base" />
-                网络拦截规则（协议级）
-                <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">
-                  {rules.length}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                {rules.length > 0 && (
-                  <Button variant="error" mode="ghost" size="2xsmall" leftIcon={<DeleteIcon className="size-3.5" />} onClick={clearRules} isLoading={busy}>
-                    清空
+          <Panel>
+            <CardHead
+              icon={<FilterIcon className="size-4 text-primary-base" />}
+              title="网络拦截规则（协议级）"
+              count={rules.length}
+              actions={
+                <>
+                  {rules.length > 0 && (
+                    <Button variant="error" mode="ghost" size="2xsmall" leftIcon={<DeleteIcon className="size-3.5" />} onClick={clearRules} isLoading={busy}>
+                      清空
+                    </Button>
+                  )}
+                  <Button variant="primary" mode="filled" size="2xsmall" leftIcon={<AddIcon className="size-3.5" />} onClick={() => { setEditing(null); setCreating(true); }}>
+                    新建规则
                   </Button>
-                )}
-                <Button variant="primary" mode="filled" size="2xsmall" leftIcon={<AddIcon className="size-3.5" />} onClick={() => { setEditing(null); setCreating(true); }}>
-                  新建规则
-                </Button>
-              </div>
-            </div>
+                </>
+              }
+            />
 
-            <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
+            <p className="m-0 mb-3 flex items-start gap-1.5 px-4 text-paragraph-xs text-text-soft-400">
               <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
               规则按顺序匹配，命中即生效，并已持久化（重启启动器后仍保留）。浏览器窗口会话中的导航、图片、脚本、XHR/fetch 都会被拦截。
               每条规则可叠加「故障注入」：加延迟、按比例失败，用来测降级与重试。
             </p>
 
             {rules.length === 0 ? (
-              <div className="rounded-lg bg-bg-weak-50 p-6 text-center text-paragraph-xs text-text-soft-400">
+              <div className="mx-4 mb-4 rounded-lg bg-bg-weak-50 p-6 text-center text-paragraph-xs text-text-soft-400">
                 还没有规则。点「新建规则」添加：可中断请求（Block）、改写请求（URL/方法/头/body）、
                 改写真实响应（状态码/头）或返回合成/Mock 响应。
               </div>
             ) : (
               <div className="flex flex-col divide-y divide-stroke-soft-200">
                 {rules.map((r) => (
-                  <div key={r.id} className="group flex items-center gap-3 py-2.5">
+                  <div key={r.id} className="group flex items-center gap-3 px-4 py-2.5">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <code className="mono text-label-xs text-text-strong-950" title={r.url}>{r.url}</code>
@@ -746,9 +820,9 @@ export function NetworkHooksPage() {
                           <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px font-mono text-[10.5px] text-text-sub-600">{r.method}</span>
                         )}
                         {ruleTags(r).map((tag) => (
-                          <span key={tag.label} className={`rounded-[4px] px-1.5 py-px text-[10.5px] font-medium ring-1 ring-inset ${tag.cls}`}>
+                          <Badge key={tag.label} color={tag.color} size="small">
                             {tag.label}
-                          </span>
+                          </Badge>
                         ))}
                       </div>
                       <div className="mt-0.5 truncate text-[11px] text-text-soft-400 mono" title={r.id}>{r.id}</div>
@@ -765,25 +839,25 @@ export function NetworkHooksPage() {
                 ))}
               </div>
             )}
-          </section>
+          </Panel>
 
           {/* ---- 引擎级注入脚本（方案A） ---- */}
           <div className="flex flex-col gap-4">
-          <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
-            <div className="mb-3 flex items-center gap-1.5 text-label-xs text-text-strong-950">
-              <FilterIcon className="size-4 text-primary-base" />
-              引擎级注入脚本
-              <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">{scripts.length}</span>
-            </div>
+          <Panel>
+            <CardHead
+              icon={<FilterIcon className="size-4 text-primary-base" />}
+              title="引擎级注入脚本"
+              count={scripts.length}
+            />
 
-            <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
+            <p className="m-0 mb-3 flex items-start gap-1.5 px-4 text-paragraph-xs text-text-soft-400">
               <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
               注入的脚本会在当前页面立即执行，并在此环境之后每个新文档创建时自动运行（引擎级，页面 JS 无法删除）。
               需要环境正在运行。
             </p>
 
             {scripts.length > 0 && (
-              <div className="mb-3 flex flex-col gap-2">
+              <div className="mb-3 flex flex-col gap-2 px-4">
                 {scripts.map((s) => (
                   <div key={s.index} className="group rounded-lg bg-bg-weak-50 p-2.5">
                     <div className="flex items-center justify-between gap-2">
@@ -802,7 +876,7 @@ export function NetworkHooksPage() {
               </div>
             )}
 
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-2 px-4 pb-4">
               <Textarea
                 label="注入脚本（JS 源码）"
                 value={source}
@@ -825,24 +899,20 @@ export function NetworkHooksPage() {
                 </Button>
               </div>
             </div>
-          </section>
+          </Panel>
 
           {/* ---- 弱网注入（限速 / 离线） ---- */}
-          <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
-            <div className="mb-3 flex items-center gap-1.5 text-label-xs text-text-strong-950">
-              <FilterIcon className="size-4 text-primary-base" />
-              弱网注入（限速 / 离线）
-              {throttle && (
-                <span className="rounded-[4px] bg-warning-alpha-10 px-1.5 py-px text-[10.5px] ring-1 ring-inset ring-warning-alpha-24 text-warning-base">
-                  生效中
-                </span>
-              )}
-            </div>
-            <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
+          <Panel>
+            <CardHead
+              icon={<FilterIcon className="size-4 text-warning-base" />}
+              title="弱网注入（限速 / 离线）"
+              actions={throttle ? <Badge color="warning" size="small">生效中</Badge> : undefined}
+            />
+            <p className="m-0 mb-3 flex items-start gap-1.5 px-4 text-paragraph-xs text-text-soft-400">
               <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
               让该环境的每个窗口都走慢速网络（CDP 级），用来验证加载态、重试与超时处理。
             </p>
-            <div className="flex flex-col gap-3">
+            <div className="flex flex-col gap-3 px-4 pb-4">
               <div className="grid grid-cols-2 gap-3">
                 <Field label="延迟 ms" value={thLatency} onChange={setThLatency} placeholder="800" />
                 <Field label="下载 KB/s" value={thDown} onChange={setThDown} placeholder="50" />
@@ -866,23 +936,21 @@ export function NetworkHooksPage() {
                 <span className="text-[10.5px] text-text-soft-400">留空 = 不限制该方向</span>
               </div>
             </div>
-          </section>
+          </Panel>
 
           {/* ---- 规则集（可复用） ---- */}
-          <section className="rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
-            <div className="mb-3 flex items-center gap-1.5 text-label-xs text-text-strong-950">
-              <FilterIcon className="size-4 text-primary-base" />
-              规则集（可复用）
-              <span className="rounded-[4px] bg-bg-weak-50 px-1.5 py-px text-[10.5px] tabular-nums text-text-sub-600">
-                {ruleSets.length}
-              </span>
-            </div>
-            <p className="m-0 mb-3 flex items-start gap-1.5 text-paragraph-xs text-text-soft-400">
+          <Panel>
+            <CardHead
+              icon={<FilterIcon className="size-4 text-text-soft-400" />}
+              title="规则集（可复用）"
+              count={ruleSets.length}
+            />
+            <p className="m-0 mb-3 flex items-start gap-1.5 px-4 text-paragraph-xs text-text-soft-400">
               <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-icon-soft-400" />
               把当前规则存成命名规则集，之后一键套用到任意环境（含故障注入规则）。套用会替换该环境现有规则；
               规则与规则集都写入 net-rules.json，重启仍在。
             </p>
-            <div className="flex flex-col gap-3">
+            <div className="flex flex-col gap-3 px-4 pb-4">
               <div className="flex items-end gap-2">
                 <div className="min-w-0 flex-1">
                   <Field
@@ -929,8 +997,24 @@ export function NetworkHooksPage() {
                   删除
                 </Button>
               </div>
+              <div className="flex items-end gap-2">
+                <Button
+                  variant="neutral" mode="stroke" size="small" isLoading={ioBusy}
+                  disabled={!setPick}
+                  onClick={() => void exportSet()}
+                >
+                  导出选中
+                </Button>
+                <Button
+                  variant="neutral" mode="stroke" size="small" isLoading={ioBusy}
+                  onClick={() => void importSet()}
+                >
+                  从文件导入
+                </Button>
+                <span className="text-[10.5px] text-text-soft-400">导出为 JSON 文件，可直接分享给他人导入</span>
+              </div>
             </div>
-          </section>
+          </Panel>
           </div>
         </div>
       )}

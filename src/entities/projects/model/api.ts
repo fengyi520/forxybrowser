@@ -18,6 +18,10 @@ export const projectsStats = () => invoke<ProjectStats[]>("projects_stats");
 /** Global public-asset cache stats (cross-project shared, whitelisted static CDN assets). */
 export const projectsCacheStats = () => invoke<ProjectCacheStats>("projects_cache_stats");
 
+/** 只重置项目的流量统计（累计 + 最近一次运行快照），不动磁盘缓存。 */
+export const projectTrafficStatsReset = (id: string) =>
+  invoke<{ ok: boolean; removed_files: number }>("project_traffic_stats_reset", { id });
+
 /** Drop the global public-asset cache (frees disk; project caches untouched). */
 export const projectsCacheClear = () => invoke<{ ok: boolean; freed_bytes: number }>("projects_cache_clear");
 

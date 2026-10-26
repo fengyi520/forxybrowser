@@ -610,6 +610,36 @@ pub fn history() -> Result<Vec<SmsOrder>> {
     SmsStore::history()
 }
 
+/// Poll one order (or the newest active one) and return its code as soon as it
+/// has one.
+///
+/// This is the call an RPA "wait for SMS code" node makes: `check` refreshes
+/// the order from the provider, and the code is whatever `extract_code` found
+/// in the newest message. Returns `Ok(None)` while the SMS has not arrived yet,
+/// which the caller polls on an interval.
+pub async fn check_for_code(order_id: Option<&str>) -> Result<Option<(String, String)>> {
+    let id = match order_id.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(id) => id.to_string(),
+        None => {
+            let active = SmsStore::history()?
+                .into_iter()
+                .find(|o| ACTIVE_STATUSES.contains(&o.status.as_str()))
+                .map(|o| o.id);
+            match active {
+                Some(id) => id,
+                None => anyhow::bail!("no active SMS order — rent a number on the SMS page first"),
+            }
+        }
+    };
+    let order = check(&id).await?;
+    let code = order
+        .sms
+        .iter()
+        .rev()
+        .find_map(|m| m.code.clone().or_else(|| extract_code(&m.text)));
+    Ok(code.map(|c| (order.id.clone(), c)))
+}
+
 pub fn delete(id: &str) -> Result<()> {
     SmsStore::delete(id)?;
     crate::notify_store_changed("sms");

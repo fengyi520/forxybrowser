@@ -241,12 +241,30 @@ pub fn migrate_all() -> usize {
 
 /// The known sensitive files: settings, proxies, and per-profile
 /// `account_cookies.json` snapshots under the (possibly moved) data root.
+///
+/// The RPA / mailbox / subscription stores are here because a backup restore
+/// writes them as plaintext (see `backup::restore_all`) and expects this pass
+/// to seal them afterwards. Without them a restored install would keep mailbox
+/// passwords and API tokens in the clear forever — the modules seal on write,
+/// so a file that is only ever restored never reaches a write.
 fn sensitive_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Ok(p) = store::settings_path() {
+    for p in [
+        store::settings_path(),
+        store::proxies_path(),
+        crate::mail::path(),
+        crate::proxy_sub::path(),
+        crate::proxy_health::path(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         out.push(p);
     }
-    if let Ok(p) = store::proxies_path() {
+    // Workflows hold variables an author can mark secret, so they are sealed
+    // too. Run history is not: it is scrubbed before it is written, and it can
+    // be large enough that re-encrypting it on every start would be felt.
+    if let Ok(p) = crate::workflow::path() {
         out.push(p);
     }
     if let Ok(Some(dir)) = account_cookies_dir() {

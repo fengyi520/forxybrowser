@@ -688,6 +688,74 @@ pub async fn open_tab(profile_id: &str, url: &str) -> Result<Value> {
     Ok(target_id)
 }
 
+/// Open a throwaway tab on `url`, read the JSON body it renders, close it.
+///
+/// Used to observe what the browser actually puts on the wire: a page served
+/// from 127.0.0.1 is a secure context, so the engine attaches its real
+/// `Sec-CH-UA-*` headers and a loopback echo endpoint can hand them straight
+/// back. The tab is created in the background so the user's page keeps focus.
+pub async fn probe_json_page(profile_id: &str, url: &str) -> Result<Value> {
+    let res = browser_call(
+        profile_id,
+        "Target.createTarget",
+        json!({ "url": url, "background": true }),
+    )
+    .await?;
+    let Some(target_id) = res
+        .pointer("/result/targetId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+    else {
+        return Err(anyhow!("Target.createTarget returned no targetId"));
+    };
+
+    let read = async {
+        let st = attach_target(profile_id, &target_id).await?;
+        // The interception worker auto-attaches new targets with
+        // waitForDebuggerOnStart, so a fresh tab can be parked. Resuming is
+        // idempotent and makes this probe independent of that worker's timing.
+        let _ = page_call(&st, "Runtime.runIfWaitingForDebugger", json!({})).await;
+        // The tab starts loading on create; poll the body until the echo JSON
+        // lands (4s cap — a loopback page is instant when it works at all).
+        let mut last = String::new();
+        for _ in 0..40 {
+            let v = page_call(
+                &st,
+                "Runtime.evaluate",
+                json!({
+                    "expression": "(document.body && document.body.innerText) || ''",
+                    "returnByValue": true,
+                }),
+            )
+            .await?;
+            let text = v
+                .pointer("/result/result/value")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !text.is_empty() && text != last {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                    return Ok(parsed);
+                }
+                last = text;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Err(anyhow!("echo page produced no JSON body within 4s"))
+    }
+    .await;
+
+    forget_target(profile_id, &target_id);
+    let _ = browser_call(
+        profile_id,
+        "Target.closeTarget",
+        json!({ "targetId": target_id }),
+    )
+    .await;
+    read
+}
+
 /// Run a command on the first page target (attaches per call).
 /// Exposed for the cookies robot (Network.setBlockedURLs, Input.dispatch*).
 pub async fn page_command(profile_id: &str, method: &str, params: Value) -> Result<Value> {

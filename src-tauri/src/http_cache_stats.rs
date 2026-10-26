@@ -57,6 +57,11 @@ pub struct ScopeCounters {
     /// fulfill 的请求不产生网络传输，不计入。
     #[serde(default)]
     pub net_bytes: u64,
+    /// `net_bytes` 按 CDP resourceType 的分解（Script/Stylesheet/Font/
+    /// Image/other…）。静态大头能靠缓存压下去，动态大头只能靠少请求 ——
+    /// 不分解就不知道下一步优化往哪打，只看总量看不出来。
+    #[serde(default)]
+    pub net_by_type: std::collections::BTreeMap<String, u64>,
 }
 
 fn to_mb(bytes: u64) -> f64 {
@@ -76,6 +81,13 @@ impl ScopeCounters {
         self.hits + self.mem_hits + self.public_hits
     }
 
+    /// 净流量按资源类型记一笔（`net_bytes` 的分解账）。
+    fn add_net(&mut self, rt: &str, bytes: u64) {
+        self.net_bytes += bytes;
+        let key = if rt.is_empty() { "other" } else { rt };
+        *self.net_by_type.entry(key.to_string()).or_insert(0) += bytes;
+    }
+
     /// 无任何可展示数据（既没有命中/未命中，也没有网络流量）。
     pub fn is_empty(&self) -> bool {
         self.total_hits() + self.misses + self.net_bytes == 0
@@ -87,6 +99,11 @@ impl ScopeCounters {
         // 「完全没有缓存时需要多少流量」= 实际网络 + 节省；saved_ratio = 省下占比。
         let would_be = self.net_bytes + self.saved_bytes;
         let saved_ratio = if would_be > 0 { self.saved_bytes as f64 / would_be as f64 } else { 0.0 };
+        let net_by_type_mb: serde_json::Map<String, Value> = self
+            .net_by_type
+            .iter()
+            .map(|(k, v)| (k.clone(), json!(to_mb(*v))))
+            .collect();
         json!({
             "hits": self.hits,
             "mem_hits": self.mem_hits,
@@ -97,6 +114,8 @@ impl ScopeCounters {
             "saved_mb": to_mb(self.saved_bytes),
             "net_bytes": self.net_bytes,
             "net_mb": to_mb(self.net_bytes),
+            "net_by_type": self.net_by_type,
+            "net_by_type_mb": net_by_type_mb,
             "would_be_bytes": would_be,
             "would_be_mb": to_mb(would_be),
             "saved_ratio": (saved_ratio * 1000.0).round() / 1000.0,
@@ -166,6 +185,18 @@ pub fn bump_net(project: Option<&str>, profile: &str, bytes: u64) {
     }
 }
 
+/// 同 `bump_net`，额外按 CDP resourceType 记一笔分解账。分解结果就在
+/// `ScopeCounters::net_by_type` 里，随 stats()/lastrun/累计文件一起出去，
+/// 不再是只往 stderr 打一句就丢的旁路数据。
+pub fn bump_net_typed(project: Option<&str>, profile: &str, bytes: u64, rt: &str) {
+    if bytes == 0 {
+        return;
+    }
+    if let Ok(mut st) = state().lock() {
+        entry(&mut st, project, profile).1.add_net(rt, bytes);
+    }
+}
+
 /// 会话视图（本进程内未 flush 的计数，按项目聚合）。键 = project_id
 /// （无主 profile 归入 UNASSIGNED）。
 pub fn session_by_project() -> HashMap<String, ScopeCounters> {
@@ -180,6 +211,9 @@ pub fn session_by_project() -> HashMap<String, ScopeCounters> {
         e.saved_bytes += c.saved_bytes;
         e.public_hits += c.public_hits;
         e.net_bytes += c.net_bytes;
+        for (rt, bytes) in c.net_by_type.iter() {
+            *e.net_by_type.entry(rt.clone()).or_insert(0) += bytes;
+        }
     }
     out
 }
@@ -207,10 +241,21 @@ pub fn flush_profile(profile_id: &str) {
         counters.net_bytes as f64 / (1024.0 * 1024.0),
         counters.saved_bytes as f64 / (1024.0 * 1024.0),
     );
+    // 诊断：净流量按资源类型分解——静态大头可以靠缓存压，动态大头
+    // 只能靠少请求；不分解就不知道下一步优化往哪打。
+    if !counters.net_by_type.is_empty() {
+        let mut parts: Vec<String> = counters
+            .net_by_type
+            .iter()
+            .map(|(t, b)| format!("{t}={:.2}MB", *b as f64 / (1024.0 * 1024.0)))
+            .collect();
+        parts.sort();
+        eprintln!("[http-cache-stats] net-by-type {profile_id}: {}", parts.join(" "));
+    }
     if let Err(e) = merge_into_total(&project, &counters) {
         eprintln!("[http-cache-stats] flush {profile_id} -> {project}: {e}");
     }
-    write_last_run(&project, &counters);
+    write_last_run(&project, profile_id, &counters);
 }
 
 fn project_dir(project_id: &str) -> Result<PathBuf> {
@@ -237,13 +282,60 @@ fn read_total(project_id: &str) -> ScopeCounters {
 
 fn read_last_run(project_id: &str) -> Option<Value> {
     let body = fs::read_to_string(last_run_path(project_id).ok()?).ok()?;
-    serde_json::from_str::<Value>(&body).ok()
+    let raw: Value = serde_json::from_str(&body).ok()?;
+    // 归一化：旧版 write_last_run 落的是裸结构体（只有 *_bytes，没有
+    // *_mb 衍生字段），这里统一重投影成 to_json() 视图 —— 旧快照文件
+    // 不用迁移也能安全回退成 `current`。
+    let counters: ScopeCounters = serde_json::from_value(raw.clone()).ok()?;
+    let mut out = counters.to_json();
+    if let (Some(src), Some(dst)) = (raw.as_object(), out.as_object_mut()) {
+        if let Some(ended) = src.get("ended_at") {
+            dst.insert("ended_at".into(), ended.clone());
+        }
+        // 快照属于哪一次运行（哪个 profile）。`write_last_run` 靠它判断
+        // "同一次运行的后续 flush"是不是该累加。
+        if let Some(pid) = src.get("profile_id") {
+            dst.insert("profile_id".into(), pid.clone());
+        }
+    }
+    Some(out)
 }
 
-fn write_last_run(project_id: &str, counters: &ScopeCounters) {
-    let Ok(mut v) = serde_json::to_value(counters) else { return };
+/// 落盘走 `to_json()`（带 `saved_mb`/`net_mb`/`hit_rate` 等衍生字段）而不是
+/// 裸结构体 —— 曾经只序列化结构体，`current` 回退到这种快照时前端拿不到
+/// `net_mb`，`undefined.toFixed(2)` 直接把项目页渲染打崩（实测 2026-09-18）。
+fn write_last_run(project_id: &str, profile_id: &str, counters: &ScopeCounters) {
+    // worker 中途重启会把**同一次运行**的计数分几次 flush（每次 stop_worker 都
+    // flush）：直接覆盖的话快照只剩最后半份 —— 实测症状是 lastrun 里
+    // `public_hits=0`、`misses` 只有后半段，于是 UI 上「缓存一直在命中，消耗却和
+    // 命中量同量级」，看着像统计造假。同一 profile 的后续 flush 累加，换 profile
+    // （新的一次运行）才覆盖。
+    let prev = read_last_run(project_id);
+    let same_run = prev
+        .as_ref()
+        .and_then(|p| p.get("profile_id").and_then(|v| v.as_str()))
+        .map(|p| p == profile_id)
+        .unwrap_or(false);
+    let mut merged = counters.clone();
+    if same_run {
+        if let Some(prev) = prev.as_ref() {
+            if let Ok(old) = serde_json::from_value::<ScopeCounters>(prev.clone()) {
+                merged.hits += old.hits;
+                merged.mem_hits += old.mem_hits;
+                merged.misses += old.misses;
+                merged.saved_bytes += old.saved_bytes;
+                merged.public_hits += old.public_hits;
+                merged.net_bytes += old.net_bytes;
+                for (rt, bytes) in old.net_by_type {
+                    *merged.net_by_type.entry(rt).or_insert(0) += bytes;
+                }
+            }
+        }
+    }
+    let mut v = merged.to_json();
     if let Some(obj) = v.as_object_mut() {
         obj.insert("ended_at".into(), json!(Utc::now().to_rfc3339()));
+        obj.insert("profile_id".into(), json!(profile_id));
     }
     let Ok(path) = last_run_path(project_id) else { return };
     if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
@@ -259,6 +351,9 @@ fn merge_into_total(project_id: &str, add: &ScopeCounters) -> Result<()> {
     total.saved_bytes += add.saved_bytes;
     total.public_hits += add.public_hits;
     total.net_bytes += add.net_bytes;
+    for (rt, bytes) in add.net_by_type.iter() {
+        *total.net_by_type.entry(rt.clone()).or_insert(0) += bytes;
+    }
     let mut v = serde_json::to_value(&total)?;
     if let Some(obj) = v.as_object_mut() {
         obj.insert("updated_at".into(), json!(Utc::now().to_rfc3339()));
@@ -277,14 +372,18 @@ pub fn project_stats(project_id: &str) -> Value {
         .cloned()
         .unwrap_or_default();
     let last_run = read_last_run(project_id);
-    let merged = ScopeCounters {
+    let mut merged = ScopeCounters {
         hits: total.hits + session.hits,
         mem_hits: total.mem_hits + session.mem_hits,
         misses: total.misses + session.misses,
         saved_bytes: total.saved_bytes + session.saved_bytes,
         public_hits: total.public_hits + session.public_hits,
         net_bytes: total.net_bytes + session.net_bytes,
+        net_by_type: total.net_by_type.clone(),
     };
+    for (rt, bytes) in session.net_by_type.iter() {
+        *merged.net_by_type.entry(rt.clone()).or_insert(0) += bytes;
+    }
     let current = if !session.is_empty() {
         session.to_json()
     } else {
@@ -307,9 +406,29 @@ pub fn project_stats(project_id: &str) -> Value {
         "saved_mb": merged_json["saved_mb"],
         "net_bytes": merged.net_bytes,
         "net_mb": merged_json["net_mb"],
+        "net_by_type": merged_json["net_by_type"],
+        "net_by_type_mb": merged_json["net_by_type_mb"],
         "would_be_mb": merged_json["would_be_mb"],
         "saved_ratio": merged_json["saved_ratio"],
     })
+}
+
+/// 只重置**流量统计**，不动缓存：删累计文件 + lastrun 快照。
+///
+/// 场景：统计口径修好之后，历史累计里那批虚增的数字没有参考价值，需要一个
+/// 干净基线。和「清空项目缓存」分开——后者会连 Chromium 的磁盘缓存一起删，
+/// 代价是下一轮全量重下（热态成果全毁）。内存里正在跑的会话不动：那条运行
+/// 的真实计数继续往新基线里累加。
+pub fn reset_stats(project_id: &str) -> Value {
+    let total = total_path(project_id).ok().filter(|p| p.exists());
+    let last = last_run_path(project_id).ok().filter(|p| p.exists());
+    let mut removed = 0;
+    for p in [total, last].into_iter().flatten() {
+        if fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    json!({ "ok": true, "removed_files": removed, "project_id": project_id })
 }
 
 /// 清空项目缓存时一并重置：删累计文件 + lastrun 快照 + 丢掉内存里该项目的会话。

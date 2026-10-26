@@ -38,6 +38,22 @@ pub struct Settings {
     /// Appended to every launch, one per line. Applied last, so a repeat wins.
     #[serde(default)]
     pub extra_args: String,
+    /// Keep the engine's own background fetches off the wire: extension
+    /// auto-updates and the like. A fresh user-data-dir carries no CRX cache,
+    /// so every extension a machine-level registry entry force-installs is
+    /// re-downloaded from the store on each launch (measured ~21-27 MiB for one
+    /// third-party extension). Registry installs still unpack from their local
+    /// CRX file, and DRM is untouched — see `disable_component_update` for the
+    /// switch that does cost a capability.
+    #[serde(default = "default_true")]
+    pub trim_background_traffic: bool,
+    /// Also skip component-update checks and downloads. Off by default: the
+    /// Widevine CDM reaches the renderer through this same registration path,
+    /// so switching it off takes DRM (Netflix/Spotify) with it. Turn on for
+    /// automation profiles that never play protected media and should not
+    /// fetch a component payload mid-run.
+    #[serde(default)]
+    pub disable_component_update: bool,
     /// Where profiles, user-data, extensions and the trash live. None = the
     /// config dir. Changed through `data_root_migrate`, never by hand.
     #[serde(default)]
@@ -505,6 +521,8 @@ pub fn load() -> Result<Settings> {
             helper_triggers: Vec::new(),
             minimize_to_tray: default_minimize_to_tray(),
             extra_args: String::new(),
+            trim_background_traffic: default_true(),
+            disable_component_update: false,
             data_root: None,
             api_enabled: default_api_enabled(),
             api_port: default_api_port(),

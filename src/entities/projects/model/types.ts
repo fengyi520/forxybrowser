@@ -59,6 +59,11 @@ export type ProjectHttpCacheScope = {
    *  累加；公共缓存 fulfill 的请求无网络传输，不计入）。 */
   net_bytes: number;
   net_mb: number;
+  /** `net_bytes` 按 CDP resourceType 的分解（字节）。静态大头能靠缓存压，
+   *  动态大头只能靠少请求 —— 决定下一步往哪优化就看这里。 */
+  net_by_type: Record<string, number>;
+  /** 同上，MB（2 位小数）。 */
+  net_by_type_mb: Record<string, number>;
   /** 完全没有缓存时需要多少流量 = net_bytes + saved_bytes。 */
   would_be_bytes: number;
   would_be_mb: number;
@@ -86,6 +91,9 @@ export type ProjectHttpCacheStats = {
   saved_mb: number;
   net_bytes: number;
   net_mb: number;
+  /** 合并口径的流量构成（字节 / MB），键 = CDP resourceType。 */
+  net_by_type: Record<string, number>;
+  net_by_type_mb: Record<string, number>;
   would_be_mb: number;
   saved_ratio: number;
 };
@@ -119,11 +127,26 @@ export type ProjectCacheStats = {
    *  until something notable happens — a healthy run only shows
    *  "capture:reached" alongside stored > 0. */
   events?: Record<string, number>;
+  /** 最近若干条带 URL 的诊断事件（环形，最新在前，上限 40 条）。
+   *  `events` 只回答「死在哪一类」，这里回答「是哪一条 URL」——
+   *  例如 content-type 拒绝的具体 URL（`cdn.openai.com` 的字体曾经
+   *  整批卡在这里）。 */
+  recent_events?: GlobalCacheRecentEvent[];
   /** Per-project attribution of the counters (key = project id;
    *  "unassigned" = profiles without a project or with a deleted one).
    *  Same entry can be stored by one project and hit by another — this
    *  reflects who caused each event. */
   by_project?: Record<string, ProjectCacheScopeStats>;
+};
+
+/** 全局公共缓存的一条带 URL 诊断事件。 */
+export type GlobalCacheRecentEvent = {
+  ts: string;
+  /** 与 stats().events 同名的键，例如 "reject:content-type"。 */
+  event: string;
+  url: string;
+  project?: string | null;
+  profile: string;
 };
 
 /** Project + live stats (cache usage, running profiles, effective shards).

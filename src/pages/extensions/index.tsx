@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, DialogModal } from "@proxyshard/shardx-ui-kit";
 import { Topbar } from "../../shared/ui/Topbar";
+import { PageHead, Panel } from "../../shared/ui";
 import { useStoreChanged } from "../../shared/hooks/useStoreChanged";
 import { AddIcon, DeleteIcon, FolderIcon, GlobeIcon, NavExtensionsIcon } from "../../shared/icons";
 import { Field } from "../../shared/ui/Field";
@@ -10,7 +11,7 @@ import { fmtBytes } from "../../shared/lib/utils";
 function Card({ e }: { e: ExtensionEntry }) {
   const remove = useExtensions((s) => s.remove);
   return (
-    <article className="flex flex-col gap-2.5 rounded-xl bg-bg-white-0 p-3.5 ring-1 ring-inset ring-stroke-soft-200">
+    <Panel className="flex flex-col gap-2.5 p-3.5">
       <div className="flex items-start gap-2.5">
         {e.icon ? (
           <img src={e.icon} alt="" className="size-10 shrink-0 rounded-lg object-contain" />
@@ -42,7 +43,7 @@ function Card({ e }: { e: ExtensionEntry }) {
           Remove
         </Button>
       </div>
-    </article>
+    </Panel>
   );
 }
 
@@ -108,42 +109,38 @@ export function ExtensionsPage() {
     <section className="flex flex-col">
       <Topbar crumbs={["Library", "Extensions"]} search={search} onSearch={setSearch} />
 
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <div>
-          <h1 className="m-0 text-title-h5 text-text-strong-950">Extensions</h1>
-          <p className="m-0 mt-1 max-w-[70ch] text-paragraph-xs text-text-soft-400">
-            Add from a link or a file, then pick per profile in the editor. Name,
-            description and icon are read out of the extension itself, so what you
-            see here is what the browser will load.
-          </p>
-        </div>
-        <div className="flex flex-none items-center gap-2">
-          <Button
-            variant="neutral" mode="stroke" size="small" disabled={busy}
-            leftIcon={<FolderIcon className="size-4" />}
-            onClick={importFolder}
-          >
-            Unpacked folder
-          </Button>
-          <Button
-            variant="neutral" mode="stroke" size="small" disabled={busy}
-            leftIcon={<GlobeIcon className="size-4" />}
-            onClick={() => setLinkOpen(true)}
-          >
-            From link
-          </Button>
-          <Button
-            variant="primary" mode="filled" size="small" disabled={busy} isLoading={busy}
-            leftIcon={<AddIcon className="size-4" />}
-            onClick={importFiles}
-          >
-            Add .crx / .zip
-          </Button>
-        </div>
-      </div>
+      <PageHead
+        title="Extensions"
+        description="Add from a link or a file, then pick per profile in the editor. Name, description and icon are read out of the extension itself, so what you see here is what the browser will load."
+        actions={
+          <>
+            <Button
+              variant="neutral" mode="stroke" size="small" disabled={busy}
+              leftIcon={<FolderIcon className="size-4" />}
+              onClick={importFolder}
+            >
+              Unpacked folder
+            </Button>
+            <Button
+              variant="neutral" mode="stroke" size="small" disabled={busy}
+              leftIcon={<GlobeIcon className="size-4" />}
+              onClick={() => setLinkOpen(true)}
+            >
+              From link
+            </Button>
+            <Button
+              variant="primary" mode="filled" size="small" disabled={busy} isLoading={busy}
+              leftIcon={<AddIcon className="size-4" />}
+              onClick={importFiles}
+            >
+              Add .crx / .zip
+            </Button>
+          </>
+        }
+      />
 
       {shown.length === 0 ? (
-        <div className="flex flex-col items-center gap-2.5 rounded-lg bg-bg-white-0 px-6 py-14 text-center ring-1 ring-inset ring-stroke-soft-200">
+        <Panel className="flex flex-col items-center gap-2.5 px-6 py-14 text-center">
           <div className="grid size-14 place-items-center rounded-[14px] bg-primary-alpha-10 text-primary-base ring-1 ring-inset ring-primary-alpha-24">
             <NavExtensionsIcon className="size-6" />
           </div>
@@ -154,7 +151,7 @@ export function ExtensionsPage() {
             Paste a Web Store link and it downloads itself, or add a .crx, a .zip
             or a folder you unpacked yourself.
           </p>
-        </div>
+        </Panel>
       ) : (
         <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-2.5 pb-6">
           {shown.map((e) => <Card key={e.id} e={e} />)}

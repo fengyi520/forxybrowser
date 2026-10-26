@@ -1,4 +1,4 @@
-import { Topbar } from "../../shared/ui/Topbar";
+import { Topbar, PageHead, Panel, CardHead } from "../../shared/ui";
 import { InfoIcon } from "../../shared/icons";
 import { EngineManagerCard } from "./EngineManagerCard";
 
@@ -8,7 +8,7 @@ const SOURCES = [
   {
     name: "版本清单 remote-manifest.json",
     url: "本地缓存（未配置仓库地址）",
-    desc: "当前未配置远程仓库地址：引擎列表、版本号与校验信息取自应用数据目录下缓存的 remote-manifest.json；配置仓库地址后，启动时会请求一次并刷新该缓存。",
+    desc: "当前未配置远程仓库地址：引擎版本号与校验信息取自应用数据目录下缓存的 remote-manifest.json。此时是否「有新版本」改用 CDN 上安装包的 ETag 判断，因此上游一换包这里就会出现更新按钮；版本号本身取自本地已解压引擎的版本标记。",
   },
   {
     name: "安装包 CDN",
@@ -22,41 +22,38 @@ export function EnginesPage() {
     <div>
       <Topbar crumbs={["Library", "Engines"]} />
 
-      <div className="mb-3.5 flex items-end justify-between gap-4">
-        <div>
-          <h2 className="m-0 text-title-h6 text-text-strong-950">浏览器引擎</h2>
-          <p className="m-0 mt-1 text-paragraph-xs text-text-soft-400">
-            管理浏览器运行时内核。引擎不会在打开软件时自动下载，请在这里手动安装、更新或删除；多个引擎可以同时并存。
+      <PageHead
+        title="浏览器引擎"
+        description="管理浏览器运行时内核。引擎不会在打开软件时自动下载，请在这里手动安装、更新或删除；多个引擎可以同时并存。"
+      />
+
+      <Panel>
+        <EngineManagerCard />
+      </Panel>
+
+      <Panel className="mt-5">
+        <CardHead title="引擎从哪里下载" actions={<InfoIcon className="size-4 text-primary-base" />} />
+        <div className="p-4">
+          <div className="flex flex-col gap-2.5">
+            {SOURCES.map((s) => (
+              <div key={s.url} className="rounded-lg bg-bg-weak-50 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-label-xs text-text-sub-600">{s.name}</span>
+                  <code className="mono rounded-4 bg-bg-white-0 px-1.5 py-0.5 text-[10.5px] text-primary-base">
+                    {s.url}
+                  </code>
+                </div>
+                <p className="m-0 mt-1 text-paragraph-xs text-text-soft-400">{s.desc}</p>
+              </div>
+            ))}
+          </div>
+          <p className="m-0 mt-2.5 text-paragraph-xs text-text-soft-400">
+            提示：如需更换为你自己的下载源，可以联系维护者把
+            <code className="mono mx-1 rounded-4 bg-bg-weak-50 px-1 py-px text-[10.5px]">remote-manifest.json</code>
+            与 CDN 密钥替换为私有地址。
           </p>
         </div>
-      </div>
-
-      <EngineManagerCard />
-
-      <div className="mt-5 rounded-xl bg-bg-white-0 p-4 ring-1 ring-inset ring-stroke-soft-200">
-        <div className="mb-2 flex items-center gap-1.5 text-label-xs text-text-strong-950">
-          <InfoIcon className="size-4 text-primary-base" />
-          引擎从哪里下载
-        </div>
-        <div className="flex flex-col gap-2.5">
-          {SOURCES.map((s) => (
-            <div key={s.url} className="rounded-lg bg-bg-weak-50 p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-label-xs text-text-sub-600">{s.name}</span>
-                <code className="mono rounded-4 bg-bg-white-0 px-1.5 py-0.5 text-[10.5px] text-primary-base">
-                  {s.url}
-                </code>
-              </div>
-              <p className="m-0 mt-1 text-paragraph-xs text-text-soft-400">{s.desc}</p>
-            </div>
-          ))}
-        </div>
-        <p className="m-0 mt-2.5 text-paragraph-xs text-text-soft-400">
-          提示：如需更换为你自己的下载源，可以联系维护者把
-          <code className="mono mx-1 rounded-4 bg-bg-weak-50 px-1 py-px text-[10.5px]">remote-manifest.json</code>
-          与 CDN 密钥替换为私有地址。
-        </p>
-      </div>
+      </Panel>
     </div>
   );
 }

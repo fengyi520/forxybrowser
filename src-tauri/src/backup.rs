@@ -107,6 +107,29 @@ fn add_dir<W: Write + std::io::Seek>(
 
 /// Portable (decrypted) snapshot of a stored text config file; absent file →
 /// None.
+/// The launcher config a backup carries, as `(archive name, path on disk)`.
+///
+/// A round trip has to cover every store a user can put real work into. The
+/// entries below the original four arrived with the RPA / mailbox /
+/// subscription work: a restore that dropped a user's workflows or their
+/// mailbox pool would be worse than no restore, because it looks like it
+/// worked.
+fn config_targets() -> Result<Vec<(&'static str, PathBuf)>> {
+    Ok(vec![
+        ("settings.json", store::settings_path()?),
+        ("proxies.json", store::proxies_path()?),
+        ("bookmarks.json", store::bookmarks_path()?),
+        ("api_keys.json", store::api_keys_path()?),
+        ("workflows.json", crate::workflow::path()?),
+        ("mail.json", crate::mail::path()?),
+        ("proxy_subs.json", crate::proxy_sub::path()?),
+        ("proxy_health.json", crate::proxy_health::path()?),
+        // Deliberately absent: workflow_runs.json. It is operational history
+        // (500 runs with per-node payloads) rather than configuration, and
+        // another install's run log is a confusing thing to inherit.
+    ])
+}
+
 fn portable_text(path: &Path) -> Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
@@ -184,13 +207,7 @@ pub fn backup_all(dest: &Path) -> Result<BackupManifest> {
 
     // Launcher config (decrypted portable).
     let mut config_files = Vec::new();
-    for (rel, p) in [
-        ("settings.json", store::settings_path()),
-        ("proxies.json", store::proxies_path()),
-        ("bookmarks.json", store::bookmarks_path()),
-        ("api_keys.json", store::api_keys_path()),
-    ] {
-        let p = p?;
+    for (rel, p) in config_targets()? {
         if let Ok(Some(body)) = portable_text(&p) {
             zip.start_file(format!("config/{rel}"), opts)?;
             zip.write_all(body.as_bytes())?;
@@ -333,13 +350,17 @@ pub fn restore_backup(pkg: &Path) -> Result<RestoreReport> {
 
     // Config — only when the destination file is absent (never clobber a
     // live local config).
+    // One table, both directions. The export and the import used to be two
+    // hand-written lists, which is exactly how a file ends up being backed up
+    // and then silently ignored on restore.
+    let targets: std::collections::HashMap<String, PathBuf> = config_targets()?
+        .into_iter()
+        .map(|(name, path)| (name.to_string(), path))
+        .collect();
+
     for (name, buf) in pending_config {
-        let out = match name.as_str() {
-            "settings.json" => store::settings_path()?,
-            "proxies.json" => store::proxies_path()?,
-            "bookmarks.json" => store::bookmarks_path()?,
-            "api_keys.json" => store::api_keys_path()?,
-            _ => continue,
+        let Some(out) = targets.get(&name).cloned() else {
+            continue;
         };
         if out.exists() {
             report.skipped_config.push(name);

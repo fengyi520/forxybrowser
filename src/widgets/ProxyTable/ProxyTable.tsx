@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Checkbox, Pagination } from "@proxyshard/shardx-ui-kit";
 import { RouteIcon } from "../../shared/icons";
 import { useContextMenu } from "../../shared/hooks/useContextMenu";
-import { Button, EmptyState, LoadError } from "../../shared/ui";
+import { Button, EmptyState, LoadError, Panel } from "../../shared/ui";
 import { useT } from "../../shared/i18n";
 import { useProxy, useFilteredProxies, useProfileCountByProxy } from "../../entities/proxy";
 import { NewProxyButton } from "../../features/manage-proxies";
@@ -46,7 +46,7 @@ export function ProxyTable() {
       {status === "error" && error && (
         <LoadError className="mb-3" message={error} onRetry={() => void init()} />
       )}
-      <div className="overflow-hidden rounded-12 bg-bg-white-0 shadow-[var(--shadow-xs)] ring-1 ring-inset ring-stroke-soft-200">
+      <Panel>
         <div className="p-cols w-full justify-between border-b border-stroke-soft-200 bg-bg-weak-50 text-subheading-2xs text-text-soft-400">
           <div>
             <Checkbox
@@ -96,7 +96,7 @@ export function ProxyTable() {
             }
           />
         )}
-      </div>
+      </Panel>
       {proxyPageCount > 1 && (
         <div className="flex items-center justify-center py-3 pb-1">
           <Pagination

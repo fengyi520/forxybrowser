@@ -1,11 +1,12 @@
+import { ToolbarRow } from "../../shared/ui";
 import { LibraryFolderButton, ImportFromFileButton, PasteJsonButton } from "../../features/manage-fingerprints";
 
 export function FingerprintToolbar() {
   return (
-    <div className="flex items-center flex-none gap-2">
+    <ToolbarRow className="!mb-0">
       <LibraryFolderButton />
       <ImportFromFileButton />
       <PasteJsonButton />
-    </div>
+    </ToolbarRow>
   );
 }

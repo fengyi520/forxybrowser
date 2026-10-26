@@ -87,6 +87,20 @@ export const availCode = (name: string) => (/datacenter/i.test(name) ? "dc" : /i
 
 export const readTextFile = (path: string) => invoke<string>("read_text_file", { path });
 
+/** 内置 AI 助手的附件读取：图片回来是 base64（前端再缩放），文本回来是内容。
+ *  与 readTextFile 分开——那个只认 .json/.txt/.md/.mdx/.markdown/.csv（导入
+ *  路径专用），这个覆盖图片与常见文本/代码文件，尺寸上限也由后端卡死。 */
+export type AgentAttachmentFile = {
+  kind: "image" | "text";
+  mime: string;
+  name: string;
+  bytes: number;
+  base64?: string;
+  text?: string;
+};
+export const readAgentAttachment = (path: string) =>
+  invoke<AgentAttachmentFile>("read_agent_attachment", { path });
+
 export type SaveFileFilter = { name: string; extensions: string[] };
 
 /// Save dialog + Rust-side file write — the one true path for every "export"

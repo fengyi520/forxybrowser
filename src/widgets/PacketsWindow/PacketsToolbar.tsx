@@ -193,6 +193,8 @@ export type SessionBarProps = {
   workerAlive: boolean;
   busy: boolean;
   onToggleCapture: (next: boolean) => void;
+  trafficStatsEnabled: boolean;
+  onTrafficStats: () => void;
 
   streamStatus: PacketStreamStatus;
 
@@ -216,6 +218,8 @@ export function SessionBar({
   workerAlive,
   busy,
   onToggleCapture,
+  trafficStatsEnabled,
+  onTrafficStats,
   streamStatus,
   totals,
   storeCount,
@@ -234,6 +238,21 @@ export function SessionBar({
         disabled={!profileId}
         onToggle={onToggleCapture}
       />
+
+      <button
+        type="button"
+        onClick={onTrafficStats}
+        disabled={!profileId}
+        title="独立的只读流量统计，默认跟随全部运行环境（含临时环境），不改变抓包台设置"
+        className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 py-1.5 text-label-xs font-medium ring-1 ring-inset transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+          trafficStatsEnabled
+            ? "bg-success-alpha-10 text-success-base ring-success-alpha-24"
+            : "bg-bg-weak-50 text-text-sub-600 ring-stroke-soft-200 hover:bg-soft-200"
+        }`}
+      >
+        <span className={`size-1.5 rounded-full ${trafficStatsEnabled ? "bg-success-base" : "bg-text-soft-300"}`} />
+        轻量流量
+      </button>
 
       <div className="w-52 shrink-0">
         <Select
@@ -278,7 +297,12 @@ export function SessionBar({
             <b className="font-medium tabular-nums">{totals!.problems}</b> 个错误
           </span>
         )}
-        <span className="hidden tabular-nums sm:inline">{fmtBytes(totals?.bytes ?? 0)}</span>
+        <span className="hidden tabular-nums sm:inline">{fmtBytes(totals?.net_bytes ?? totals?.bytes ?? 0)}</span>
+        {(totals?.cache_bytes ?? 0) > 0 && (
+          <span className="hidden tabular-nums text-success-base sm:inline" title="缓存命中，未走真实网络">
+            缓存命中 {fmtBytes(totals!.cache_bytes!)}
+          </span>
+        )}
         <span className="hidden md:inline">
           平均 <b className="font-medium tabular-nums text-text-strong-950">{fmtMs(totals?.avg_ms ?? null)}</b>
         </span>
