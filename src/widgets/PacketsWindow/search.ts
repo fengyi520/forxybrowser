@@ -111,3 +111,23 @@ export function parseSearch(input: string): ParsedSearch {
     query.slower_than != null;
   return { query, chips, active };
 }
+
+/**
+ * 反向：PacketQuery → 搜索框文本。
+ *
+ * 保存视图要能**完整还原**筛选条件，所以必须能重建搜索框里的每一个 token。
+ * 解析器认识的键全都能还原；`type` 是解析器的 "type:" 别名（实际落到
+ * `mime`），单独存进 `query.type` 的那份在重建时并回 mime。
+ */
+export function queryToSearch(query: PacketQuery): string {
+  const parts: string[] = [];
+  if (query.q) parts.push(query.q);
+  if (query.status) parts.push(`status:${query.status}`);
+  if (query.domain) parts.push(`domain:${query.domain}`);
+  if (query.method) parts.push(`method:${query.method}`);
+  if (query.mime) parts.push(`mime:${query.mime}`);
+  if (query.type) parts.push(`type:${query.type}`);
+  if (query.min_size != null) parts.push(`larger-than:${query.min_size}`);
+  if (query.slower_than != null) parts.push(`slower-than:${query.slower_than}`);
+  return parts.join(" ");
+}

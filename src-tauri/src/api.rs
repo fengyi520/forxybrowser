@@ -2643,6 +2643,66 @@ async fn delete_baseline_ep(Path((id, name)): Path<(String, String)>) -> ApiResu
     Ok(Json(out))
 }
 
+// ---- packet compare (两次抓包运行对比) ----
+
+/// GET /packet-archives/:name/snapshot — a comparable summary of one archive.
+async fn archive_snapshot_ep(Path(name): Path<String>) -> ApiResult {
+    let out = crate::packet_compare::snapshot(&name)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::to_value(out).unwrap_or(json!({}))))
+}
+
+/// GET /packet-compares?baseline=&current= — compare two archives
+/// request by request: added / removed endpoints, status changes, latency
+/// regressions, response-body growth.
+///
+/// 与 `/har-baselines/:name/diff` 的分工：那是**契约**对比（字段结构），
+/// 这是**运行时**对比（状态 / 耗时 / 体积）。
+///
+/// 路径用独立前缀而不是 `/packet-archives/compare` —— 后者会和
+/// `/packet-archives/:name` 的参数段抢同一层路由。
+async fn compare_archives_ep(Query(q): Query<CompareQuery>) -> ApiResult {
+    let out = crate::packet_compare::compare_archives(&q.baseline, &q.current)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(serde::Deserialize)]
+struct CompareQuery {
+    baseline: String,
+    current: String,
+}
+
+// ---- saved capture views (保存的搜索视图) ----
+/// GET /packet-views — saved reusable search filters.
+async fn views_list_ep() -> ApiResult {
+    let out = crate::packet_views::list_json()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// POST /packet-views — save the current search filters under a name.
+async fn views_save_ep(
+    Json(body): Json<SaveViewBody>,
+) -> ApiResult {
+    let v = crate::packet_views::save_view(&body.name, body.query)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::to_value(v).unwrap_or(json!({}))))
+}
+
+/// DELETE /packet-views/:id — drop a saved view.
+async fn views_delete_ep(Path(id): Path<String>) -> ApiResult {
+    let removed = crate::packet_views::delete(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+#[derive(serde::Deserialize)]
+struct SaveViewBody {
+    name: String,
+    query: crate::packet_store::PacketQuery,
+}
+
 // ---- test cases (用例与断言) ----
 
 /// GET /test-cases — every saved case, newest first.
@@ -2684,6 +2744,30 @@ async fn run_test_case_ep(Path((id, case_id)): Path<(String, String)>) -> ApiRes
 #[derive(Deserialize)]
 struct MatrixBody {
     profile_ids: Vec<String>,
+    timeout_ms: Option<u64>,
+}
+
+/// POST /profiles/:id/test-cases/:case_id/run-vars — run a case once per
+/// variable combination.
+///
+/// Orthogonal to the environment matrix: the matrix changes *where* the case
+/// runs, variable sets change *what* it runs against.
+async fn run_test_case_vars_ep(
+    Path((id, case_id)): Path<(String, String)>,
+    Json(body): Json<RunVarsBody>,
+) -> ApiResult {
+    let out = crate::test_case::run_vars(&id, &case_id, body.var_sets.as_ref(), body.timeout_ms)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct RunVarsBody {
+    /// Each entry is one variable combination. Omit to run the case once.
+    #[serde(default)]
+    var_sets: Option<Vec<std::collections::BTreeMap<String, String>>>,
+    #[serde(default)]
     timeout_ms: Option<u64>,
 }
 
@@ -4241,6 +4325,10 @@ fn api_router() -> Router {
         .route("/test-cases/:id", delete(delete_test_case_ep))
         .route("/profiles/:id/test-cases/:case_id/run", post(run_test_case_ep))
         .route("/test-cases/:case_id/run-matrix", post(run_test_case_matrix_ep))
+        .route(
+            "/profiles/:id/test-cases/:case_id/run-vars",
+            post(run_test_case_vars_ep),
+        )
         .route("/profiles/:id/save-data", get(get_save_data_ep).put(set_save_data_ep))
         .route("/profiles/:id/project", put(set_profile_project_ep).delete(clear_profile_project_ep))
         .route("/profiles/:id/init-scripts", get(list_init_scripts_ep).post(inject_init_script_ep))
@@ -4296,6 +4384,10 @@ fn api_router() -> Router {
         )
         .route("/packet-archives", get(archive_list_ep))
         .route("/packet-archives/:name", delete(archive_delete_ep))
+        .route("/packet-archives/:name/snapshot", get(archive_snapshot_ep))
+        .route("/packet-compares", get(compare_archives_ep))
+        .route("/packet-views", get(views_list_ep).post(views_save_ep))
+        .route("/packet-views/:id", delete(views_delete_ep))
         .route("/test-cases/:case_id/report", get(test_case_report_ep))
         .route("/ws/packets", get(packets_ws_ep))
         .route("/replays", get(list_replays_ep).post(create_replay_ep))

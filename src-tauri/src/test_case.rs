@@ -35,7 +35,7 @@ const MAX_OBSERVED: usize = 5_000;
 /// 后 3 条是本次补的**判定深度**：`count_equals` 抓重复提交（幂等），
 /// `order_before` 抓流程顺序（A 必须先于 B），`json_path` 抓响应契约里的
 /// 具体字段——注册/登录这类流程真正会坏的就是这三处。
-pub const ASSERT_KINDS: [&str; 12] = [
+pub const ASSERT_KINDS: [&str; 15] = [
     "status_is",
     "no_server_errors",
     "no_request_failures",
@@ -48,6 +48,9 @@ pub const ASSERT_KINDS: [&str; 12] = [
     "count_equals",
     "order_before",
     "json_path",
+    "p95_duration_ms",
+    "max_body_bytes",
+    "avg_body_bytes",
 ];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -106,6 +109,39 @@ pub struct TestCase {
     pub updated_at: String,
     #[serde(default)]
     pub last_run: Option<RunResult>,
+    /// 上一次运行留下的"参照基线"，供自动异常发现做相对判断
+    /// （新域名 / 延迟劣化 / 请求尖峰）。
+    ///
+    /// 没有它，自动发现只能报绝对信号（5xx、请求失败）；有了它才能回答
+    /// "这次和上次比有没有不对劲"。
+    #[serde(default)]
+    pub baseline: Option<RunBaseline>,
+    /// 参数化：一组变量名（每个断言的 URL/方法里可以用 `{{name}}` 引用）。
+    ///
+    /// 用例的断言 URL 是**模式**而不是字面量 —— "注册接口出现了吗"里的
+    /// 接口路径带一次性的 id、租户号时，写死就永远对不上。
+    #[serde(default)]
+    pub vars: Vec<String>,
+    /// 参数组合：每次跑其中一组。空 = 不参数化（跑一次，用 `vars` 的默认值）。
+    #[serde(default)]
+    pub var_sets: Vec<std::collections::BTreeMap<String, String>>,
+}
+
+/// 上一次运行的参照基线。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunBaseline {
+    /// 上次出现过的域名（小写 host）。
+    #[serde(default)]
+    pub domains: Vec<String>,
+    /// 每个身份键（`METHOD host/path`）的出现次数。
+    #[serde(default)]
+    pub counts: std::collections::BTreeMap<String, usize>,
+    /// 每个身份键的最慢耗时（ms）。
+    #[serde(default)]
+    pub durations: std::collections::BTreeMap<String, i64>,
+    /// 上次运行结束时间。
+    #[serde(default)]
+    pub at: String,
 }
 
 fn default_window() -> u64 {
@@ -140,6 +176,13 @@ pub struct RunResult {
     /// Setup/teardown notes (script did not finish, script failed to start, ...).
     #[serde(default)]
     pub note: String,
+    /// 自动异常发现的结果（5xx / 请求失败 / 新域名 / 延迟劣化 / 请求尖峰）。
+    ///
+    /// **findings 不参与成败判定** —— 成败只由断言决定。findings 是雷达：
+    /// 一条 finding 不该把用例判红（否则第三方抖动会让警报没人看），但必须
+    /// 出现在结果和报告里。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<crate::packet_findings::Finding>,
     pub results: Vec<AssertionResult>,
 }
 
@@ -207,6 +250,12 @@ pub struct CaseInput {
     pub clear_before: Option<bool>,
     #[serde(default)]
     pub archive_on_failure: Option<bool>,
+    /// 参数化：变量名列表（断言里用 `{{name}}` 引用）。
+    #[serde(default)]
+    pub vars: Option<Vec<String>>,
+    /// 参数组合；每组是一组变量取值。
+    #[serde(default)]
+    pub var_sets: Option<Vec<std::collections::BTreeMap<String, String>>>,
     #[serde(default)]
     pub assertions: Vec<Assertion>,
 }
@@ -235,7 +284,7 @@ fn validate(input: &CaseInput) -> Result<()> {
             // `json_path` 的 value 是 {path, op, expect} 对象，缺 path 就等于
             // 什么都没断言 —— 在保存时拦住，别等跑完才在报告里看到一句"缺 path"。
             "body_contains" | "status_is" | "max_duration_ms" | "min_requests" | "max_requests"
-            | "count_equals" => {
+            | "count_equals" | "p95_duration_ms" | "max_body_bytes" | "avg_body_bytes" => {
                 if a.value.is_none() {
                     return Err(anyhow!("断言 `{}` 需要 value", a.kind));
                 }
@@ -275,16 +324,25 @@ pub fn save(input: CaseInput) -> Result<TestCase> {
         .as_deref()
         .filter(|i| !i.trim().is_empty())
         .and_then(|id| st.cases.iter().position(|c| c.id == id));
-    let (id, created_at, last_run) = match existing_idx {
+    let (id, created_at, last_run, baseline, vars_prev, var_sets_prev) = match existing_idx {
         Some(i) => (
             st.cases[i].id.clone(),
             st.cases[i].created_at.clone(),
             st.cases[i].last_run.clone(),
+            // 编辑用例**不**清掉参照基线 —— 基线描述的是"这次流程的流量形状"，
+            // 跟断言改不改无关；清掉的话每改一次断言，相对异常发现就得重新
+            // 攒一轮基线才能用。
+            st.cases[i].baseline.clone(),
+            st.cases[i].vars.clone(),
+            st.cases[i].var_sets.clone(),
         ),
         None => (
             format!("tc_{}", uuid::Uuid::new_v4().simple()),
             now.clone(),
             None,
+            None,
+            Vec::new(),
+            Vec::new(),
         ),
     };
     let case = TestCase {
@@ -301,6 +359,10 @@ pub fn save(input: CaseInput) -> Result<TestCase> {
         created_at,
         updated_at: now,
         last_run,
+        baseline,
+        // 没传 vars / var_sets 时保留旧的（前端可能只编辑断言，不碰参数化）。
+        vars: input.vars.unwrap_or(vars_prev),
+        var_sets: input.var_sets.unwrap_or(var_sets_prev),
     };
     match existing_idx {
         Some(i) => st.cases[i] = case.clone(),
@@ -323,6 +385,7 @@ pub fn delete(id: &str) -> Result<Value> {
 
 /// One captured request as the assertion engine sees it. Public so assertions
 /// can be evaluated (and tested) against a hand-built sample.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ObservedPacket {
     pub id: String,
     pub method: String,
@@ -334,8 +397,11 @@ pub struct ObservedPacket {
     pub status: Option<u16>,
     pub error: Option<String>,
     pub duration_ms: Option<i64>,
+    /// 响应体字节数（text 长度或 b64 解码后长度）。`max_body_bytes` /
+    /// `avg_body_bytes` 断言用；没有 body 的记录是 0。
+    #[serde(default)]
+    pub body_bytes: u64,
 }
-
 /// 观测快照：断言引擎要看的包摘要 + `id -> 响应体`。
 ///
 /// P0：摘要与响应体一次取齐（`packet_capture::observe`，只抢一次全局锁）。
@@ -356,6 +422,10 @@ fn collect_observed(profile_id: &str) -> (Vec<ObservedPacket>, HashMap<String, S
                     status: p.get("status").and_then(|v| v.as_u64()).map(|s| s as u16),
                     error: p.get("error").and_then(|v| v.as_str()).map(str::to_string),
                     duration_ms: p.get("duration_ms").and_then(|v| v.as_i64()),
+                    body_bytes: p
+                        .get("body_bytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
                 })
                 .collect()
         })
@@ -428,6 +498,18 @@ fn default_label(a: &Assertion) -> String {
                 .and_then(|v| v.get("path"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("(未指定路径)")
+        ),
+        "p95_duration_ms" => format!(
+            "{sc} p95 延迟 ≤ {}ms",
+            a.value.as_ref().and_then(|v| v.as_i64()).unwrap_or(0)
+        ),
+        "max_body_bytes" => format!(
+            "{sc} 最大响应体 ≤ {}B",
+            a.value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0)
+        ),
+        "avg_body_bytes" => format!(
+            "{sc} 平均响应体 ≤ {}B",
+            a.value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0)
         ),
         other => format!("{sc} {other}"),
     }
@@ -624,6 +706,89 @@ pub fn evaluate(
             }
         }
         "json_path" => evaluate_json_path(a, &matched, body_lookup),
+        // 分位延迟：`max_duration_ms` 只看最慢的那一条，一个离群点就足以
+        // 让断言变红，但它代表的可能只是某个第三方域名的抖动。p95 看的是
+        // **整体**延迟分布 —— 注册流程整体变慢才是真问题。
+        "p95_duration_ms" => {
+            let want = a.value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0) as i64;
+            let mut timed: Vec<i64> = matched
+                .iter()
+                .filter_map(|o| o.duration_ms)
+                .filter(|d| *d >= 0)
+                .collect();
+            if timed.is_empty() {
+                return result(a, true, "无耗时数据可判断（跳过）".to_string());
+            }
+            timed.sort_unstable();
+            // 最近秩法 p95：n 个样本取第 ceil(0.95n) 个（1-based）。
+            let idx = ((timed.len() as f64) * 0.95).ceil() as usize;
+            let idx = idx.saturating_sub(1).min(timed.len() - 1);
+            let p95 = timed[idx];
+            let avg = timed.iter().sum::<i64>() as f64 / timed.len() as f64;
+            if p95 <= want {
+                result(
+                    a,
+                    true,
+                    format!("p95 {p95}ms ≤ {want}ms（n={}，均值 {:.0}ms）", timed.len(), avg),
+                )
+            } else {
+                result(
+                    a,
+                    false,
+                    format!(
+                        "p95 {p95}ms 超过 {want}ms（n={}，均值 {:.0}ms）：{}",
+                        timed.len(),
+                        avg,
+                        sample(&matched, 3)
+                    ),
+                )
+            }
+        }
+        // 响应体大小：接口"瘦身"（注册接口返回的 payload 突然变大）是个
+        // 真实回归信号，但肉眼对比 body 很费劲。
+        "max_body_bytes" => {
+            let want = a.value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0);
+            if matched.is_empty() {
+                return result(a, false, "匹配范围内没有请求".to_string());
+            }
+            let biggest = matched.iter().max_by_key(|o| o.body_bytes).unwrap();
+            if biggest.body_bytes <= want {
+                result(
+                    a,
+                    true,
+                    format!("最大响应体 {}B ≤ {}B", biggest.body_bytes, want),
+                )
+            } else {
+                result(
+                    a,
+                    false,
+                    format!(
+                        "{} 响应体 {}B 超过 {}B",
+                        biggest.url, biggest.body_bytes, want
+                    ),
+                )
+            }
+        }
+        "avg_body_bytes" => {
+            let want = a.value.as_ref().and_then(|v| v.as_u64()).unwrap_or(0);
+            if matched.is_empty() {
+                return result(a, false, "匹配范围内没有请求".to_string());
+            }
+            let total: u64 = matched.iter().map(|o| o.body_bytes).sum();
+            let avg = total / matched.len() as u64;
+            if avg <= want {
+                result(a, true, format!("平均响应体 {avg}B ≤ {want}B"))
+            } else {
+                result(
+                    a,
+                    false,
+                    format!(
+                        "平均响应体 {avg}B 超过 {want}B（{} 条共 {total}B）",
+                        matched.len()
+                    ),
+                )
+            }
+        }
         other => result(a, false, format!("未知断言类型 `{other}`")),
     }
 }
@@ -775,7 +940,19 @@ fn evaluate_json_path(
 
 /// Run a case against a profile: set up the environment, collect traffic for
 /// the observation window, assert, then restore everything.
+///
+/// `vars` 是本次运行使用的变量取值（参数化）。断言里的 `{{name}}` 会被替换
+/// 成对应值；未知变量原样保留。
 pub async fn run(profile_id: &str, case_id: &str) -> Result<Value> {
+    run_with_vars(profile_id, case_id, &std::collections::BTreeMap::new()).await
+}
+
+/// 按给定变量跑一次用例。
+pub async fn run_with_vars(
+    profile_id: &str,
+    case_id: &str,
+    vars: &std::collections::BTreeMap<String, String>,
+) -> Result<Value> {
     let mut case = get(case_id)?;
     let started = std::time::Instant::now();
 
@@ -820,12 +997,38 @@ pub async fn run(profile_id: &str, case_id: &str) -> Result<Value> {
     let (observed, bodies) = collect_observed(profile_id);
     // 断言侧只读这份快照，不再逐条回 `packet_capture::get()`（见 collect_observed）。
     let body_lookup = |id: &str| -> Option<String> { bodies.get(id).cloned() };
+    // 参数化：断言里的 `{{name}}` 先替换成变量值再求值。
     let results: Vec<AssertionResult> = case
         .assertions
         .iter()
-        .map(|a| evaluate(a, &observed, &body_lookup))
+        .map(|a| evaluate(&substitute_assertion(a, vars), &observed, &body_lookup))
         .collect();
     let failed = results.iter().filter(|r| !r.passed).count();
+
+    // 3b) 自动异常发现 —— 不写断言也能看出不对劲的地方。
+    //
+    // 绝对信号（5xx / 请求失败）永远能查；相对信号（新域名 / 延迟劣化 /
+    // 请求尖峰）需要上一次做参照，所以先取上次留下的基线。
+    let records = crate::packet_capture::recent_records(profile_id, MAX_OBSERVED);
+    let prev = case.baseline.clone();
+    let known_domains: std::collections::HashSet<String> = prev
+        .as_ref()
+        .map(|b| b.domains.iter().cloned().collect())
+        .unwrap_or_default();
+    let opts = crate::packet_findings::DetectOptions {
+        known_domains: &known_domains,
+        ..Default::default()
+    };
+    let findings = match &prev {
+        Some(b) => {
+            let counts: std::collections::HashMap<String, usize> =
+                b.counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            let durations: std::collections::HashMap<String, i64> =
+                b.durations.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            crate::packet_findings::detect_against_baseline(&records, &counts, &durations, &opts)
+        }
+        None => crate::packet_findings::detect(&records, &opts),
+    };
 
     // 4) teardown — a case must never leak its interception setup
     if case.throttle.is_some() {
@@ -863,12 +1066,46 @@ pub async fn run(profile_id: &str, case_id: &str) -> Result<Value> {
         observed: observed.len(),
         archive,
         note,
+        findings,
         results,
     };
 
     // 6) remember the outcome on the case
     case.last_run = Some(run.clone());
+    // 本次流量成为下一次的参照基线（相对异常发现才有意义）。
+    case.baseline = Some(build_baseline(&records));
     case.updated_at = chrono::Utc::now().to_rfc3339();
+
+    // 7) 回归守护的最后一环：跑完推一条 webhook。
+    //
+    // 断言失败或出现 error 级异常发现时才推 —— 每次都推会让 webhook 变成
+    // 噪音，收到的人就不看了。findings 是"值得看一眼"的信号，也带上。
+    //
+    // 必须在 `case` 被 move 进 store **之前**读它的字段。
+    if !run.passed || run.findings.iter().any(|f| f.severity == "error") {
+        crate::webhook::fire(
+            "testcase.failed",
+            json!({
+                "case_id": case.id,
+                "case_name": case.name,
+                "profile_id": profile_id,
+                "passed": run.passed,
+                "total": run.total,
+                "failed": run.failed,
+                "observed": run.observed,
+                "duration_ms": run.duration_ms,
+                "archive": run.archive,
+                "findings": run.findings,
+                "failed_assertions": run
+                    .results
+                    .iter()
+                    .filter(|r| !r.passed)
+                    .map(|r| json!({ "label": r.label, "detail": r.detail }))
+                    .collect::<Vec<_>>(),
+            }),
+        );
+    }
+
     let mut st = load();
     if let Some(i) = st.cases.iter().position(|c| c.id == case.id) {
         st.cases[i] = case;
@@ -885,6 +1122,80 @@ pub async fn run(profile_id: &str, case_id: &str) -> Result<Value> {
 
 fn run_case_id(id: &str) -> String {
     id.to_string()
+}
+
+/// 把 `{{name}}` 替换成变量值。
+///
+/// 语法刻意只有一种：`{{name}}`。不带花括号的 `$name` 在 URL 里太容易和
+/// 查询串冲突，`{{}}` 在正则和 glob 里都是字面量，判定起来没有歧义。
+///
+/// 未知变量**保持原样**（不报错）：断言里写 `{{id}}` 但这次没给值，说明
+/// 用户就是想把它当普通字符匹配。
+pub fn substitute(text: &str, vars: &std::collections::BTreeMap<String, String>) -> String {
+    if !text.contains("{{") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find("}}") {
+            Some(end) => {
+                let name = after[..end].trim();
+                match vars.get(name) {
+                    Some(v) => out.push_str(v),
+                    // 未知变量：原样保留 `{{name}}`
+                    None => {
+                        out.push_str("{{");
+                        out.push_str(&after[..end]);
+                        out.push_str("}}");
+                    }
+                }
+                rest = &after[end + 2..];
+            }
+            None => {
+                // 没有闭合的 `}}`：剩下的原样输出。
+                out.push_str(&rest[start..]);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 给断言套上变量替换（URL / 方法 / 后置 URL 都可能含变量）。
+fn substitute_assertion(a: &Assertion, vars: &std::collections::BTreeMap<String, String>) -> Assertion {
+    if vars.is_empty() {
+        return a.clone();
+    }
+    let mut out = a.clone();
+    if let Some(u) = &a.url {
+        out.url = Some(substitute(u, vars));
+    }
+    if let Some(m) = &a.method {
+        out.method = Some(substitute(m, vars));
+    }
+    if let Some(s) = &a.second_url {
+        out.second_url = Some(substitute(s, vars));
+    }
+    out
+}
+
+/// 从本次抓包构建"下一次用"的参照基线。
+fn build_baseline(records: &[crate::packet_store::PacketRecord]) -> RunBaseline {
+    let (counts, durations) = crate::packet_findings::baseline_maps(records);
+    let mut domains: Vec<String> = crate::packet_findings::domain_set(records)
+        .into_iter()
+        .collect();
+    domains.sort();
+    RunBaseline {
+        domains,
+        counts: counts.into_iter().collect(),
+        durations: durations.into_iter().collect(),
+        at: chrono::Utc::now().to_rfc3339(),
+    }
 }
 
 // ======================= environment matrix =======================
@@ -942,10 +1253,61 @@ pub async fn run_matrix(case_id: &str, input: &MatrixInput) -> Result<Value> {
     }))
 }
 
+/// 按参数组合跑同一个用例：每组变量跑一次，全部结果一起返回。
+///
+/// 与环境矩阵（`run_matrix`：多 profile × 同一用例）**正交** —— 矩阵换的是
+/// "在哪跑"，参数化换的是"跑什么"。两者可以叠加（先选组、再选环境）。
+pub async fn run_vars(
+    profile_id: &str,
+    case_id: &str,
+    var_sets: Option<&Vec<std::collections::BTreeMap<String, String>>>,
+    timeout_ms: Option<u64>,
+) -> Result<Value> {
+    let case = get(case_id)?;
+    // 没有参数组合 → 跑一次（等价于 run）。
+    let sets: Vec<std::collections::BTreeMap<String, String>> = match var_sets {
+        Some(s) if !s.is_empty() => s.clone(),
+        _ => vec![std::collections::BTreeMap::new()],
+    };
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(180_000).max(1_000));
+
+    let mut results: Vec<Value> = Vec::new();
+    for vars in &sets {
+        let started = std::time::Instant::now();
+        let outcome =
+            tokio::time::timeout(timeout, run_with_vars(profile_id, case_id, vars)).await;
+        let (ok, run_value, error) = match outcome {
+            Ok(Ok(v)) => {
+                let passed = v.pointer("/run/passed").and_then(|x| x.as_bool()).unwrap_or(false);
+                (passed, Some(v), None)
+            }
+            Ok(Err(e)) => (false, None, Some(e.to_string())),
+            Err(_) => (false, None, Some("运行超时".to_string())),
+        };
+        results.push(json!({
+            "vars": vars,
+            "ok": ok,
+            "duration_ms": started.elapsed().as_millis() as u64,
+            "run": run_value,
+            "error": error,
+        }));
+    }
+
+    let passed = results.iter().filter(|r| r["ok"] == true).count();
+    Ok(json!({
+        "case_id": case_id,
+        "case_name": case.name,
+        "total": results.len(),
+        "passed": passed,
+        "failed": results.len() - passed,
+        "all_passed": passed == results.len(),
+        "results": results,
+    }))
+}
+
 /// Assertion kinds for the UI (kept in one place so the frontend can render a
 /// picker without hardcoding them).
-pub fn kinds() -> Value {
-    json!({
+pub fn kinds() -> Value {    json!({
         "kinds": [
             { "kind": "status_is", "label": "状态码等于", "needs_value": "number", "hint": "匹配请求的每个响应都等于该状态码" },
             { "kind": "no_server_errors", "label": "无 5xx", "needs_value": null, "hint": "匹配范围内没有 500-599" },
@@ -959,6 +1321,9 @@ pub fn kinds() -> Value {
             { "kind": "count_equals", "label": "恰好出现 N 次", "needs_value": "number", "hint": "幂等检查：多一次是重复提交，少一次是没发出" },
             { "kind": "order_before", "label": "A 先于 B", "needs_value": null, "hint": "URL 是前置接口，「后置接口」填 B；按抓包时间正序比较首次出现" },
             { "kind": "json_path", "label": "响应字段 (JSON)", "needs_value": "json", "hint": "值填 {\"path\":\"$.data.token\",\"op\":\"exists\",\"expect\":...}" },
+            { "kind": "p95_duration_ms", "label": "p95 延迟不超过 (ms)", "needs_value": "number", "hint": "看整体延迟分布，比「最慢一条」更抗离群点干扰" },
+            { "kind": "max_body_bytes", "label": "最大响应体不超过 (B)", "needs_value": "number", "hint": "接口 payload 突然变大是个真实回归信号" },
+            { "kind": "avg_body_bytes", "label": "平均响应体不超过 (B)", "needs_value": "number", "hint": "匹配范围内平均响应体大小" },
         ]
     })
 }
@@ -978,6 +1343,9 @@ h1{font-size:20px;font-weight:600;margin:0 0 4px}h2{font-size:15px;font-weight:6
 .meta{color:#666;font-size:13px;margin-bottom:20px}
 .badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:12px;font-weight:600}
 .pass{background:#e6f6ea;color:#0f6e3d}.fail{background:#fbe9e9;color:#a32d2d}
+.warn{background:#fff4e5;color:#a35a12}
+.findings{margin:6px 0 0;padding-left:18px;font-size:13px}
+.findings li{margin:3px 0}
 table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{border:1px solid #e2e2e2;padding:7px 10px;text-align:left;vertical-align:top}
 th{background:#f5f5f5;font-weight:600}tr.fail td{background:#fdf3f3}
@@ -1009,8 +1377,27 @@ fn render_run_block(run: &RunResult) -> String {
         ),
         None => String::new(),
     };
+    // 自动异常发现：findings 不判成败，但必须出现在报告里 —— 报告是给人看的，
+    // "断言全绿但冒出新域名"这种信号最容易在只看 PASS/FAIL 时被漏掉。
+    let findings = if run.findings.is_empty() {
+        String::new()
+    } else {
+        let mut items = String::new();
+        for f in &run.findings {
+            items.push_str(&format!(
+                "<li><span class=\"badge {}\">{}</span> {}</li>\n",
+                if f.severity == "error" { "fail" } else { "warn" },
+                esc(&f.kind),
+                esc(&f.detail)
+            ));
+        }
+        format!(
+            "<div class=\"note\"><strong>自动异常发现（{} 条）</strong><ul class=\"findings\">{items}</ul></div>",
+            run.findings.len()
+        )
+    };
     format!(
-        "<p class=\"meta\">{} · 断言 {} 条（失败 {}）· 观测 {} 条请求 · 用时 {} ms · {}</p>{note}{archive}\
+        "<p class=\"meta\">{} · 断言 {} 条（失败 {}）· 观测 {} 条请求 · 用时 {} ms · {}</p>{note}{archive}{findings}\
          <table><tr><th style=\"width:70px\">结果</th><th style=\"width:38%\">断言</th><th>说明</th></tr>{rows}</table>",
         if run.passed { "<span class=\"badge pass\">通过</span>" } else { "<span class=\"badge fail\">失败</span>" },
         run.total,

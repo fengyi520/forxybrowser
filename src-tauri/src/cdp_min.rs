@@ -823,7 +823,11 @@ pub async fn network_set_cookies(
             o.insert("value".into(), json!(c.value));
             o.insert("domain".into(), json!(c.domain));
             o.insert("path".into(), json!(c.path));
-            o.insert("expires".into(), json!(c.expires.unwrap_or(-1.0)));
+            // 会话 cookie 不带 expires：CDP 用省略表示会话，传 -1 会被当成
+            // 1970 年过期而立刻丢弃。
+            if let Some(exp) = c.expires {
+                o.insert("expires".into(), json!(exp));
+            }
             o.insert("secure".into(), json!(c.secure));
             o.insert("httpOnly".into(), json!(c.http_only));
             if let Some(ss) = cdp_same_site(c.same_site.as_deref()) {
@@ -832,18 +836,44 @@ pub async fn network_set_cookies(
             Value::Object(o)
         })
         .collect();
-    let res = browser_call(profile_id, "Network.setCookies", json!({ "cookies": params })).await?;
-    let results = res
-        .pointer("/result/cookies")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    Ok(results
-        .iter()
-        .filter(|r| {
-            r.get("success").and_then(|v| v.as_bool()).unwrap_or(false)
-        })
-        .count())
+    // Chromium 152 没有实现 browser 级的 Network.setCookies（-32601 "wasn't
+    // found"），它让 POST /profiles/:id/cookies 对运行中的 profile 直接 500。
+    // Storage.setCookies 在 browser endpoint 上可用，且返回值不带 success 字段，
+    // 所以成功数就是返回的 cookies 数组长度。
+    match browser_call(profile_id, "Storage.setCookies", json!({ "cookies": params.clone() })).await {
+        Ok(res) => {
+            let n = res
+                .pointer("/result/cookies")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(cookies.len());
+            Ok(n)
+        }
+        Err(_) => {
+            // 兜底：逐个 Network.setCookie（最老也最兼容，返回 {success: bool}）。
+            let mut ok = 0usize;
+            let mut last_err: Option<anyhow::Error> = None;
+            for p in &params {
+                match browser_call(profile_id, "Network.setCookie", p.clone()).await {
+                    Ok(res) => {
+                        if res
+                            .pointer("/result/success")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true)
+                        {
+                            ok += 1;
+                        }
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if ok == 0 {
+                return Err(last_err
+                    .unwrap_or_else(|| anyhow!("set cookies failed: no cookie accepted")));
+            }
+            Ok(ok)
+        }
+    }
 }
 
 /// Remove cookies from the running browser (name + domain + path match).

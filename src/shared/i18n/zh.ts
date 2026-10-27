@@ -701,6 +701,12 @@ export const zh: Record<string, string> = {
   "Pick a workflow": "选择工作流",
   "Wait for each run": "等待每次运行结束",
   "Timeout (s)": "超时（秒）",
+  "Network test case": "抓包用例（回归守护）",
+  "Pick a test case": "选择抓包用例",
+  "Test case": "抓包用例",
+  "Fail the run when an assertion fails": "断言失败即判定本次运行失败",
+  "Runs the saved network test case on each environment when due and judges its assertions. Same checks as unlocking the profile as usual, but on a schedule. Auto findings (5xx, failed requests, new domains, latency regressions) are attached to the result, and a failed assertion or a 5xx pushes a webhook.":
+    "到点后在每个环境上跑选定的抓包用例并判定断言，等于把「平时解环境顺手验一遍」变成定时执行。结果里附带自动异常发现（5xx、请求失败、新域名、延迟劣化）；断言失败或有 5xx 时会推送 webhook。",
 
   // ---- Packet console / AI analysis ----
   "Allow captured traffic to be sent for AI analysis": "允许抓包数据外发做 AI 分析",

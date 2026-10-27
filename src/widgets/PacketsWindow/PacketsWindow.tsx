@@ -34,6 +34,7 @@ import { PacketList } from "./PacketList";
 import { PacketDetailPanel, type DetailTab } from "./PacketDetailPanel";
 import { PacketAiPanel } from "./PacketAiPanel";
 import { PacketComposer } from "./PacketComposer";
+import { PacketDiffDialog } from "./PacketDiffDialog";
 import { ArchiveDialog } from "./PacketConsoleDialogs";
 import { PacketBreakpointsScreen } from "./PacketBreakpointsScreen";
 import { PacketExportScreen } from "./PacketExportScreen";
@@ -50,7 +51,8 @@ import {
   type StatusKind,
 } from "./PacketsToolbar";
 import { fmtBytes, fmtMs } from "./format";
-import { parseSearch } from "./search";
+import { parseSearch, queryToSearch } from "./search";
+import { SavedViewsBar } from "./SavedViewsBar";
 
 const BUFFER_OPTIONS = [
   { label: "不限制", value: "0" },
@@ -71,6 +73,22 @@ const KIND_STATUS: Record<StatusKind, string | undefined> = {
   redirect: "3xx",
   error: "error",
 };
+
+/// 反向映射：status 查询值 → StatusKind。
+///
+/// 保存视图存的是解析后的 query（status 是 "<300" / "3xx" / "error" 这种
+/// 文本），还原成下拉框选项时要用它。认不出来的值（视图里手写的 "404"）
+/// 一律落到 "all" —— 条件本身已经写回搜索框了，不会丢。
+const STATUS_KIND: Record<string, StatusKind> = {
+  "<300": "success",
+  "3xx": "redirect",
+  error: "error",
+};
+
+function statusKindFromText(status: string | undefined): StatusKind {
+  if (!status) return "all";
+  return STATUS_KIND[status] ?? "all";
+}
 
 /// 全量聚合的刷新节奏。列表有实时流推送，聚合没有 —— 缓冲区可能很大，逐秒
 /// 全扫不值当；5 秒足够让「全量统计」跟上，也不会把 UI 拖住。
@@ -105,6 +123,9 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   const [showWaterfall, setShowWaterfall] = useState(true);
 
   const [selected, setSelected] = useState<PacketRecord | null>(null);
+  /** A/B 对比的另一条（基准）。为空 = 还没选。 */
+  const [diffPeer, setDiffPeer] = useState<PacketRecord | null>(null);
+  const [showDiff, setShowDiff] = useState(false);
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -844,6 +865,23 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
         onExport={() => setScreen("export")}
       />
 
+      {/* 保存的筛选视图：一组可复用的搜索条件 */}
+      <div className="flex shrink-0 items-center gap-2 px-3 py-1.5">
+        <span className="shrink-0 text-[11px] text-text-soft-400">视图</span>
+        <SavedViewsBar
+          query={activeQuery}
+          onApply={(q) => {
+            // 视图存的是解析后的 query，还原成搜索框文本 + 三个下拉，
+            // 这样筛选状态栏（chips）也会跟着更新。
+            setQuery(queryToSearch(q));
+            const s = q.status ? statusKindFromText(q.status) : "all";
+            setStatusKind(s);
+            setMethodFilter(q.method ?? "");
+            setTypeFilter(q.type ?? "");
+          }}
+        />
+      </div>
+
       {error && (
         <div className="shrink-0">
           <Alert status="error" title={error} />
@@ -1007,6 +1045,22 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
                   aiSlot={<PacketAiPanel profileId={profileId} record={selected} />}
                   onPrev={selectedIndex > 0 ? () => goRelative(-1) : undefined}
                   onNext={selectedIndex >= 0 && selectedIndex < packets.length - 1 ? () => goRelative(1) : undefined}
+                  onCompare={() => {
+                    // 第一次点：把当前这条存成对比基准。之后在另一条上再点：
+                    // 打开 A/B 对比。
+                    if (!selected) return;
+                    if (!diffPeer) {
+                      setDiffPeer(selected);
+                      return;
+                    }
+                    if (diffPeer.id === selected.id) {
+                      // 同一条 —— 取消基准，避免卡在"设了基准但没法比"的状态。
+                      setDiffPeer(null);
+                      return;
+                    }
+                    setShowDiff(true);
+                  }}
+                  diffPeer={diffPeer}
                 />
               </section>
             )}
@@ -1052,6 +1106,15 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       {/* ---- composer ---- */}
       {composing && selected && profileId && (
         <PacketComposer profileId={profileId} record={selected} onClose={() => setComposing(false)} />
+      )}
+
+      {/* ---- A/B diff ---- */}
+      {showDiff && selected && diffPeer && (
+        <PacketDiffDialog
+          a={diffPeer}
+          b={selected}
+          onClose={() => setShowDiff(false)}
+        />
       )}
 
       {/* ---- import-archive ---- */}

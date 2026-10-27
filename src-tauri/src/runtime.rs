@@ -27,7 +27,7 @@ const MANIFEST_URL: &str = "";
 /// check into a no-op (latest: None) instead of querying a repo we do not own.
 const LAUNCHER_RELEASE_REPO: &str = "";
 /// Chromium version baked into the current bundle (used for Mac Framework path).
-pub const CHROMIUM_VERSION: &str = "152.0.7977.65";
+pub const CHROMIUM_VERSION: &str = "156.0.8078.48";
 
 /// Chromium version of the engine actually installed on this machine.
 ///

@@ -1684,6 +1684,7 @@ fn test_case_assertions_pass_and_fail_as_expected() {
             status: Some(200),
             error: None,
             duration_ms: Some(310),
+            body_bytes: 27,
         },
         ObservedPacket {
             id: "p2".into(),
@@ -1693,6 +1694,7 @@ fn test_case_assertions_pass_and_fail_as_expected() {
             status: Some(500),
             error: None,
             duration_ms: Some(1400),
+            body_bytes: 0,
         },
         ObservedPacket {
             id: "p3".into(),
@@ -1702,6 +1704,7 @@ fn test_case_assertions_pass_and_fail_as_expected() {
             status: None,
             error: Some("Failed".into()),
             duration_ms: None,
+            body_bytes: 0,
         },
     ];
     let body = |id: &str| -> Option<String> {
@@ -1795,6 +1798,8 @@ fn test_case_crud_and_validation() {
         script_id: None,
         clear_before: None,
         archive_on_failure: None,
+        vars: None,
+        var_sets: None,
         assertions: vec![tc::Assertion {
             kind: kind.into(),
             url: None,
@@ -2900,7 +2905,16 @@ fn decoder_registry_maps_bodies_to_structured_output() {
 
     assert_eq!(
         decoders(),
-        vec!["sse", "json", "msgpack", "grpc", "base64-text"],
+        vec![
+            "sse",
+            "json",
+            "msgpack",
+            "grpc",
+            "base64-text",
+            "jwt",
+            "graphql",
+            "multipart"
+        ],
         "枚举顺序是契约：兜底链的优先级"
     );
 }
@@ -3460,6 +3474,7 @@ fn test_case_evaluation_is_served_by_one_snapshot() {
             status: p["status"].as_u64().map(|s| s as u16),
             error: p["error"].as_str().map(str::to_string),
             duration_ms: p["duration_ms"].as_i64(),
+            body_bytes: p["body_bytes"].as_u64().unwrap_or(0),
         })
         .collect();
     let lookup = |id: &str| -> Option<String> { bodies.get(id).cloned() };
@@ -4445,4 +4460,409 @@ fn anti_detection_flags_webgpu_and_software_renderer() {
         !issues3.iter().any(|i| i.field == "webgpu.present"),
         "显式关掉 WebGPU 不该报错"
     );
+}
+
+// ==================== 第四梯队：解码 / 归因 / 对比 / 参数化 ====================
+
+/// 解码器：JWT / GraphQL / multipart 三种增强型解码与主体解码器并存。
+#[test]
+fn decoder_registry_handles_jwt_graphql_and_multipart() {
+    use forxybrowser_lib::packet_decode::{decode_record, decoders};
+    use forxybrowser_lib::packet_store::PacketRecord;
+
+    let rec = |over: Value| -> PacketRecord {
+        let mut v = pkt_value("p1", "https://api.example.com/thing", "GET", Some(200), None, None);
+        for key in [
+            "mime_type",
+            "body_text",
+            "request_headers",
+            "response_headers",
+            "post_data",
+        ] {
+            if let Some(m) = over.get(key) {
+                v[key] = m.clone();
+            }
+        }
+        serde_json::from_value(v).unwrap()
+    };
+
+    // 三个新解码器都在注册表里
+    let ids = decoders();
+    for want in ["jwt", "graphql", "multipart"] {
+        assert!(ids.contains(&want), "decoders() 缺 {want}: {ids:?}");
+    }
+
+    // ---- JWT：从 Authorization 头解出来（body 为空也要能解）----
+    // header: {"alg":"HS256","typ":"JWT"} payload: {"sub":"u1","exp":4102444800}
+    let header_b64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+    let payload_b64 = "eyJzdWIiOiJ1MSIsImV4cCI6NDEwMjQ0NDgwMH0";
+    let token = format!("{header_b64}.{payload_b64}.c2ln");
+    let out = decode_record(&rec(json!({
+        "mime_type": null,
+        "body_text": null,
+        "request_headers": { "authorization": format!("Bearer {token}") }
+    })))
+    .expect("jwt decoded");
+    let jwt = &out["jwt"];
+    assert_eq!(jwt["tokens"][0]["alg"], "HS256");
+    assert_eq!(jwt["tokens"][0]["subject"], "u1");
+    assert_eq!(jwt["tokens"][0]["expired"], false);
+    assert_eq!(jwt["tokens"][0]["source"], "request.authorization");
+
+    // ---- JWT 与 JSON 主体解码器**并存**（不是二选一）----
+    let out = decode_record(&rec(json!({
+        "mime_type": "application/json",
+        "body_text": "{\"access_token\":\"abc\"}",
+        "response_headers": { "set-cookie": format!("session={token}; Path=/") }
+    })))
+    .expect("decoded");
+    assert_eq!(out["decoder"], "json", "主体解码器仍是 json");
+    assert!(out["jwt"].is_object(), "jwt 应该作为兄弟键并存");
+    assert_eq!(out["jwt"]["tokens"][0]["alg"], "HS256");
+
+    // ---- GraphQL：body 是 JSON，主体是 json，graphql 作为兄弟键给出 operation ----
+    let out = decode_record(&rec(json!({
+        "mime_type": "application/json",
+        "body_text": "{\"query\":\"query GetUser($id: Int!) { user(id: $id) { id name } }\",\"variables\":{\"id\":7}}"
+    })))
+    .expect("graphql decoded");
+    assert_eq!(out["decoder"], "json");
+    assert_eq!(out["graphql"]["operation_name"], "GetUser");
+    assert!(
+        out["graphql"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "user"),
+        "graphql fields 应含 user，实际：{}",
+        out["graphql"]["fields"]
+    );
+
+    // ---- multipart：拆 part，文件只报大小不给内容 ----
+    let body = "--X\r\nContent-Disposition: form-data; name=\"email\"\r\n\r\nu@x.com\r\n--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nHELLO\r\n--X--\r\n";
+    let out = decode_record(&rec(json!({
+        "mime_type": "multipart/form-data; boundary=X",
+        "body_text": body
+    })))
+    .expect("multipart decoded");
+    assert_eq!(out["decoder"], "multipart");
+    assert_eq!(out["multipart"]["part_count"], 2);
+    assert_eq!(out["multipart"]["file_count"], 1);
+    assert_eq!(out["multipart"]["parts"][0]["name"], "email");
+    assert_eq!(out["multipart"]["parts"][0]["value"], "u@x.com");
+    assert_eq!(out["multipart"]["parts"][1]["filename"], "a.txt");
+    assert_eq!(out["multipart"]["parts"][1]["is_file"], true);
+    // 文件内容不进结果
+    assert!(out["multipart"]["parts"][1].get("value").is_none());
+}
+
+/// 失败原因归类：net::ERR_* → 类别。
+#[test]
+fn error_kind_classifies_network_failures() {
+    use forxybrowser_lib::packet_capture::{error_kind, error_kind_label};
+
+    assert_eq!(error_kind("net::ERR_NAME_NOT_RESOLVED"), "dns");
+    assert_eq!(error_kind("net::ERR_CONNECTION_REFUSED"), "refused");
+    assert_eq!(error_kind("net::ERR_CONNECTION_RESET"), "reset");
+    assert_eq!(error_kind("net::ERR_TIMED_OUT"), "timeout");
+    assert_eq!(error_kind("net::ERR_CERT_AUTHORITY_INVALID"), "tls");
+    assert_eq!(error_kind("net::ERR_BLOCKED_BY_CLIENT"), "blocked");
+    assert_eq!(error_kind("net::ERR_BLOCKED_BY_RESPONSE"), "blocked");
+    assert_eq!(error_kind("net::ERR_SSL_PROTOCOL_ERROR"), "tls");
+    assert_eq!(error_kind("net::ERR_INTERNET_DISCONNECTED"), "connection");
+    assert_eq!(error_kind("net::ERR_HTTP2_PROTOCOL_ERROR"), "protocol");
+    assert_eq!(error_kind("something else entirely"), "unknown");
+
+    // blocked 要排在 connection 前面 —— "被本地规则拦截"不是网络故障
+    assert_ne!(error_kind("net::ERR_BLOCKED_BY_CLIENT"), "connection");
+    assert!(!error_kind_label("blocked").is_empty());
+    assert!(error_kind_label("dns").contains("DNS"));
+}
+
+/// 断言：p95 延迟 / 响应体大小分位。
+#[test]
+fn percentile_and_size_assertions_evaluate_correctly() {
+    use forxybrowser_lib::test_case as tc;
+
+    let obs = vec![
+        tc::ObservedPacket {
+            id: "a".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/x".into(),
+            ts: "2026-10-01T00:00:00Z".into(),
+            status: Some(200),
+            error: None,
+            duration_ms: Some(100),
+            body_bytes: 100,
+        },
+        tc::ObservedPacket {
+            id: "b".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/x".into(),
+            ts: "2026-10-01T00:00:01Z".into(),
+            status: Some(200),
+            error: None,
+            duration_ms: Some(200),
+            body_bytes: 200,
+        },
+        tc::ObservedPacket {
+            id: "c".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/x".into(),
+            ts: "2026-10-01T00:00:02Z".into(),
+            status: Some(200),
+            error: None,
+            duration_ms: Some(9000),
+            body_bytes: 300,
+        },
+    ];
+    let body = |_: &str| None;
+
+    let mk = |kind: &str, value: Value| tc::Assertion {
+        kind: kind.into(),
+        url: None,
+        method: None,
+        second_url: None,
+        value: Some(value),
+        label: None,
+    };
+
+    // p95：3 个样本，最近秩法取第 3 个 = 9000
+    let r = tc::evaluate(&mk("p95_duration_ms", json!(2000)), &obs, &body);
+    assert!(!r.passed, "p95 9000ms 应超过 2000ms: {}", r.detail);
+    let r = tc::evaluate(&mk("p95_duration_ms", json!(10000)), &obs, &body);
+    assert!(r.passed, "p95 9000ms 应不超过 10000ms: {}", r.detail);
+
+    // max_duration_ms 看最慢那条；p95 在这里也命中最慢（3 样本）
+    let r = tc::evaluate(&mk("max_duration_ms", json!(1000)), &obs, &body);
+    assert!(!r.passed);
+
+    // 响应体大小
+    let r = tc::evaluate(&mk("max_body_bytes", json!(250)), &obs, &body);
+    assert!(!r.passed, "最大 300B 应超过 250B: {}", r.detail);
+    let r = tc::evaluate(&mk("max_body_bytes", json!(300)), &obs, &body);
+    assert!(r.passed);
+    // 平均 (100+200+300)/3 = 200
+    let r = tc::evaluate(&mk("avg_body_bytes", json!(200)), &obs, &body);
+    assert!(r.passed, "平均 200B 应不超过 200B: {}", r.detail);
+    let r = tc::evaluate(&mk("avg_body_bytes", json!(100)), &obs, &body);
+    assert!(!r.passed);
+}
+
+/// 两次抓包归档对比：新增 / 消失 / 状态变化 / 延迟劣化。
+#[test]
+fn capture_comparison_reports_runtime_differences() {
+    use forxybrowser_lib::packet_compare::{compare_snapshots, snapshot_from_archive};
+
+    let doc = |recs: Value| json!({ "saved_at": "2026-10-01T00:00:00Z", "profile_id": "p", "records": recs });
+
+    let base = snapshot_from_archive(
+        "base",
+        &doc(json!([
+            { "id": "1", "method": "GET", "url": "https://a.example.com/x?k=1", "status": 200, "duration_ms": 100, "body_text": "hi" },
+            { "id": "2", "method": "POST", "url": "https://a.example.com/y", "status": 200, "duration_ms": 100, "body_text": "yo" },
+            { "id": "4", "method": "POST", "url": "https://a.example.com/gone", "status": 200, "duration_ms": 100, "body_text": "" }
+        ])),
+    );
+    let cur = snapshot_from_archive(
+        "cur",
+        &doc(json!([
+            { "id": "1", "method": "GET", "url": "https://a.example.com/x?k=2", "status": 200, "duration_ms": 900, "body_text": "hi" },
+            { "id": "2", "method": "POST", "url": "https://a.example.com/y", "status": 500, "duration_ms": 100, "body_text": "" },
+            { "id": "3", "method": "POST", "url": "https://a.example.com/z", "status": 200, "duration_ms": 50, "body_text": "" }
+        ])),
+    );
+
+    let cmp = compare_snapshots(&base, &cur);
+    assert!(!cmp.identical);
+
+    let kinds: std::collections::BTreeSet<String> =
+        cmp.differences.iter().map(|d| d.kind.clone()).collect();
+    // query 值变了不算差异（只比 key）→ x 接口应该被认成同一个
+    let x_added = cmp
+        .differences
+        .iter()
+        .any(|d| d.kind == "added" && d.key.contains("/x"));
+    assert!(!x_added, "query value 变化不该算新增: {kinds:?}");
+    let x_removed = cmp
+        .differences
+        .iter()
+        .any(|d| d.kind == "removed" && d.key.contains("/x"));
+    assert!(!x_removed, "query value 变化不该算消失: {kinds:?}");
+    assert!(kinds.contains("removed"), "gone 消失了: {kinds:?}");
+    assert!(kinds.contains("added"), "z 是新增: {kinds:?}");
+    assert!(kinds.contains("status_changed"), "y 状态码变了: {kinds:?}");
+    assert!(kinds.contains("latency_regressed"), "x 慢了 9 倍: {kinds:?}");
+    assert!(cmp.summary["regressions"].as_u64().unwrap() >= 2);
+    // 关键差异是"延迟劣化"而不是"接口变形" —— query value 变化没有污染差异集
+    assert_eq!(
+        cmp.differences.iter().filter(|d| d.key.contains("/x")).count(),
+        1,
+        "x 只该有一条差异（延迟劣化）: {:?}",
+        cmp.differences
+    );
+}
+
+/// 自动异常发现：5xx / 请求失败 / 新域名 / 延迟劣化。
+#[test]
+fn auto_findings_detect_5xx_failures_and_new_domains() {
+    use forxybrowser_lib::packet_findings::{detect, detect_against_baseline, DetectOptions};
+    use forxybrowser_lib::packet_store::PacketRecord;
+
+    let rec = |id: &str, url: &str, status: Option<u16>, err: Option<&str>, kind: Option<&str>, ms: Option<i64>| -> PacketRecord {
+        serde_json::from_value(json!({
+            "id": id,
+            "profile_id": "p",
+            "ts": "2026-10-01T00:00:00Z",
+            "url": url,
+            "method": "GET",
+            "type": "XHR",
+            "status": status,
+            "mime_type": "application/json",
+            "request_headers": {},
+            "response_headers": {},
+            "body_text": "{}",
+            "body_truncated": false,
+            "duration_ms": ms,
+            "error": err,
+            "error_kind": kind
+        }))
+        .unwrap()
+    };
+
+    let recs = vec![
+        rec("1", "https://a.example.com/ok", Some(200), None, None, Some(100)),
+        rec("2", "https://a.example.com/bad", Some(503), None, None, Some(120)),
+        rec("3", "https://b.example.com/fail", None, Some("net::ERR_TIMED_OUT".into()), Some("timeout"), None),
+    ];
+
+    let empty = std::collections::HashSet::new();
+    let opts = DetectOptions { known_domains: &empty, ..Default::default() };
+    let f = detect(&recs, &opts);
+    let kinds: Vec<&str> = f.iter().map(|x| x.kind.as_str()).collect();
+    assert!(kinds.contains(&"server_error"), "{kinds:?}");
+    assert!(kinds.contains(&"request_failed"), "{kinds:?}");
+    // 没有基线 → 不报新域名
+    assert!(!kinds.contains(&"new_domain"), "{kinds:?}");
+
+    // 有基线：b.example.com 是新域名 → 报出来
+    let known: std::collections::HashSet<String> =
+        ["a.example.com".to_string()].into_iter().collect();
+    let opts = DetectOptions { known_domains: &known, ..Default::default() };
+    let f = detect(&recs, &opts);
+    assert!(f.iter().any(|x| x.kind == "new_domain"), "{:?}", f);
+
+    // 相对检测：延迟劣化（基线 100ms → 现在 900ms）
+    let counts = std::collections::HashMap::from([("GET a.example.com/ok".to_string(), 1usize)]);
+    let durations = std::collections::HashMap::from([("GET a.example.com/ok".to_string(), 100i64)]);
+    let slow = vec![rec("1", "https://a.example.com/ok", Some(200), None, None, Some(900))];
+    let f = detect_against_baseline(&slow, &counts, &durations, &opts);
+    assert!(f.iter().any(|x| x.kind == "latency_regressed"), "{:?}", f);
+}
+
+/// 用例参数化：`{{name}}` 替换。
+#[test]
+fn case_variables_substitute_into_assertions() {
+    use forxybrowser_lib::test_case as tc;
+
+    let vars = std::collections::BTreeMap::from([
+        ("tenant".to_string(), "acme".to_string()),
+        ("uid".to_string(), "42".to_string()),
+    ]);
+
+    // 已知变量被替换
+    assert_eq!(
+        tc::substitute("https://{{tenant}}.example.com/u/{{uid}}", &vars),
+        "https://acme.example.com/u/42"
+    );
+    // 未知变量原样保留（说明用户就是想把它当普通字符匹配）
+    assert_eq!(
+        tc::substitute("https://{{tenant}}/{{unknown}}", &vars),
+        "https://acme/{{unknown}}"
+    );
+    // 没有闭合的 `}}`：原样输出
+    assert_eq!(tc::substitute("{{broken", &vars), "{{broken");
+    // 没有占位符：原样返回
+    assert_eq!(tc::substitute("plain", &vars), "plain");
+
+    // 替换后断言能匹配上真实的包
+    let obs = vec![tc::ObservedPacket {
+        id: "1".into(),
+        method: "GET".into(),
+        url: "https://acme.example.com/api/v1/user".into(),
+        ts: "2026-10-01T00:00:00Z".into(),
+        status: Some(200),
+        error: None,
+        duration_ms: Some(10),
+        body_bytes: 0,
+    }];
+    let body = |_: &str| None;
+    let a = tc::Assertion {
+        kind: "url_present".into(),
+        url: Some("https://{{tenant}}.example.com/api/*".into()),
+        method: None,
+        second_url: None,
+        value: None,
+        label: None,
+    };
+    // 未替换时匹配不上（占位符不是通配）
+    assert!(!tc::evaluate(&a, &obs, &body).passed);
+    // 替换后匹配上
+    let substituted = tc::Assertion {
+        url: Some("https://acme.example.com/api/*".into()),
+        ..a.clone()
+    };
+    assert!(tc::evaluate(&substituted, &obs, &body).passed);
+}
+
+/// 调度动作的线格式：REST / MCP 都直接把这串 JSON 交给 `TaskInput`。
+/// `test_case` 变体必须与前端 TaskAction 的 `kind` 判别式对齐。
+#[test]
+fn schedule_action_wire_format_accepts_test_case() {
+    use forxybrowser_lib::scheduler::{TaskAction, TaskInput};
+
+    let input: TaskInput = serde_json::from_value(json!({
+        "action": { "kind": "test_case", "case_id": "case-abc", "fail_on_assertion": false },
+        "name": "夜间回归",
+        "enabled": true,
+        "profile_ids": ["p1"],
+        "trigger": { "type": "daily", "time": "03:00" }
+    }))
+    .expect("TaskInput should deserialize a test_case action");
+
+    match &input.action {
+        TaskAction::TestCase {
+            case_id,
+            fail_on_assertion,
+        } => {
+            assert_eq!(case_id, "case-abc");
+            assert!(!fail_on_assertion);
+        }
+        other => panic!("wrong action: {other:?}"),
+    }
+
+    // 不写 fail_on_assertion 时默认 true（少一个字段不该变成"失败不算失败"）
+    let dflt: TaskInput = serde_json::from_value(json!({
+        "action": { "kind": "test_case", "case_id": "c1" },
+        "name": "n",
+        "profile_ids": [],
+        "trigger": { "type": "interval", "interval_ms": 60000 }
+    }))
+    .unwrap();
+    match dflt.action {
+        TaskAction::TestCase {
+            fail_on_assertion, ..
+        } => assert!(fail_on_assertion, "缺省应为 true"),
+        other => panic!("wrong action: {other:?}"),
+    }
+
+    // 序列化回写：kind 判别式 + snake_case，前端能原样读回
+    let out = serde_json::to_value(TaskAction::TestCase {
+        case_id: "c1".into(),
+        fail_on_assertion: true,
+    })
+    .unwrap();
+    assert_eq!(out["kind"], "test_case");
+    assert_eq!(out["case_id"], "c1");
+    assert_eq!(out["fail_on_assertion"], true);
 }

@@ -457,6 +457,10 @@ export type PacketDetailPanelProps = {
   /// 跨页翻会触发一次网络查询，看起来像卡住。
   onPrev?: () => void;
   onNext?: () => void;
+  /// 与另一条请求做逐字段对比（A/B diff）。传 null = 还没选对比对象。
+  onCompare?: (peer: PacketRecord | null) => void;
+  /// 已经选好的对比对象（用于按钮文案：显示对方 URL）。
+  diffPeer?: PacketRecord | null;
 };
 
 /// Right-hand (or bottom, in the floating window) detail pane. Kept as a
@@ -474,6 +478,8 @@ export function PacketDetailPanel({
   aiSlot,
   onPrev,
   onNext,
+  onCompare,
+  diffPeer,
 }: PacketDetailPanelProps) {
   if (!record) {
     return (
@@ -607,6 +613,21 @@ export function PacketDetailPanel({
               <Button variant="neutral" mode="stroke" size="small" onClick={onCompose}>
                 重发 / 改写
               </Button>
+              {onCompare && (
+                <Button
+                  variant="neutral"
+                  mode="stroke"
+                  size="small"
+                  onClick={() => onCompare(diffPeer ?? null)}
+                  title={
+                    diffPeer
+                      ? `与 ${diffPeer.method} ${diffPeer.url.slice(0, 48)} 对比`
+                      : "选中这条作为对比基准"
+                  }
+                >
+                  {diffPeer ? "对比已选基准" : "设为对比基准"}
+                </Button>
+              )}
             </div>
             <p className="m-0 text-[10.5px] leading-relaxed text-text-soft-400">
               存模板会自动剥离 Cookie 头；重放时带该环境登录态。

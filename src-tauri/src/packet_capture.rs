@@ -720,6 +720,7 @@ fn har_entry_to_record(e: &Value) -> Option<PacketRecord> {
         response_body_b64: None,
         body_truncated: false,
         error: None,
+        error_kind: None,
         encoded_data_length: e.pointer("/response/_transferSize").and_then(|v| v.as_i64()),
         cached: cached_public,
         duration_ms: e.get("time").and_then(|v| v.as_i64()).filter(|t| *t >= 0),
@@ -736,7 +737,7 @@ fn har_entry_to_record(e: &Value) -> Option<PacketRecord> {
     })
 }
 
-fn archive_path(name: &str) -> Result<PathBuf> {
+pub fn archive_path(name: &str) -> Result<PathBuf> {
     let safe: String = name
         .trim()
         .chars()
@@ -865,6 +866,7 @@ fn to_summary(r: &PacketRecord) -> PacketSummary {
         status: r.status,
         mime_type: r.mime_type.clone(),
         error: r.error.clone(),
+        error_kind: r.error_kind.clone(),
         target_id: r.target_id.clone(),
         target_title: r.target_title.clone(),
         has_body: body_bytes > 0,
@@ -1116,6 +1118,94 @@ fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 失败原因分类（`PacketRecord::error_kind`）。
+///
+/// Chromium 的 `loadingFailed.errorText` 给的是 `net::ERR_*` 裸字符串，
+/// 一眼看去分不清"域名解析不了"和"连接被拒"—— 而这两者的处置完全相反
+/// （前者查 DNS/hosts/proxy，后者查目标站是否在拦）。
+///
+/// 分类取值（前端按这个给可读说明）：
+/// - `dns` —— 域名解析失败
+/// - `tls` —— TLS/证书握手问题
+/// - `timeout` —— 超时
+/// - `blocked` —— 被本地规则/扩展/浏览器拦截（不是网络问题）
+/// - `refused` —— 目标主动拒绝连接
+/// - `reset` —— 连接被重置
+/// - `connection` —— 其它连接层失败（不可达等）
+/// - `protocol` —— 协议层错误（HTTP 解析失败等）
+/// - `unknown` —— 认不出来
+pub fn error_kind(raw: &str) -> &'static str {
+    let s = raw.to_ascii_lowercase();
+    // 顺序有讲究：先判"被拦截"（最容易被误当成网络问题），再判 TLS，
+    // 最后才是笼统的 connection。
+    if s.contains("blockedbyclient")
+        || s.contains("blocked_by_client")
+        || s.contains("blockedbyresponse")
+        || s.contains("blockedbyadmin")
+        || s.contains("blockedbyextension")
+        || s.contains("blockedbyother")
+        || s.contains("blockedbyparent")
+        || s.contains("insufficientresources")
+        || s.contains("blocked")
+        || s.contains("csp")
+    {
+        return "blocked";
+    }
+    if s.contains("timeout") || s.contains("timedout") || s.contains("timed_out") {
+        return "timeout";
+    }
+    if s.contains("certificate")
+        || s.contains("ssl")
+        || s.contains("tls")
+        || s.contains("bad_cert")
+        || s.contains("cert_")
+    {
+        return "tls";
+    }
+    if s.contains("name_not_resolved")
+        || s.contains("name_resolution")
+        || s.contains("dns")
+        || s.contains("host_not_found")
+        || s.contains("nodata")
+    {
+        return "dns";
+    }
+    if s.contains("connection_refused") || s.contains("refused") {
+        return "refused";
+    }
+    if s.contains("connection_reset") || s.contains("reset") || s.contains("aborted") {
+        return "reset";
+    }
+    if s.contains("http2") || s.contains("http_2") || s.contains("spdy") || s.contains("protocol") {
+        return "protocol";
+    }
+    if s.contains("connection")
+        || s.contains("unreachable")
+        || s.contains("network_changed")
+        || s.contains("internet_disconnected")
+        || s.contains("socket")
+        || s.contains("proxy")
+    {
+        return "connection";
+    }
+    "unknown"
+}
+
+/// 失败原因的中文可读说明（前端直接用，避免各处各写一份）。
+pub fn error_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "dns" => "域名解析失败（检查 DNS / hosts / 代理）",
+        "tls" => "TLS 握手或证书问题",
+        "timeout" => "请求超时",
+        "blocked" => "被本地规则或扩展拦截（不是网络故障）",
+        "refused" => "目标拒绝连接",
+        "reset" => "连接被重置",
+        "connection" => "连接层失败（不可达 / 代理异常）",
+        "protocol" => "协议层错误",
+        _ => "未知失败原因",
+    }
+}
+
 /// Status filter grammar: "404" exact, "4xx" class, "error" (>=400 or failed),
 /// ">=500", "<300".
 pub(crate) fn status_matches(status: Option<u16>, failed: bool, s: &str) -> bool {
@@ -1295,6 +1385,25 @@ pub fn observe(profile_id: &str, limit: usize) -> (Value, HashMap<String, String
         json!({ "profile_id": profile_id, "count": packets.len(), "packets": packets }),
         bodies,
     )
+}
+
+/// 最近 N 条抓包的**完整记录**（按时间正序）。
+///
+/// 给自动异常发现用 —— 它需要 `duration_ms` / `status` / `error` 这些
+/// 摘要里也有、但不需要响应体的字段。`observe` 已经能给出摘要，但为了
+/// 避免"同一份数据取两次锁"，这里单独给一个只取记录的轻量入口。
+///
+/// `limit == 0` 表示不限。
+pub fn recent_records(profile_id: &str, limit: usize) -> Vec<PacketRecord> {
+    let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(cap) = st.captures.get(profile_id) else {
+        return Vec::new();
+    };
+    let take = if limit == 0 { usize::MAX } else { limit };
+    let mut recs: Vec<PacketRecord> = cap.store.iter_rev().take(take).cloned().collect();
+    // iter_rev 是"新的在前"，异常发现按时间正序读更顺手。
+    recs.reverse();
+    recs
 }
 
 /// One full record (headers + body). Errors with NOT_FOUND when absent.
@@ -1610,6 +1719,9 @@ struct Inflight {
     mime_type: Option<String>,
     response_headers: Value,
     error: Option<String>,
+    /// 失败原因的结构化分类（见 `PacketRecord::error_kind`）。`loadingFailed`
+    /// 时按 `errorText` / `blockedReason` 归类。
+    error_kind: Option<String>,
     encoded_data_length: Option<i64>,
     /// 命中缓存（公共缓存 X-Forxy-Cache: HIT，或 Chromium 磁盘/内存缓存）。
     /// 命中的请求没有走真实网络，字节不应计入"网络流量"。
@@ -2299,6 +2411,7 @@ fn on_request_will_be_sent(
             mime_type: None,
             response_headers: json!({}),
             error: None,
+            error_kind: None,
             encoded_data_length: None,
             cached: false,
             cache_source: None,
@@ -2393,6 +2506,7 @@ pub fn redirect_hop_record(
         response_body_b64: None,
         body_truncated: false,
         error: None,
+        error_kind: None,
         encoded_data_length: None,
         // hop 是 3xx 重定向快照，未走真实网络传输（无 body），不计入网络流量。
         cached: true,
@@ -2494,6 +2608,7 @@ async fn finalize(
                 .unwrap_or("failed")
                 .to_string(),
         );
+        inf.error_kind = Some(error_kind(&inf.error.clone().unwrap_or_default()).to_string());
     }
     inf.encoded_data_length = p.get("encodedDataLength").and_then(|x| x.as_i64());
 
@@ -2575,6 +2690,7 @@ async fn finalize(
             response_body_b64,
             body_truncated,
             error: inf.error,
+            error_kind: inf.error_kind,
             encoded_data_length: inf.encoded_data_length,
             cached: inf.cached,
             duration_ms,

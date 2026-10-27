@@ -11,6 +11,12 @@ export type PacketSummary = {
   status: number | null;
   mime_type: string | null;
   error: string | null;
+  /**
+   * 失败原因分类：dns | tls | timeout | blocked | refused | reset |
+   * connection | protocol | unknown。
+   * `error` 是 Chromium 的裸 `net::ERR_*` 字符串，这个是归类后的可读类别。
+   */
+  error_kind?: string | null;
   /** CDP targetId of the window/tab this request came from (multi-window capture). */
   target_id: string | null;
   /** Page title snapshot at attach time (window/tab distinguisher). */

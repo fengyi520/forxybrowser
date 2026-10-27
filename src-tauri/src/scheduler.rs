@@ -191,6 +191,21 @@ pub enum TaskAction {
         #[serde(default)]
         wait_timeout_secs: u64,
     },
+    /// Run a saved network test case (抓包用例 + 断言) on each profile.
+    ///
+    /// 这是"回归守护"那条链的最后一环：用例断言接口契约，自动异常发现
+    /// 标出新域名 / 5xx / 延迟劣化，跑完通过 webhook 推一条结果。
+    /// 没有它，定时任务只能"跑流程"，跑完没有"判对错"的环节。
+    TestCase {
+        case_id: String,
+        /// 断言失败时是否算这次调度失败（默认 true）。
+        #[serde(default = "default_true")]
+        fail_on_assertion: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 // ---- storage & in-process registry ----
@@ -390,7 +405,68 @@ pub async fn run_task(task: &ScheduledTask) -> Vec<RunReport> {
             wait,
             wait_timeout_secs,
         } => run_workflow_on_profiles(&ids, workflow_id, *wait, *wait_timeout_secs).await,
+        TaskAction::TestCase {
+            case_id,
+            fail_on_assertion,
+        } => run_test_case_on_profiles(&ids, case_id, *fail_on_assertion).await,
     }
+}
+
+/// Run a network test case on every profile of the task, serially.
+///
+/// Test cases mutate the capture buffer (they clear it before the run) and
+/// install interception rules, so they must not run concurrently on the same
+/// profile — and profiles are independent, but keeping it serial also keeps
+/// the webhook messages in a deterministic order.
+async fn run_test_case_on_profiles(
+    ids: &[String],
+    case_id: &str,
+    fail_on_assertion: bool,
+) -> Vec<RunReport> {
+    let mut out = Vec::new();
+    for id in ids {
+        let profile_id = id.clone();
+        let cid = case_id.to_string();
+        let report = match crate::test_case::run(&profile_id, &cid).await {
+            Ok(v) => {
+                let passed = v
+                    .get("run")
+                    .and_then(|r| r.get("passed"))
+                    .and_then(|p| p.as_bool())
+                    .unwrap_or(false);
+                let failed = v
+                    .get("run")
+                    .and_then(|r| r.get("failed"))
+                    .and_then(|f| f.as_u64())
+                    .unwrap_or(0);
+                let findings = v
+                    .get("run")
+                    .and_then(|r| r.get("findings"))
+                    .and_then(|f| f.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let error = if !passed && fail_on_assertion {
+                    Some(format!("断言失败 {failed} 条（另有 {findings} 条异常发现）"))
+                } else {
+                    None
+                };
+                RunReport {
+                    profile_id,
+                    started: true,
+                    already_running: false,
+                    error,
+                }
+            }
+            Err(e) => RunReport {
+                profile_id,
+                started: false,
+                already_running: false,
+                error: Some(format!("{e:#}")),
+            },
+        };
+        out.push(report);
+    }
+    out
 }
 
 /// Launch the cookies robot on every profile, two at a time.
@@ -604,6 +680,7 @@ pub async fn execute_and_mark(task: &ScheduledTask) -> Vec<RunReport> {
         TaskAction::Robot => "robot".to_string(),
         TaskAction::Script { script_id } => format!("script:{script_id}"),
         TaskAction::Workflow { workflow_id, .. } => format!("workflow:{workflow_id}"),
+        TaskAction::TestCase { case_id, .. } => format!("testcase:{case_id}"),
     };
     crate::webhook::fire(
         "schedule.triggered",

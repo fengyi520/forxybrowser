@@ -56,6 +56,16 @@ pub struct PacketRecord {
     pub body_truncated: bool,
     /// loadingFailed errorText / blockedReason.
     pub error: Option<String>,
+    /// 失败原因的**结构化分类**（见 `packet_capture::error_kind`）：
+    /// `dns` / `tls` / `timeout` / `blocked` / `refused` / `reset` / `connection`
+    /// / `protocol` / `unknown`。
+    ///
+    /// `error` 字段是 Chromium 的原始 `net::ERR_*` 字符串，对排查注册失败
+    /// 不够用 —— "ERR_NAME_NOT_RESOLVED" 和 "ERR_CONNECTION_REFUSED" 要
+    /// 采取的行动完全不同（前者是 DNS/hosts 问题，后者是被拒连）。这个字段
+    /// 把归类结果落库，前端按类别给可读说明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
     /// Network.loadingFinished encodedDataLength (not always present).
     pub encoded_data_length: Option<i64>,
     /// 命中缓存（公共缓存 X-Forxy-Cache: HIT，或 Chromium 磁盘/内存缓存）。
@@ -125,6 +135,10 @@ pub struct PacketSummary {
     pub status: Option<u16>,
     pub mime_type: Option<String>,
     pub error: Option<String>,
+    /// 失败原因分类（见 `PacketRecord::error_kind`）。列表里直接显示类别，
+    /// 不用前端再对 `net::ERR_*` 字符串做一遍匹配。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
     pub target_id: Option<String>,
     pub target_title: Option<String>,
     pub has_body: bool,
@@ -217,7 +231,7 @@ pub fn parse_console_query(input: &str, limit: Option<usize>) -> PacketQuery {
     q
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PacketQuery {
     pub limit: Option<usize>,
     pub url: Option<String>,

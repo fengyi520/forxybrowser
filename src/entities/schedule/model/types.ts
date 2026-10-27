@@ -17,6 +17,15 @@ export type TaskAction =
       wait: boolean;
       /** Seconds to wait when `wait` is on. */
       wait_timeout_secs: number;
+    }
+  /// A saved network test case (抓包用例 + 断言). This is the last link of the
+  /// regression-guard chain: run the case, judge its assertions, report via
+  /// webhook. Without it a schedule can only "run a flow", never "judge it".
+  | {
+      kind: "test_case";
+      case_id: string;
+      /** Count a failed assertion as a failed run (default true). */
+      fail_on_assertion: boolean;
     };
 
 /**

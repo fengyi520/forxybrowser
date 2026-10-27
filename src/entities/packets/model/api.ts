@@ -284,6 +284,79 @@ export const packetArchiveLoad = (profileId: string, name: string) =>
 export const packetArchiveDelete = (name: string) =>
   invoke<{ ok: boolean; removed: boolean }>("packet_archive_delete", { name });
 
+// ---- 两次抓包运行对比 ----
+
+/** 一条接口在对比中的身份 + 表现。 */
+export type ComparedEntry = {
+  key: string;
+  method: string;
+  url: string;
+  status: number | null;
+  duration_ms: number | null;
+  body_bytes: number;
+  hits: number;
+};
+
+/** 一处差异。 */
+export type CaptureDifference = {
+  kind:
+    | "added"
+    | "removed"
+    | "status_changed"
+    | "latency_regressed"
+    | "latency_improved"
+    | "body_grown"
+    | "body_shrunk";
+  key: string;
+  detail: string;
+  from: number | null;
+  to: number | null;
+};
+
+export type CaptureComparison = {
+  baseline_name: string;
+  current_name: string;
+  baseline_count: number;
+  current_count: number;
+  differences: CaptureDifference[];
+  identical: boolean;
+  summary: {
+    by_kind: Record<string, number>;
+    total: number;
+    /** 真回归的数量：接口增删 + 状态码变化。 */
+    regressions: number;
+  };
+};
+
+export const packetArchiveSnapshot = (name: string) =>
+  invoke<{ name: string; entries: ComparedEntry[]; record_count: number }>(
+    "packet_archive_snapshot",
+    { name },
+  );
+
+export const packetCompareArchives = (baseline: string, current: string) =>
+  invoke<CaptureComparison>("packet_compare_archives", { baseline, current });
+
+// ---- 保存视图 ----
+
+/** 保存的搜索视图：把一组筛选条件存起来随时复用。 */
+export type SavedView = {
+  id: string;
+  name: string;
+  /** 与 PacketQuery 同构（部分字段）。 */
+  query: PacketQuery;
+  created_at: string;
+};
+
+export const packetViewsList = () =>
+  invoke<{ count: number; views: SavedView[] }>("packet_views_list");
+
+export const packetViewsSave = (name: string, query: PacketQuery) =>
+  invoke<SavedView>("packet_views_save", { name, query });
+
+export const packetViewsDelete = (id: string) =>
+  invoke<{ ok: boolean; removed: boolean }>("packet_views_delete", { id });
+
 /** Export captured packets as a HAR 1.2 document (pretty JSON string). */
 export const packetExportHar = (profileId: string) =>
   invoke<string>("packet_export_har", { profileId });

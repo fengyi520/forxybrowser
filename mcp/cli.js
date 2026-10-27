@@ -127,8 +127,52 @@ async function main() {
       process.exit(d.ok ? 0 : 1);
       break;
     }
+    case "run-vars": {
+      const profile = flag("profile");
+      const caseId = flag("case");
+      const setsRaw = flag("vars");
+      if (!profile || !caseId) die("usage: run-vars --profile <id> --case <id> --vars '<json array of objects>'");
+      let varSets = null;
+      if (setsRaw) {
+        try {
+          varSets = JSON.parse(setsRaw);
+        } catch (e) {
+          die(`--vars must be a JSON array of objects: ${e.message}`);
+        }
+        if (!Array.isArray(varSets)) die("--vars must be a JSON array of objects");
+      }
+      const cid = await resolveCase(caseId);
+      const out = await api(`/profiles/${encodeURIComponent(profile)}/test-cases/${encodeURIComponent(cid)}/run-vars`, {
+        method: "POST",
+        body: JSON.stringify({ var_sets: varSets, timeout_ms: null }),
+      });
+      console.log(`${out.case_name}: ${out.passed}/${out.total} variable sets passed`);
+      for (const r of out.results) {
+        const label = Object.entries(r.vars || {}).map(([k, v]) => `${k}=${v}`).join(" ") || "(no vars)";
+        if (r.run) printRun(r.run, label);
+        else console.log(`[${label}] FAIL · ${r.error || "no result"}`);
+      }
+      process.exit(out.all_passed ? 0 : 1);
+      break;
+    }
+    case "compare-archives": {
+      const baseline = flag("baseline");
+      const current = flag("current");
+      if (!baseline || !current) die("usage: compare-archives --baseline <archive> --current <archive>");
+      const d = await api(
+        `/packet-compares?baseline=${encodeURIComponent(baseline)}&current=${encodeURIComponent(current)}`,
+      );
+      console.log(
+        `${d.identical ? "IDENTICAL" : "DIFFERENT"} · ${d.baseline_name} → ${d.current_name} · ${d.differences.length} differences (${d.summary.regressions} regressions)`,
+      );
+      for (const e of d.differences || []) console.log(`  ${e.kind.padEnd(18)} ${e.detail}`);
+      // Regressions (added/removed endpoints, status changes) fail the run;
+      // pure latency/body drift is reported but does not gate the pipeline.
+      process.exit(d.summary.regressions > 0 ? 1 : 0);
+      break;
+    }
     default:
-      die(`usage: cli.js <list-cases | run-case | run-matrix | aggregate | diff-baseline> [options]`);
+      die(`usage: cli.js <list-cases | run-case | run-vars | run-matrix | aggregate | diff-baseline | compare-archives> [options]`);
   }
 }
 

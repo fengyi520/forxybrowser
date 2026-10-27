@@ -32,7 +32,17 @@ type RunResult = {
   /** 失败时自动归档的抓包名；有它就能把本次流量原样捞回来复盘。 */
   archive?: string | null;
   note: string;
+  /** 自动异常发现的结果；不参与成败判定，只是雷达。 */
+  findings?: Finding[];
   results: AssertionResult[];
+};
+
+/** 一条自动异常发现。 */
+type Finding = {
+  kind: string;
+  detail: string;
+  severity: string;
+  url?: string | null;
 };
 
 type TestCase = {
@@ -44,10 +54,15 @@ type TestCase = {
   window_ms: number;
   script_id: string | null;
   clear_before: boolean;
+  archive_on_failure?: boolean;
   assertions: Assertion[];
   created_at: string;
   updated_at: string;
   last_run: RunResult | null;
+  /** 参数化：变量名列表（断言里用 {{name}} 引用）。 */
+  vars?: string[];
+  /** 参数组合：每组一组变量取值。 */
+  var_sets?: Record<string, string>[];
 };
 
 type KindSpec = { kind: string; label: string; needs_value: string | null; hint: string };
@@ -694,6 +709,26 @@ export function TestCasesPage() {
                         {c.last_run && (
                           <div className="mt-0.5 text-[10.5px] text-text-soft-400">
                             上次 {fmtAt(c.last_run.at)} · 观测 {c.last_run.observed} 条 · {fmtMs(c.last_run.duration_ms)}
+                          </div>
+                        )}
+                        {/* 自动异常发现：断言全绿也可能有问题（新域名 / 5xx /
+                            延迟劣化）。findings 不判成败，所以用中性色，不跟
+                            PASS/FAIL 徽章抢眼。 */}
+                        {c.last_run && c.last_run.findings && c.last_run.findings.length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {c.last_run.findings.map((f, i) => (
+                              <span
+                                key={i}
+                                className={`rounded-[4px] px-1.5 py-px text-[10px] ${
+                                  f.severity === "error"
+                                    ? "bg-error-alpha-10 text-error-base ring-1 ring-inset ring-error-alpha-24"
+                                    : "bg-warning-alpha-10 text-warning-base ring-1 ring-inset ring-warning-alpha-24"
+                                }`}
+                                title={f.detail}
+                              >
+                                {f.detail}
+                              </span>
+                            ))}
                           </div>
                         )}
                       </button>

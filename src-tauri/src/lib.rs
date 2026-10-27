@@ -29,7 +29,10 @@ mod extensions;
 pub mod fetch_intercept;
 pub mod packet_capture;
 pub mod packet_decode;
+pub mod packet_compare;
 pub mod packet_diff;
+pub mod packet_findings;
+pub mod packet_views;
 /// P0 数据面：抓包记录的主存储与索引。`packet_capture` 通过它持有记录，
 /// 并 re-export `PacketRecord` / `PacketSummary` / `PacketQuery` 以保持
 /// 既有的 `crate::packet_capture::*` 引用路径不变。
@@ -57,7 +60,9 @@ pub mod proxy;
 mod robot;
 mod scripts;
 mod runtime;
-mod scheduler;
+/// pub：集成测试要验 `TaskAction` 的线格式（REST / MCP 直接把这串 JSON 交给
+/// `TaskInput`，前端的 `kind` 判别式必须与 Rust 侧一致）。
+pub mod scheduler;
 /// pub：集成测试（tests/agent_sessions.rs）用真实会话文件跑增删改查，
 /// 因为该模块没有单元测试入口（见 Cargo.toml `[lib] test = false`）。
 pub mod sessions;
@@ -2944,6 +2949,48 @@ fn har_baseline_delete(profile_id: String, name: String) -> Result<Value, String
     crate::packet_diff::delete_baseline(&profile_id, &name).map_err(|e| e.to_string())
 }
 
+/// Comparable summary of one saved capture archive
+/// (REST GET /packet-archives/:name/snapshot).
+#[tauri::command]
+fn packet_archive_snapshot(name: String) -> Result<Value, String> {
+    let s = crate::packet_compare::snapshot(&name).map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(s).unwrap_or(Value::Null))
+}
+
+/// Compare two capture archives request by request: added / removed endpoints,
+/// status changes, latency regressions, response-body growth
+/// (REST GET /packet-compares?baseline=&current=).
+///
+/// Complements the HAR baseline diff (that one compares *contracts*, this one
+/// compares *runtime behaviour*).
+#[tauri::command]
+fn packet_compare_archives(baseline: String, current: String) -> Result<Value, String> {
+    crate::packet_compare::compare_archives(&baseline, &current).map_err(|e| e.to_string())
+}
+
+// ---- 保存的搜索视图 ----
+
+/// All saved capture views (REST GET /packet-views).
+#[tauri::command]
+fn packet_views_list() -> Result<Value, String> {
+    crate::packet_views::list_json().map_err(|e| e.to_string())
+}
+
+/// Save a capture view (a reusable set of search filters)
+/// (REST POST /packet-views).
+#[tauri::command]
+fn packet_views_save(name: String, query: crate::packet_store::PacketQuery) -> Result<Value, String> {
+    let v = crate::packet_views::save_view(&name, query).map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(v).unwrap_or(Value::Null))
+}
+
+/// Delete a capture view (REST DELETE /packet-views/:id).
+#[tauri::command]
+fn packet_views_delete(id: String) -> Result<Value, String> {
+    let removed = crate::packet_views::delete(&id).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "ok": true, "removed": removed }))
+}
+
 // ---- test cases (用例与断言) ----
 
 /// All saved test cases (REST GET /test-cases).
@@ -3001,6 +3048,23 @@ async fn test_case_run_matrix(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Run a case once per variable combination (assertions may reference
+/// `{{name}}`).
+///
+/// Orthogonal to the environment matrix: the matrix changes *where* the case
+/// runs, variable sets change *what* it runs against.
+#[tauri::command]
+async fn test_case_run_vars(
+    profile_id: String,
+    case_id: String,
+    var_sets: Option<Vec<std::collections::BTreeMap<String, String>>>,
+    timeout_ms: Option<u64>,
+) -> Result<Value, String> {
+    crate::test_case::run_vars(&profile_id, &case_id, var_sets.as_ref(), timeout_ms)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Save a self-contained HTML report for a case (last run, optionally with a
@@ -4858,12 +4922,18 @@ pub fn run() {
             har_baselines_list,
             har_baseline_diff,
             har_baseline_delete,
+            packet_archive_snapshot,
+            packet_compare_archives,
+            packet_views_list,
+            packet_views_save,
+            packet_views_delete,
             test_cases_list,
             test_case_save,
             test_case_delete,
             test_case_kinds,
             test_case_run,
             test_case_run_matrix,
+            test_case_run_vars,
             test_case_report,
             breakpoint_get,
             breakpoint_set_rules,

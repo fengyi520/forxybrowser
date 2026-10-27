@@ -1,6 +1,6 @@
 [package]
 name = "forxybrowser"
-version = "2.0.14"
+version = "2.0.16"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"

@@ -949,6 +949,32 @@ server.tool(
     text(await api(`/profiles/${profile_id}/packet-archives/${encodeURIComponent(name)}/load`, { method: "POST" })),
 );
 
+// ---------- capture comparison (两次抓包运行对比) ----------
+// The HAR baseline diff compares *contracts* (which endpoints exist, what
+// fields they carry). This compares *runtime behaviour* between two saved
+// captures: which endpoints appeared/disappeared, status changes, latency
+// regressions, response-body growth. Use it to answer "is this run the same
+// as last run, and is it slower?".
+
+server.tool(
+  "packet_archive_snapshot",
+  "Summarise one saved capture archive into a comparable form (per-endpoint status, latency, body size). Use it to inspect an archive before comparing.",
+  { name: z.string() },
+  async ({ name }) => text(await api(`/packet-archives/${encodeURIComponent(name)}/snapshot`)),
+);
+
+server.tool(
+  "compare_packet_archives",
+  "Compare two saved capture archives request by request. Reports added/removed endpoints, status code changes, latency regressions (>1.5x AND >100ms) and response-body growth (>1.5x AND >1KB). 'baseline' is the earlier run, 'current' is the newer one. Complements create_har_baseline/diff_har_baseline, which compares interface contracts rather than runtime behaviour.",
+  { baseline: z.string(), current: z.string() },
+  async ({ baseline, current }) =>
+    text(
+      await api(
+        `/packet-compares?baseline=${encodeURIComponent(baseline)}&current=${encodeURIComponent(current)}`,
+      ),
+    ),
+);
+
 server.tool(
   "export_test_report",
   "Render a test case's last run (and, if provided, a matrix result) as a self-contained HTML report, save it under the data root's reports/ directory, and return the file path. Attach it to tickets or CI artifacts as-is.",
@@ -1021,10 +1047,50 @@ server.tool(
 
 server.tool(
   "run_test_case",
-  "Run a test case against a profile: applies its rule set and network shaping, opens the observation window (or runs its script), evaluates every assertion against what was captured, then restores the environment. BLOCKS for window_ms, so allow a generous timeout. Returns per-assertion pass/fail with details.",
+  "Run a test case against a profile: applies its rule set and network shaping, opens the observation window (or runs its script), evaluates every assertion against what was captured, then restores the environment. BLOCKS for window_ms, so allow a generous timeout. Returns per-assertion pass/fail with details, plus automatic findings (5xx, failed requests, new domains, latency regressions) — findings do NOT affect pass/fail.",
   { profile_id: z.string(), case_id: z.string() },
   async ({ profile_id, case_id }) =>
     text(await api(`/profiles/${profile_id}/test-cases/${encodeURIComponent(case_id)}/run`, { method: "POST" })),
+);
+
+server.tool(
+  "run_test_case_vars",
+  "Run a test case once per variable combination. Assertions may reference variables as {{name}}; each combination substitutes its values before the assertions are evaluated. Orthogonal to the environment matrix (which changes WHERE the case runs). BLOCKS for window_ms per combination.",
+  {
+    profile_id: z.string(),
+    case_id: z.string(),
+    var_sets: z.array(z.record(z.string(), z.string())).optional(),
+    timeout_ms: z.number().optional(),
+  },
+  async ({ profile_id, case_id, var_sets, timeout_ms }) =>
+    text(
+      await api(`/profiles/${profile_id}/test-cases/${encodeURIComponent(case_id)}/run-vars`, {
+        method: "POST",
+        body: { var_sets: var_sets ?? null, timeout_ms: timeout_ms ?? null },
+      }),
+    ),
+);
+
+server.tool(
+  "list_packet_views",
+  "List saved capture views: reusable sets of search filters (status/domain/method/mime/size/slow-full-text) that can be applied to the capture console.",
+  {},
+  async () => text(await api("/packet-views")),
+);
+
+server.tool(
+  "save_packet_view",
+  "Save a capture view (a reusable set of search filters) under a name. Saving with an existing name replaces it.",
+  { name: z.string(), query: z.record(z.string(), z.unknown()) },
+  async ({ name, query }) =>
+    text(await api("/packet-views", { method: "POST", body: { name, query } })),
+);
+
+server.tool(
+  "delete_packet_view",
+  "Delete a saved capture view by id.",
+  { id: z.string() },
+  async ({ id }) => text(await api(`/packet-views/${encodeURIComponent(id)}`, { method: "DELETE" })),
 );
 
 // ---------- protocol replay (协议重放) ----------

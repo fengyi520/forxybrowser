@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { Button, Checkbox, DialogModal, Switch, cn } from "@proxyshard/shardx-ui-kit";
 import { Topbar, PageHead, Panel } from "../../shared/ui";
 import { Field } from "../../shared/ui/Field";
@@ -77,6 +78,11 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
     if (d.action.kind !== "workflow") return;
     setD({ ...d, action: { ...d.action, ...p } });
   };
+  /// Same narrowing trick for the test-case action (回归守护).
+  const patchCaseAction = (p: Partial<{ case_id: string; fail_on_assertion: boolean }>) => {
+    if (d.action.kind !== "test_case") return;
+    setD({ ...d, action: { ...d.action, ...p } });
+  };
   const [d, setD] = useState<TaskInput>(() => ({
     action: initial.action ?? { kind: "robot" },
     name: initial.name,
@@ -88,10 +94,15 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
     end_date: initial.end_date,
   }));
   const [scripts, setScripts] = useState<Script[]>([]);
+  /// Test cases live on their own page; here we only need id + name to pick one.
+  const [cases, setCases] = useState<{ id: string; name: string }[]>([]);
   useEffect(() => {
     scriptsList().then(setScripts).catch(() => setScripts([]));
     // The workflow list feeds the action picker's third option.
     workflowList().then(setWorkflows).catch(() => setWorkflows([]));
+    invoke<{ cases: { id: string; name: string }[] }>("test_cases_list")
+      .then((r) => setCases(r.cases ?? []))
+      .catch(() => setCases([]));
   }, []);
   const [intervalMins, setIntervalMins] = useState(
     initial.trigger.type === "interval" ? Math.round(initial.trigger.interval_ms / 60_000) : 60,
@@ -134,6 +145,7 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
   const isValid =
     d.name.trim() !== "" &&
     (scopeMode === "pool" || d.profile_ids.length > 0) &&
+    (d.action.kind !== "test_case" || d.action.case_id !== "") &&
     (d.trigger.type !== "interval" || intervalMins >= 1) &&
     (d.trigger.type === "interval" || /^\d{2}:\d{2}$/.test(d.trigger.time));
 
@@ -274,12 +286,22 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
                         wait_timeout_secs: 600,
                       },
                     });
+                  } else if (kind === "test_case") {
+                    setD({
+                      ...d,
+                      action: {
+                        kind: "test_case",
+                        case_id: cases[0]?.id ?? "",
+                        fail_on_assertion: true,
+                      },
+                    });
                   } else setD({ ...d, action: { kind: "script", script_id: scripts[0]?.id ?? "" } });
                 }}
                 options={[
                   { value: "robot", label: t("Cookies robot") },
                   { value: "script", label: t("Automation script") },
                   { value: "workflow", label: t("RPA workflow") },
+                  { value: "test_case", label: t("Network test case") },
                 ]}
               />
             </div>
@@ -330,10 +352,33 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
                 </div>
               </>
             )}
+            {d.action.kind === "test_case" && (
+              <>
+                <div className="w-64">
+                  <CSSelect
+                    title={t("Test case")}
+                    value={d.action.case_id}
+                    onChange={(case_id) => patchCaseAction({ case_id })}
+                    options={[
+                      { value: "", label: t("Pick a test case") },
+                      ...cases.map((c) => ({ value: c.id, label: c.name || c.id })),
+                    ]}
+                    isSearchable
+                  />
+                </div>
+                <div className="flex items-end gap-3 pb-1">
+                  <Checkbox
+                    label={t("Fail the run when an assertion fails")}
+                    checked={d.action.fail_on_assertion}
+                    onChange={(e) => patchCaseAction({ fail_on_assertion: e.target.checked })}
+                  />
+                </div>
+              </>
+            )}
           </div>
         </div>
 
-<div>
+        <div>
           <div className="mb-1.5 text-label-xs text-text-soft-400">{t("Target")}</div>
           <div className="flex flex-wrap gap-1.5">
             <button
@@ -454,7 +499,9 @@ function Editor({ initial, onClose }: { initial: ScheduledTask; onClose: () => v
             ? t("Runs the selected automation script on each environment when due, using that profile's own fingerprint, proxy and cookies.")
             : d.action.kind === "workflow"
               ? t("Runs the selected workflow on each environment when due. With \"wait\" off the schedule only starts the runs; with it on each slot waits for its run to settle, so a long flow becomes a bounded queue instead of a burst.")
-              : t("The cookies robot uses each profile's own robot.json - scroll speed, dwell time, no-images / no-videos, close-after and headless are read automatically when the schedule fires. Turn the robot on per profile in its robot settings.")}
+              : d.action.kind === "test_case"
+                ? t("Runs the saved network test case on each environment when due and judges its assertions. Same checks as unlocking the profile as usual, but on a schedule. Auto findings (5xx, failed requests, new domains, latency regressions) are attached to the result, and a failed assertion or a 5xx pushes a webhook.")
+                : t("The cookies robot uses each profile's own robot.json - scroll speed, dwell time, no-images / no-videos, close-after and headless are read automatically when the schedule fires. Turn the robot on per profile in its robot settings.")}
         </p>
       </div>
     </DialogModal>
