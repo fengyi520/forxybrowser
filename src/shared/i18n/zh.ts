@@ -1799,6 +1799,14 @@ export const zh: Record<string, string> = {
   "Open release page": "打开发布页",
   "You are on the latest version.": "已是最新版本。",
   "Could not read the release feed.": "无法读取发布信息。",
+  "Update now": "立即更新",
+  "Update to {v}": "更新到 {v}",
+  "Downloads and installs {v}, then restarts the app. Open profile windows are closed.": "下载并安装 {v}，然后自动重启应用。正在运行的环境窗口会被关闭。",
+  "Update": "更新",
+  "Downloading update… {p}%": "正在下载更新… {p}%",
+  "Downloading update… {mb} MB": "正在下载更新… {mb} MB",
+  "Installing update — the app will restart…": "正在安装更新，应用即将重启…",
+  "Update failed: {e}": "更新失败：{e}",
 
   // ---- Network chain card (Browsers page) ----
   "Network chain": "网络链路",

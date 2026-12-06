@@ -1,6 +1,6 @@
 [package]
 name = "forxybrowser"
-version = "2.0.22"
+version = "2.0.23"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -29,6 +29,10 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-single-instance = "2"
+# No default features: the updater must not read the OS proxy on its own.
+# `update_route` decides per request whether that proxy is alive, so the
+# updater and `launcher_update_check` always take the same route.
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["process", "rt-multi-thread", "macros", "fs", "net", "io-util", "time", "sync"] }

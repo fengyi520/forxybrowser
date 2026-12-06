@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use tauri::{Emitter, Window};
 use tokio::io::AsyncWriteExt;
 
+use crate::proxy::proxy_url;
+use crate::update_route::{self, UpdateRoute};
+
 const PUB_BASE: &str = "https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev";
 /// Version manifest source. Empty until the project publishes its own repo:
 /// with no manifest URL the manifest is read from the local on-disk cache
@@ -1791,10 +1794,17 @@ pub async fn launcher_update_check(app: tauri::AppHandle) -> Result<LauncherVers
     }
 
     let url = format!("https://api.github.com/repos/{LAUNCHER_RELEASE_REPO}/releases/latest");
-    let client = reqwest::Client::builder()
-        .user_agent(format!("forxybrowser/{current}"))
-        .build()
-        .map_err(|e| e.to_string())?;
+    // Same route as the update download (`update_route`): through the OS
+    // proxy when it is alive, direct when it is switched on but dead.
+    let mut builder = reqwest::Client::builder().user_agent(format!("forxybrowser/{current}"));
+    builder = match update_route::now() {
+        UpdateRoute::Proxy(entry) => builder.proxy(
+            reqwest::Proxy::all(proxy_url(&entry)).map_err(|e| format!("system proxy: {e}"))?,
+        ),
+        UpdateRoute::Direct => builder.no_proxy(),
+        UpdateRoute::Default => builder,
+    };
+    let client = builder.build().map_err(|e| e.to_string())?;
 
     let resp = client
         .get(&url)
@@ -1825,4 +1835,82 @@ pub async fn launcher_update_check(app: tauri::AppHandle) -> Result<LauncherVers
         None => false,
     };
     Ok(LauncherVersionInfo { current, latest, update_available, release_url })
+}
+
+// ---- launcher self-update: download, verify, install ----
+
+/// Progress of `launcher_update_apply`, emitted as `launcher:update`.
+#[derive(Serialize, Clone, Debug)]
+pub struct LauncherUpdateProgress {
+    /// `download` while fetching the installer, `install` once it is complete.
+    pub phase: &'static str,
+    pub received: u64,
+    /// The installer's `Content-Length`, when the server sent one.
+    pub total: Option<u64>,
+}
+
+fn emit_update_progress(
+    app: &tauri::AppHandle,
+    phase: &'static str,
+    received: u64,
+    total: Option<u64>,
+) {
+    let _ = app.emit(
+        "launcher:update",
+        LauncherUpdateProgress {
+            phase,
+            received,
+            total,
+        },
+    );
+}
+
+/// Download the newest release, verify its signature and install it.
+///
+/// On Windows the installer takes over from there: this process exits as soon
+/// as the installer is launched, and the installer restarts the app.
+#[tauri::command]
+pub async fn launcher_update_apply(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let handle = app.clone();
+    let mut builder = app.updater_builder().on_before_exit(move || {
+        handle.cleanup_before_exit();
+        // A quit from the tray closes every profile window in RunEvent::Exit.
+        // The installer path exits the process from here instead and would
+        // leave those engines running until the next start's orphan sweep.
+        #[cfg(windows)]
+        crate::process::kill_all_sync();
+    });
+    builder = match update_route::now() {
+        UpdateRoute::Proxy(entry) => builder.proxy(
+            url::Url::parse(&proxy_url(&entry)).map_err(|e| format!("system proxy: {e}"))?,
+        ),
+        UpdateRoute::Direct => builder.no_proxy(),
+        UpdateRoute::Default => builder,
+    };
+    // The manifest is a few KB: when GitHub cannot be reached, say so quickly.
+    let mut update = builder
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "the release feed has no version newer than this one".to_string())?;
+    // The installer is a few MB on what may be a slow link.
+    update.timeout = Some(std::time::Duration::from_secs(10 * 60));
+
+    let mut received = 0u64;
+    let bytes = update
+        .download(
+            |chunk, total| {
+                received += chunk as u64;
+                emit_update_progress(&app, "download", received, total);
+            },
+            || emit_update_progress(&app, "install", 0, None),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    update.install(&bytes).map_err(|e| e.to_string())
 }

@@ -105,6 +105,12 @@ export type RtUpdate = {
   update_available: boolean;
   release_url: string | null;
 };
+/** Progress of `launcher_update_apply`, emitted as `launcher:update`. */
+export type LauncherUpdateProgress = {
+  phase: "download" | "install";
+  received: number;
+  total: number | null;
+};
 
 /** One hop of the network chain shown on the Browsers page. */
 export type NetworkHop = {

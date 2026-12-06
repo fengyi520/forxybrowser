@@ -403,6 +403,23 @@ pub fn from_system(raw: &str) -> Option<ProxyEntry> {
     best.map(|(e, _)| e)
 }
 
+/// The proxy as a URL a reqwest client can dial. SOCKS is spelled `socks5h`
+/// so the proxy resolves the names; credentials are percent-encoded.
+pub fn proxy_url(entry: &ProxyEntry) -> String {
+    let scheme = match entry.kind {
+        ProxyKind::Socks5 => "socks5h",
+        ProxyKind::Http => "http",
+        ProxyKind::Https => "https",
+    };
+    if entry.username.is_empty() && entry.password.is_empty() {
+        format!("{scheme}://{}:{}", entry.host, entry.port)
+    } else {
+        let user = url::form_urlencoded::byte_serialize(entry.username.as_bytes()).collect::<String>();
+        let pass = url::form_urlencoded::byte_serialize(entry.password.as_bytes()).collect::<String>();
+        format!("{scheme}://{user}:{pass}@{}:{}", entry.host, entry.port)
+    }
+}
+
 /// Save many entries; returns count actually persisted (deduped on host:port:user).
 pub fn bulk_save(entries: Vec<ProxyEntry>) -> Result<usize> {
     let mut store_data = load()?;
@@ -898,19 +915,7 @@ pub async fn geo_check_via(entry: Option<&ProxyEntry>, provider_override: Option
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5));
     if let Some(entry) = entry {
-        let scheme = match entry.kind {
-            ProxyKind::Socks5 => "socks5h", // DNS via proxy
-            ProxyKind::Http => "http",
-            ProxyKind::Https => "https",
-        };
-        let proxy_url = if entry.username.is_empty() && entry.password.is_empty() {
-            format!("{scheme}://{}:{}", entry.host, entry.port)
-        } else {
-            let user = url::form_urlencoded::byte_serialize(entry.username.as_bytes()).collect::<String>();
-            let pass = url::form_urlencoded::byte_serialize(entry.password.as_bytes()).collect::<String>();
-            format!("{scheme}://{user}:{pass}@{}:{}", entry.host, entry.port)
-        };
-        let proxy = reqwest::Proxy::all(&proxy_url).context("bad proxy URL")?;
+        let proxy = reqwest::Proxy::all(proxy_url(entry)).context("bad proxy URL")?;
         builder = builder.proxy(proxy);
     } else {
         // Direct check: bypass any system proxy.
@@ -1101,19 +1106,7 @@ async fn enrich_with_ipquality(entry: Option<&ProxyEntry>, geo: &mut GeoInfo) {
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(6));
     if let Some(entry) = entry {
-        let scheme = match entry.kind {
-            ProxyKind::Socks5 => "socks5h",
-            ProxyKind::Http => "http",
-            ProxyKind::Https => "https",
-        };
-        let proxy_url = if entry.username.is_empty() && entry.password.is_empty() {
-            format!("{scheme}://{}:{}", entry.host, entry.port)
-        } else {
-            let user = url::form_urlencoded::byte_serialize(entry.username.as_bytes()).collect::<String>();
-            let pass = url::form_urlencoded::byte_serialize(entry.password.as_bytes()).collect::<String>();
-            format!("{scheme}://{user}:{pass}@{}:{}", entry.host, entry.port)
-        };
-        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+        if let Ok(proxy) = reqwest::Proxy::all(proxy_url(entry)) {
             builder = builder.proxy(proxy);
         }
     } else {

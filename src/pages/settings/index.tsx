@@ -1,10 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { Button, Input, Select, Switch, Textarea, Alert } from "@proxyshard/shardx-ui-kit";
-import { RefreshIcon } from "../../shared/icons";
 import { SettingsCard } from "../../shared/ui/SettingsCard";
-import type { RtUpdate } from "../../shared/types";
 import { Topbar } from "../../shared/ui/Topbar";
 import { PageHead } from "../../shared/ui/PageHead";
 import { CopyField } from "../../shared/ui/CopyField";
@@ -24,64 +21,7 @@ import { DataRootCard } from "../../features/manage-profiles/ui/DataRootCard";
 import { AgentDocsCard } from "../../features/agent-docs/ui/AgentDocsCard";
 import { useT } from "../../shared/i18n";
 import { useLang, type Lang } from "../../shared/i18n/store";
-
-/// Current version and a manual update check. It lives on this page rather
-/// than the sidebar: it is a setting, not a section of its own.
-function VersionCard() {
-  const t = useT();
-  const [info, setInfo] = useState<RtUpdate | null>(null);
-  const [checking, setChecking] = useState(false);
-
-  const check = () => {
-    setChecking(true);
-    invoke<RtUpdate>("launcher_update_check")
-      .then(setInfo)
-      .catch(() => setInfo(null))
-      .finally(() => setChecking(false));
-  };
-  useEffect(() => { check(); }, []);
-
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <div className="flex flex-col">
-        <span className="text-label-xs text-text-strong-950">
-          {info ? `Forxy v${info.current}` : "Forxy v\u2026"}
-        </span>
-        <span className="text-paragraph-xs text-text-soft-400">
-          {info === null
-            ? t("Checking\u2026")
-            : info.update_available
-              ? t("Update available \u2192 {v}", { v: String(info.latest) })
-              : info.latest
-                ? t("You are on the latest version.")
-                : t("Could not read the release feed.")}
-        </span>
-      </div>
-      <div className="flex items-center gap-2">
-        <Button
-          variant="neutral"
-          mode="stroke"
-          size="small"
-          leftIcon={<RefreshIcon className="size-4" />}
-          isLoading={checking}
-          onClick={check}
-        >
-          {t("Check for updates")}
-        </Button>
-        {info?.update_available && info.release_url && (
-          <Button
-            variant="primary"
-            mode="filled"
-            size="small"
-            onClick={() => { openUrl(info.release_url as string).catch(() => {}); }}
-          >
-            {t("Open release page")}
-          </Button>
-        )}
-      </div>
-    </div>
-  );
-}
+import { VersionCard } from "./VersionCard";
 
 /// 全局公共缓存白名单：决定哪些 CDN 静态资源会被缓存并跨项目复用。
 /// 默认覆盖 ChatGPT 系 CDN；把其他网站的静态 CDN 域名加进来，即可让

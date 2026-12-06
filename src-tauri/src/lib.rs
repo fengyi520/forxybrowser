@@ -72,6 +72,9 @@ pub mod sessions;
 /// pub：集成测试（tests/settings_language.rs）用临时配置根验证 UI 语言的
 /// 一次性迁移；lib 单测挂不上（`[lib] test = false`），约定走 tests/。
 pub mod settings;
+/// pub：集成测试（tests/update_route.rs）验证更新流量走系统代理还是直连的
+/// 判定；lib 单测挂不上（`[lib] test = false`），约定走 tests/。
+pub mod update_route;
 mod spawn;
 mod accounts;
 mod sms;
@@ -4981,6 +4984,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        // Config + signature check for the in-app update; the command the UI
+        // calls is ours (`runtime::launcher_update_apply`).
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let to_tray = settings::load().map(|s| s.minimize_to_tray).unwrap_or(true);
@@ -5240,6 +5246,7 @@ pub fn run() {
             runtime::runtime_uninstall,
             runtime::runtime_install,
             runtime::launcher_update_check,
+            runtime::launcher_update_apply,
             accounts_list,
             account_save,
             account_delete,
