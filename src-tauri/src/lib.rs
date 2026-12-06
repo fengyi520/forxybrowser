@@ -23,13 +23,17 @@ pub mod cdp_conn;
 mod captcha;
 pub mod coherence;
 mod cookie_formats;
-mod cookies;
+/// pub：集成测试（tests/packet_cookies.rs）要构造 `Cookie` 验证「按抓包域名
+/// 导 Cookie」的域名匹配规则，直接对着真实的 `Cookie` 结构测才有意义。
+pub mod cookies;
 /// pub：集成测试（tests/new_tab_live.rs）要在真机上跑一遍完整的指纹采集脚本
 /// （`detect::run`）—— 指纹检测页转不转圈，取决于它能否及时带着结果回来。
 pub mod detect;
 mod extensions;
 pub mod fetch_intercept;
 pub mod packet_capture;
+/// 按抓包范围导出 Cookie：抓包记录决定域名，环境的 Cookies 库给值。
+pub mod packet_cookies;
 pub mod packet_decode;
 pub mod packet_compare;
 pub mod packet_diff;
@@ -3649,6 +3653,42 @@ async fn packet_export_estimate(
     .map_err(|e| e.to_string())
 }
 
+/// 按抓包范围导出 Cookie（`json` / `netscape` / `header`）。
+///
+/// 范围口径与 `packet_export` 完全一致（全部 / 当前筛选 / 仅选中），但**值的
+/// 来源不同**：这里读的是该环境的 Cookies 库（解密后的全量快照，带
+/// domain/path/expires/httpOnly/sameSite），不是抓包记录里的 `Cookie` 头。
+/// 后者在采集期就可能被 `redact_sensitive` 遮成 `********`，而且只有「那一次
+/// 请求发出去的那几个」，拿不到完整 Cookie。
+///
+/// `async`：解密整库 + SQLite 读盘，别占主线程。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn packet_export_cookies(
+    profile_id: String,
+    path: String,
+    format: String,
+    scope: String,
+    query: Option<Value>,
+    ids: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let q: Option<crate::packet_capture::PacketQuery> = match query {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v).map_err(|e| format!("invalid query: {e}"))?)
+        }
+        _ => None,
+    };
+    crate::packet_cookies::export_to_file(
+        &profile_id,
+        &path,
+        &format,
+        &scope,
+        q.as_ref(),
+        ids.as_deref(),
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// Generic UTF-8 text file write for frontend exports (accounts CSV/JSON,
 /// replay code, import template CSV, …). The Tauri WebView silently drops
 /// blob anchor downloads (`<a download>`), so every export must go through
@@ -5180,6 +5220,7 @@ pub fn run() {
             packet_export_har_to_file,
             packet_export,
             packet_export_estimate,
+            packet_export_cookies,
             write_text_file,
             replay_list,
             replay_get,

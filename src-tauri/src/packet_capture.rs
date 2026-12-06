@@ -4278,8 +4278,14 @@ fn is_sensitive_header(name: &str) -> bool {
 
 /// Redaction replacement for sensitive values: fully masked, no partial
 /// hints survive into a stored or exported record.
+///
+/// Exported with the crate so the cookie export (`packet_cookies`) and the HAR
+/// cookie arrays use the exact same sentinel — a record masked at capture time
+/// is recognised by comparing against this string.
+pub(crate) const MASK: &str = "********";
+
 fn mask_secret(_v: &str) -> String {
-    "********".to_string()
+    MASK.to_string()
 }
 
 fn redact_headers(headers: &Value) -> Value {
@@ -4328,17 +4334,34 @@ const SENSITIVE_PARAM_KEYS: &[&str] = &[
     "verification_code",
     "card",
     "cvv",
+    // Key-shaped names that are secrets on their own. A bare `key` is here, but
+    // it is NOT a substring rule any more (see SENSITIVE_PARAM_SUFFIXES): a
+    // substring match on "key" also swallowed `keyword`, `monkey` and
+    // `hockey`, so ordinary search parameters came out as `********` in every
+    // export — a false positive that made the file look broken.
+    "key",
+    "keyid",
+    "key_id",
+    "access_key",
+    "secret_key",
+    "secretkey",
+    "private_key",
+    "privatekey",
 ];
 
+/// Compound names ending in a key suffix: `client_key`, `signing-key`, `a.key`.
+/// Suffix (not substring) so `keyword` / `monkey` stay untouched.
+const SENSITIVE_PARAM_SUFFIXES: &[&str] = &["_key", "-key", ".key"];
+
 /// Substring patterns that also mark a parameter as secret (lowercased), so
-/// compound names such as `accessToken`, `client_secret`, `publishable_key`
-/// are caught even when they are not in the exact list.
-const SENSITIVE_PARAM_SUBSTRINGS: &[&str] =
-    &["token", "password", "passwd", "secret", "key"];
+/// compound names such as `accessToken` or `client_secret` are caught even
+/// when they are not in the exact list.
+const SENSITIVE_PARAM_SUBSTRINGS: &[&str] = &["token", "password", "passwd", "secret"];
 
 fn is_sensitive_param(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     SENSITIVE_PARAM_KEYS.iter().any(|k| n == *k)
+        || SENSITIVE_PARAM_SUFFIXES.iter().any(|k| n.ends_with(k))
         || SENSITIVE_PARAM_SUBSTRINGS.iter().any(|k| n.contains(k))
 }
 
@@ -4448,25 +4471,219 @@ fn redact_url_query(raw: &str) -> String {
     }
 }
 
+// ---- cookie header parsing (HAR `cookies` arrays) ----
+
+/// A response cookie as carried by a `Set-Cookie` header line.
+struct SetCookie {
+    name: String,
+    value: String,
+    path: Option<String>,
+    domain: Option<String>,
+    /// ISO 8601, as the HAR spec wants it. `None` when the attribute was not
+    /// an RFC 2822 date we could read.
+    expires: Option<String>,
+    http_only: bool,
+    secure: bool,
+}
+
+/// Case-insensitive header lookup. CDP lowercases header names in practice,
+/// but imported HARs do not have to.
+fn header_str<'a>(headers: &'a Value, name: &str) -> Option<&'a str> {
+    headers
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .and_then(|(_, v)| v.as_str())
+}
+
+/// True when the whole header value is the capture-time mask sentinel: the
+/// plaintext never existed in this record, so the cookie *names* are unknown
+/// too (a masked `Cookie` header has no parseable pairs left).
+fn is_mask(raw: &str) -> bool {
+    raw.trim() == MASK
+}
+
+/// `Cookie: a=1; b=2` → `[("a","1"), ("b","2")]`.
+///
+/// A pair without `=` is kept with an empty value (some sites send a bare
+/// flag); an empty name is dropped.
+fn parse_cookie_pairs(raw: &str) -> Vec<(String, String)> {
+    raw.split(';')
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            match part.split_once('=') {
+                Some((k, v)) => {
+                    let k = k.trim();
+                    if k.is_empty() {
+                        None
+                    } else {
+                        Some((k.to_string(), v.trim().to_string()))
+                    }
+                }
+                None => Some((part.to_string(), String::new())),
+            }
+        })
+        .collect()
+}
+
+/// One `Set-Cookie` header value → zero or more cookies. CDP joins repeated
+/// `Set-Cookie` headers with `\n` (that is how the detail panel splits them),
+/// so each line is parsed independently.
+fn parse_set_cookie(raw: &str) -> Vec<SetCookie> {
+    let mut out = Vec::new();
+    for line in raw.split('\n') {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut segs = line.split(';');
+        let Some((name, value)) = segs.next().unwrap_or("").trim().split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut c = SetCookie {
+            name: name.to_string(),
+            value: value.trim().to_string(),
+            path: None,
+            domain: None,
+            expires: None,
+            http_only: false,
+            secure: false,
+        };
+        for attr in segs {
+            let attr = attr.trim();
+            if attr.is_empty() {
+                continue;
+            }
+            let (k, v) = match attr.split_once('=') {
+                Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim().to_string()),
+                None => (attr.to_ascii_lowercase(), String::new()),
+            };
+            match k.as_str() {
+                "path" => c.path = Some(v),
+                "domain" => c.domain = Some(v),
+                "expires" => c.expires = http_date_to_iso(&v),
+                "secure" => c.secure = true,
+                "httponly" => c.http_only = true,
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `Wed, 21 Oct 2015 07:28:00 GMT` → `2015-10-21T07:28:00.000Z`.
+///
+/// An unreadable date is dropped rather than passed through: HAR consumers
+/// expect ISO 8601 and a raw RFC 2822 string there silently breaks sorting.
+fn http_date_to_iso(raw: &str) -> Option<String> {
+    use chrono::{DateTime, SecondsFormat, Utc};
+    DateTime::parse_from_rfc2822(raw)
+        .ok()
+        .map(|d| d.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+/// Request-side HAR `cookies` array, derived from the `Cookie` header.
+///
+/// A record masked at capture time has no recoverable names, so it yields one
+/// explicitly-marked placeholder instead of an empty array: "there were
+/// cookies, they were masked before storage" is information the user needs,
+/// while `[]` reads as "this request sent no cookies".
+fn har_request_cookies(headers: &Value, redact: bool) -> Vec<Value> {
+    let Some(raw) = header_str(headers, "cookie") else {
+        return vec![];
+    };
+    if is_mask(raw) {
+        return vec![json!({
+            "name": MASK,
+            "value": MASK,
+            "_comment": "masked at capture time (采集期已脱敏，原文不存在)",
+        })];
+    }
+    parse_cookie_pairs(raw)
+        .into_iter()
+        .map(|(n, v)| {
+            json!({
+                "name": n,
+                "value": if redact { MASK.to_string() } else { v },
+            })
+        })
+        .collect()
+}
+
+/// Response-side HAR `cookies` array, derived from `Set-Cookie`.
+fn har_response_cookies(headers: &Value, redact: bool) -> Vec<Value> {
+    let Some(raw) = header_str(headers, "set-cookie") else {
+        return vec![];
+    };
+    if is_mask(raw) {
+        return vec![json!({
+            "name": MASK,
+            "value": MASK,
+            "_comment": "masked at capture time (采集期已脱敏，原文不存在)",
+        })];
+    }
+    parse_set_cookie(raw)
+        .into_iter()
+        .map(|c| {
+            let mut o = json!({
+                "name": c.name,
+                "value": if redact { MASK.to_string() } else { c.value },
+            });
+            if let Some(p) = c.path {
+                o["path"] = json!(p);
+            }
+            if let Some(d) = c.domain {
+                o["domain"] = json!(d);
+            }
+            if let Some(e) = c.expires {
+                o["expires"] = json!(e);
+            }
+            if c.http_only {
+                o["httpOnly"] = json!(true);
+            }
+            if c.secure {
+                o["secure"] = json!(true);
+            }
+            o
+        })
+        .collect()
+}
+
 // ======================= HAR export =======================
 
 /// Export captured packets as an HTTP Archive (HAR 1.2) document.
 ///
-/// Export is always sanitised, so a shared `.har` cannot leak session
-/// cookies, Bearer tokens or credential fields:
+/// This entry point is **always sanitised**, and it is the one used by the
+/// diff engine (`packet_diff`) and by the two legacy `packet_export_har*`
+/// commands, which have no redaction switch of their own:
 /// - sensitive headers are fully masked regardless of the capture-time
 ///   `redact_sensitive` toggle,
 /// - secret-bearing query parameters and urlencoded form fields become
 ///   `********`,
 /// - JSON request/response bodies have sensitive keys masked recursively, and
 ///   base64-encoded JSON response bodies are decoded, masked, re-encoded.
+///
+/// The export screen does **not** go through here: it uses
+/// [`export_to_file`], where the user's `redact` choice is honoured.
 pub fn export_har(profile_id: &str) -> Result<Value> {
     let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
     let cap = st
         .captures
         .get(profile_id)
         .ok_or_else(|| anyhow!("no capture state for {profile_id}"))?;
-    let entries: Vec<Value> = cap.store.iter().map(record_to_har_entry).collect();
+    let entries: Vec<Value> = cap
+        .store
+        .iter()
+        .map(|r| record_to_har_entry(r, true))
+        .collect();
     Ok(json!({
         "log": {
             "version": "1.2",
@@ -4477,11 +4694,19 @@ pub fn export_har(profile_id: &str) -> Result<Value> {
     }))
 }
 
-fn har_headers(headers: &Value) -> Vec<Value> {
-    // Always mask sensitive headers at export time, independent of the
-    // capture-time `redact_sensitive` toggle.
-    let redacted = redact_headers(headers);
-    let Some(map) = redacted.as_object() else { return vec![] };
+fn har_headers(headers: &Value, redact: bool) -> Vec<Value> {
+    // `redact == false` is the user explicitly asking for plaintext (only
+    // reachable from the export screen, behind a warning): the captured header
+    // values are written as-is. A record masked at capture time stays masked
+    // either way — the plaintext was never stored.
+    let source = if redact {
+        redact_headers(headers)
+    } else {
+        headers.clone()
+    };
+    let Some(map) = source.as_object() else {
+        return vec![];
+    };
     map.iter()
         .map(|(k, v)| json!({ "name": k, "value": v.as_str().unwrap_or("") }))
         .collect()
@@ -4516,14 +4741,19 @@ fn post_data_mime(r: &PacketRecord) -> &str {
         .unwrap_or("application/x-www-form-urlencoded")
 }
 
-fn record_to_har_entry(r: &PacketRecord) -> Value {
+/// One record → one HAR entry.
+///
+/// `redact` is the export-time switch. When it is `false` the user asked for
+/// plaintext: headers, query values, bodies and cookie values are written as
+/// captured. Values masked at **capture** time stay masked either way.
+fn record_to_har_entry(r: &PacketRecord, redact: bool) -> Value {
     let query: Vec<Value> = match url::Url::parse(&r.url) {
         Ok(u) => u
             .query_pairs()
             .map(|(k, v)| {
                 let name = k.to_string();
-                let value = if is_sensitive_param(&name) {
-                    "********".to_string()
+                let value = if redact && is_sensitive_param(&name) {
+                    MASK.to_string()
                 } else {
                     v.to_string()
                 };
@@ -4532,7 +4762,11 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
             .collect(),
         Err(_) => vec![],
     };
-    let url = redact_url_query(&r.url);
+    let url = if redact {
+        redact_url_query(&r.url)
+    } else {
+        r.url.clone()
+    };
     let post_size = r.post_data.as_ref().map(|s| s.len() as i64).unwrap_or(0);
     let resp_size = r
         .encoded_data_length
@@ -4549,12 +4783,13 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
         "mimeType": r.mime_type.clone().unwrap_or_else(|| "text/plain".to_string()),
     });
     if let Some(t) = &r.body_text {
-        content["text"] = json!(mask_text_body(
-            r.mime_type.as_deref().unwrap_or("text/plain"),
-            t,
-        ));
+        content["text"] = json!(if redact {
+            mask_text_body(r.mime_type.as_deref().unwrap_or("text/plain"), t)
+        } else {
+            t.clone()
+        });
     } else if let Some(b) = &r.response_body_b64 {
-        content["text"] = json!(mask_b64_body(b));
+        content["text"] = json!(if redact { mask_b64_body(b) } else { b.clone() });
         content["encoding"] = json!("base64");
     }
     if r.body_truncated {
@@ -4569,9 +4804,9 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
             "method": r.method,
             "url": url,
             "httpVersion": http_version,
-            "headers": har_headers(&r.request_headers),
+            "headers": har_headers(&r.request_headers, redact),
             "queryString": query,
-            "cookies": [],
+            "cookies": har_request_cookies(&r.request_headers, redact),
             "headersSize": -1,
             "bodySize": post_size,
         },
@@ -4579,8 +4814,8 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
             "status": r.status.unwrap_or(0),
             "statusText": "",
             "httpVersion": http_version,
-            "headers": har_headers(&r.response_headers),
-            "cookies": [],
+            "headers": har_headers(&r.response_headers, redact),
+            "cookies": har_response_cookies(&r.response_headers, redact),
             "content": content,
             "redirectURL": "",
             "headersSize": -1,
@@ -4593,8 +4828,12 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
     });
     if let Some(pd) = &r.post_data {
         let mime = post_data_mime(r);
-        entry["request"]["postData"] =
-            json!({ "mimeType": mime, "text": mask_post_body(mime, pd) });
+        let text = if redact {
+            mask_post_body(mime, pd)
+        } else {
+            pd.clone()
+        };
+        entry["request"]["postData"] = json!({ "mimeType": mime, "text": text });
     }
     if let Some(tid) = &r.target_id {
         entry["_targetId"] = json!(tid);
@@ -4632,16 +4871,16 @@ fn record_to_har_entry(r: &PacketRecord) -> Value {
 
 /// 导出选项。
 ///
-/// 脱敏的默认值是「开」，且 HAR 格式**无视这个开关**（HAR 是分享格式，
-/// `export_har` 的承诺就是「发出去也不会泄漏 Cookie / Bearer / 凭据字段」，
-/// 加一个「不脱敏」的开关等于把那个承诺做成可选项）。JSONL / CSV / URL 清单
-/// 是数据格式，留档时可以关掉，关掉导出的就是明文凭据 —— 这是用户自己的选择。
+/// 脱敏的默认值是「开」。**HAR 现在也听这个开关**：关掉导出的是明文凭据
+/// （Cookie / Bearer / 密钥类参数都在），界面上有二次确认，只该用于对内留档。
+/// 注意：采集期 `redact_sensitive` 遮掉的值无论这里怎么选都回不来 —— 原文
+/// 从未进过缓冲区。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExportOptions {
     /// 带上请求体 / 响应体。关掉就只剩元数据，文件小一两个数量级。
     #[serde(default = "export_default_true")]
     pub bodies: bool,
-    /// 导出前脱敏（HAR 恒为 true，见上）。
+    /// 导出前脱敏。
     #[serde(default = "export_default_true")]
     pub redact: bool,
     /// `urls` 格式去重。
@@ -4758,7 +4997,7 @@ pub fn export_to_file(
                     if !keep(rec) {
                         continue;
                     }
-                    let mut entry = record_to_har_entry(rec);
+                    let mut entry = record_to_har_entry(rec, options.redact);
                     if !options.bodies {
                         // 只摘正文，保留 size / mimeType 这些元数据 —— 全删掉
                         // 这份 HAR 就没法用来对账了。
@@ -4863,6 +5102,11 @@ fn validate_export(
     if !matches!(format, "har" | "jsonl" | "csv" | "urls") {
         return Err(anyhow!("format must be one of har|jsonl|csv|urls, got `{format}`"));
     }
+    validate_scope(scope, query, ids)
+}
+
+/// 范围参数校验（与格式无关）。Cookie 导出复用同一套口径。
+fn validate_scope(scope: &str, query: Option<&PacketQuery>, ids: Option<&[String]>) -> Result<()> {
     if !matches!(scope, "all" | "filtered" | "selected") {
         return Err(anyhow!("scope must be one of all|filtered|selected, got `{scope}`"));
     }
@@ -4873,6 +5117,42 @@ fn validate_export(
         return Err(anyhow!("scope=selected 需要带 ids"));
     }
     Ok(())
+}
+
+/// 按导出口径收集「这批记录涉及的域名」（小写、去重、字典序）。
+///
+/// 给 Cookie 导出用：抓包记录本身不含 Cookie 库，能提供的只有「用户正在看
+/// 哪几个站点」，真正的 Cookie 值要从该环境的 Cookies 库里取。父域不在这里
+/// 展开 —— 匹配时用后缀规则，`a.b.example.com` 自动命中 `.example.com`。
+pub fn scope_hosts(
+    profile_id: &str,
+    scope: &str,
+    query: Option<&PacketQuery>,
+    ids: Option<&[String]>,
+) -> Result<Vec<String>> {
+    validate_scope(scope, query, ids)?;
+    let id_set = export_id_set(ids);
+    let mut hosts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let cap = st
+        .captures
+        .get(profile_id)
+        .ok_or_else(|| anyhow!("no capture state for {profile_id}"))?;
+    for rec in cap.store.iter() {
+        if !export_keep(scope, query, id_set.as_ref(), rec) {
+            continue;
+        }
+        if let Some(h) = url::Url::parse(&rec.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+        {
+            let h = h.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !h.is_empty() {
+                hosts.insert(h);
+            }
+        }
+    }
+    Ok(hosts.into_iter().collect())
 }
 
 fn export_id_set(ids: Option<&[String]>) -> Option<HashSet<&str>> {
@@ -5022,13 +5302,13 @@ fn keep_bodies(lite: &mut PacketRecord, r: &PacketRecord) {
 /// 那样把 `text` / `encoding` 摘掉。正文太大时骨架照常组装、序列化一次，正文
 /// 长度参与的三个数字字段（`content.size` / 两个 `bodySize`）按真实长度回填，
 /// 正文本身按原长度补（近似）。
-fn har_entry_len(r: &PacketRecord, bodies: bool) -> u64 {
+fn har_entry_len(r: &PacketRecord, bodies: bool, redact: bool) -> u64 {
     let (_, exact) = body_budget(r);
     let mut lite = lite_clone(r);
     if exact {
         keep_bodies(&mut lite, r);
     }
-    let mut entry = record_to_har_entry(&lite);
+    let mut entry = record_to_har_entry(&lite, redact);
     let body_len = r
         .body_text
         .as_ref()
@@ -5171,7 +5451,7 @@ fn estimate_bytes(
                 }
             }
             bytes += match format {
-                "har" => har_entry_len(rec, options.bodies),
+                "har" => har_entry_len(rec, options.bodies, options.redact),
                 "jsonl" => jsonl_len(rec, options.redact, options.bodies),
                 "csv" => csv_row(rec, options.redact).len() as u64 + 1,
                 _ => {

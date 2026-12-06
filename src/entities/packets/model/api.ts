@@ -411,7 +411,13 @@ export type PacketExportScope = "all" | "filtered" | "selected";
 export type PacketExportOptions = {
   /** 带请求体 / 响应体（关掉只剩元数据，文件小一两个数量级） */
   bodies?: boolean;
-  /** 导出前脱敏（默认开；HAR 恒脱敏，这个开关对它无效） */
+  /**
+   * 导出前脱敏（默认开）。
+   *
+   * 关掉导出的就是明文凭据 —— Cookie / Bearer / 密钥类参数都在里面，只该用于
+   * 对内留档。注意：采集期「敏感头脱敏」遮掉的值无论这里怎么选都回不来，
+   * 原文从未进过缓冲区。
+   */
   redact?: boolean;
   /** `urls` 格式去重 */
   dedupe?: boolean;
@@ -477,6 +483,48 @@ export const packetExportEstimate = (
     bodies: options.bodies ?? true,
     redact: options.redact ?? true,
     dedupe: options.dedupe ?? false,
+  });
+
+/** Cookie 出口格式：JSON jar / Netscape cookies.txt / 按域名的 Cookie 头。 */
+export type PacketCookieFormat = "json" | "netscape" | "header";
+
+export type PacketCookieExportResult = {
+  ok: boolean;
+  path: string;
+  format: PacketCookieFormat;
+  scope: PacketExportScope;
+  /** 实际写出的 Cookie 条数。 */
+  exported: number;
+  bytes: number;
+  /** 这批 Cookie 覆盖的域名数。 */
+  domains: number;
+  /** 抓到的站点里真正有 Cookie 的那些（给界面做「命中 3 / 7」提示）。 */
+  hosts: string[];
+  hosts_total: number;
+};
+
+/**
+ * 按抓包范围导出 Cookie。
+ *
+ * 值的来源是**该环境的 Cookies 库**（解密后的全量快照），不是抓包记录里的
+ * `Cookie` 头 —— 后者在采集期可能已被遮成 `********`，而且只有那一次请求发出去
+ * 的那几个。抓包记录在这里只负责回答「要导哪些域名」。
+ */
+export const packetExportCookies = (
+  profileId: string,
+  path: string,
+  format: PacketCookieFormat,
+  scope: PacketExportScope,
+  query?: PacketQuery,
+  ids?: string[],
+) =>
+  invoke<PacketCookieExportResult>("packet_export_cookies", {
+    profileId,
+    path,
+    format,
+    scope,
+    query: query ?? null,
+    ids: ids ?? null,
   });
 
 /** AI protocol analysis of one or more captured packets. Requires the

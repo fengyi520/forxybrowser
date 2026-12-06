@@ -167,3 +167,115 @@ fn export_estimate_equals_written_file() {
     let _ = std::fs::remove_file(path);
     packet_capture::clear(&profile);
 }
+
+/// 一条带 Cookie / Set-Cookie / 敏感查询参数 / 普通查询参数的记录。
+fn sample_with_cookies() -> Value {
+    let entries = vec![entry(
+        "GET",
+        "https://api.example.com/v1/data?keyword=手机&access_key=AKIA-1234",
+        json!([
+            { "name": "Accept", "value": "application/json" },
+            { "name": "Cookie", "value": "sid=0123456789; theme=dark" }
+        ]),
+        None,
+        response(200, "application/json", Some("{\"ok\":true}"), 11),
+    )];
+    json!({ "log": { "version": "1.2", "creator": { "name": "t", "version": "0" }, "entries": entries } })
+}
+
+fn entry_field<'a>(doc: &'a Value, pointer: &str) -> &'a Value {
+    doc.pointer(pointer).unwrap_or(&Value::Null)
+}
+
+fn named<'a>(arr: &'a Value, name: &str) -> &'a Value {
+    arr.as_array()
+        .and_then(|a| a.iter().find(|x| x["name"] == json!(name)))
+        .unwrap_or(&Value::Null)
+}
+
+/// HAR 的 `cookies` 数组必须真的写出来（以前恒为 `[]`），并且听「脱敏」开关：
+/// 关掉之后 Cookie 头 / cookies 数组 / 查询参数都是明文。
+#[test]
+fn har_writes_cookie_arrays_and_honours_redact() {
+    let profile = format!("export-ck-{}", uuid::Uuid::new_v4().simple());
+    let imported = packet_capture::import_har(&profile, &sample_with_cookies()).expect("import");
+    assert_eq!(imported["imported"], json!(1));
+
+    let path = std::env::temp_dir().join(format!("forxy-ck-{}.har", uuid::Uuid::new_v4().simple()));
+    let path = path.to_str().expect("utf-8 temp path").to_string();
+
+    // ---- 1) 脱敏：结构齐全，值是掩码，明文一个字节都不许留 ----
+    let opts = ExportOptions { bodies: true, redact: true, dedupe: false };
+    packet_capture::export_to_file(&profile, &path, "har", "all", None, None, &opts).expect("export");
+    let text = std::fs::read_to_string(&path).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("parse har");
+    let e = entry_field(&doc, "/log/entries/0");
+
+    let req_cookies = entry_field(e, "/request/cookies");
+    assert_eq!(named(req_cookies, "sid")["value"], json!("********"));
+    assert_eq!(named(req_cookies, "theme")["value"], json!("********"));
+    let resp_cookies = entry_field(e, "/response/cookies");
+    assert_eq!(named(resp_cookies, "sid")["value"], json!("********"));
+    assert_eq!(named(resp_cookies, "sid")["path"], json!("/"));
+    // Cookie 头本身也照旧遮着。
+    assert_eq!(named(entry_field(e, "/request/headers"), "Cookie")["value"], json!("********"));
+
+    for secret in ["0123456789", "abcdefghij", "AKIA-1234"] {
+        assert!(!text.contains(secret), "脱敏导出里不该出现明文 {secret}");
+    }
+    // 误伤检查：`keyword` 不是密钥参数，值必须原样留着。
+    assert_eq!(named(entry_field(e, "/request/queryString"), "keyword")["value"], json!("手机"));
+    assert_eq!(named(entry_field(e, "/request/queryString"), "access_key")["value"], json!("********"));
+
+    // ---- 2) 关掉脱敏：同一份记录导出明文 ----
+    let plain = ExportOptions { bodies: true, redact: false, dedupe: false };
+    packet_capture::export_to_file(&profile, &path, "har", "all", None, None, &plain).expect("export");
+    let text = std::fs::read_to_string(&path).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("parse har");
+    let e = entry_field(&doc, "/log/entries/0");
+
+    assert_eq!(named(entry_field(e, "/request/headers"), "Cookie")["value"], json!("sid=0123456789; theme=dark"));
+    assert_eq!(named(entry_field(e, "/request/cookies"), "sid")["value"], json!("0123456789"));
+    assert_eq!(named(entry_field(e, "/response/cookies"), "sid")["value"], json!("abcdefghij"));
+    assert_eq!(named(entry_field(e, "/request/queryString"), "access_key")["value"], json!("AKIA-1234"));
+    assert!(text.contains("AKIA-1234"), "关掉脱敏后查询参数应当是明文");
+
+    let _ = std::fs::remove_file(&path);
+    packet_capture::clear(&profile);
+}
+
+/// 采集期遮掉的记录：cookies 数组不能假装「没有 Cookie」，要留一条明确的占位。
+#[test]
+fn har_marks_cookies_masked_at_capture() {
+    let profile = format!("export-ckm-{}", uuid::Uuid::new_v4().simple());
+    let entries = vec![entry(
+        "GET",
+        "https://api.example.com/v1/data",
+        json!([
+            { "name": "Cookie", "value": "********" },
+        ]),
+        None,
+        response(200, "application/json", Some("{}"), 2),
+    )];
+    let har = json!({ "log": { "version": "1.2", "creator": { "name": "t", "version": "0" }, "entries": entries } });
+    packet_capture::import_har(&profile, &har).expect("import");
+
+    let path = std::env::temp_dir().join(format!("forxy-ckm-{}.har", uuid::Uuid::new_v4().simple()));
+    let path = path.to_str().expect("utf-8 temp path").to_string();
+    // 即使关掉脱敏也回不来 —— 原文从未进过缓冲区。
+    let opts = ExportOptions { bodies: true, redact: false, dedupe: false };
+    packet_capture::export_to_file(&profile, &path, "har", "all", None, None, &opts).expect("export");
+    let text = std::fs::read_to_string(&path).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("parse har");
+    // named() 在数组上找不到就返回 Null，这里直接看数组本身。
+    let arr = doc
+        .pointer("/log/entries/0/request/cookies")
+        .and_then(|v| v.as_array())
+        .expect("cookies 数组必须存在");
+    assert_eq!(arr.len(), 1, "被遮的记录应当留一条占位而不是空数组");
+    assert_eq!(arr[0]["name"], json!("********"));
+    assert!(arr[0].get("_comment").is_some(), "占位要说明为什么是掩码");
+
+    let _ = std::fs::remove_file(&path);
+    packet_capture::clear(&profile);
+}

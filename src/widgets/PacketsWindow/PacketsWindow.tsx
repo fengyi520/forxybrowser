@@ -1354,6 +1354,19 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
               disabled={busy}
               onChange={(v) => void patch({ redact_sensitive: v })}
             />
+            {(cfg?.redact_sensitive ?? true) ? (
+              <p className="m-0 text-[10.5px] leading-relaxed text-text-soft-400">
+                Cookie / Set-Cookie / Authorization 等 9 个头在<b>入库前</b>就被遮成 ******** ——
+                导出时再关「脱敏」也拿不回来。要导明文 Cookie，可以关掉这个开关重抓一遍，
+                或者用导出页的「导出这批域名的 Cookie」（走环境 Cookie 库，不受这个开关影响）。
+              </p>
+            ) : (
+              <p className="m-0 rounded-lg bg-warning-weak px-2.5 py-2 text-[10.5px] leading-relaxed text-text-sub-600">
+                已关闭：之后新抓的请求会把 Cookie / Authorization 原样存进内存和落盘 JSONL。
+                <b className="text-text-strong-950">已经遮成 ******** 的记录无法恢复</b>
+                ，要明文只能重新抓一遍。这个开关不落盘，重启应用后恢复默认（开）。
+              </p>
+            )}
             <Switch label="自动刷新" checked={autoRefresh} onChange={setAutoRefresh} />
             <div className="flex items-center gap-1.5 border-t border-stroke-soft-200 pt-3">
               <Button

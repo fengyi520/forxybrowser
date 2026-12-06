@@ -6,8 +6,10 @@ import { CloseIcon, DownloadIcon, FolderIcon } from "../../shared/icons";
 import { toast } from "../../shared/lib/toast";
 import {
   packetExport,
+  packetExportCookies,
   packetExportEstimate,
   type PacketAggregateTotals,
+  type PacketCookieFormat,
   type PacketExportEstimate,
   type PacketExportFormat,
   type PacketExportScope,
@@ -31,10 +33,9 @@ const FORMATS: {
     id: "har",
     label: "HAR 1.2",
     ext: "har",
-    hint: "通用交换格式。Chrome DevTools / Charles / Postman 都能直接打开。",
+    hint: "通用交换格式。Chrome DevTools / Charles / Postman 都能直接打开；Cookie 同时写进 cookies 数组和 Cookie 头。",
     usesBodies: true,
-  },
-  {
+  },  {
     id: "jsonl",
     label: "JSONL",
     ext: "jsonl",
@@ -57,8 +58,7 @@ const FORMATS: {
   },
 ];
 
-const SCOPES: { id: PacketExportScope; label: string; hint: string }[] = [
-  { id: "all", label: "全部已捕获", hint: "当前缓冲区里的全部记录，不受列表筛选影响" },
+const SCOPES: { id: PacketExportScope; label: string; hint: string }[] = [  { id: "all", label: "全部已捕获", hint: "当前缓冲区里的全部记录，不受列表筛选影响" },
   {
     id: "filtered",
     label: "当前筛选",
@@ -68,6 +68,38 @@ const SCOPES: { id: PacketExportScope; label: string; hint: string }[] = [
 ];
 
 const RECENT_KEY = "forxy.packet-export.recent";
+
+/// Cookie 出口。跟上面四种「抓包记录格式」不是一回事：这些文件的值来自环境
+/// 的 Cookies 库，抓包只决定范围。
+const COOKIE_FORMATS: { id: PacketCookieFormat; label: string; ext: string; hint: string }[] = [
+  {
+    id: "json",
+    label: "JSON jar",
+    ext: "json",
+    hint: "EditThisCookie / 指纹浏览器通用的 JSON cookie jar，可直接导入别的环境。",
+  },
+  {
+    id: "netscape",
+    label: "Netscape",
+    ext: "txt",
+    hint: "curl -b cookies.txt / requests / wget 都能直接吃。",
+  },
+  {
+    id: "header",
+    label: "Cookie 头",
+    ext: "txt",
+    hint: "按域名分组的 `Cookie: a=1; b=2`，贴进 Postman 或脚本。",
+  },
+];
+
+/// `20261207-153000`（本地时区无关，纯 UTC 时间戳，只用来避免重名）。
+function stamp(): string {
+  return new Date()
+    .toISOString()
+    .replace(/[-:T]/g, "")
+    .replace(/\.\d{3}/, "")
+    .replace("Z", "");
+}
 
 type Recent = { path: string; format: string; exported: number; bytes: number; at: number };
 
@@ -107,6 +139,11 @@ export function PacketExportScreen({
   const [bodies, setBodies] = useState(true);
   const [redact, setRedact] = useState(true);
   const [dedupe, setDedupe] = useState(false);
+  /// 明文 HAR 的二次确认：关掉脱敏 + 选 HAR = 一份可以直接用的登录态文件，
+  /// 点一次就写盘太容易误发。确认过才允许导出，换格式 / 重新勾脱敏都作废。
+  const [plaintextAck, setPlaintextAck] = useState(false);
+  const [cookieFmt, setCookieFmt] = useState<PacketCookieFormat>("json");
+  const [cookieBusy, setCookieBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [recent, setRecent] = useState<Recent[]>([]);
@@ -184,17 +221,18 @@ export function PacketExportScreen({
   const bodyShare =
     live && bodies && fmt.usesBodies && live.bytes > 0 ? 1 - live.bytes_no_bodies / live.bytes : null;
 
+  const needsAck = format === "har" && !redact && !plaintextAck;
+
   const run = async () => {
+    if (needsAck) {
+      setErr("明文 HAR 会带出可直接复用的登录态 —— 先确认风险再导出");
+      return;
+    }
     setBusy(true);
     setErr("");
     try {
-      const stamp = new Date()
-        .toISOString()
-        .replace(/[-:T]/g, "")
-        .replace(/\.\d{3}/, "")
-        .replace("Z", "");
       const path = await saveDialog({
-        defaultPath: `packets-${profileId}-${stamp}.${fmt.ext}`,
+        defaultPath: `packets-${profileId}-${stamp()}.${fmt.ext}`,
         filters: [{ name: fmt.label, extensions: [fmt.ext] }],
       });
       if (typeof path !== "string") return; // 用户取消
@@ -232,6 +270,45 @@ export function PacketExportScreen({
       toast.err(`导出失败: ${String(e)}`);
     } finally {
       setBusy(false);
+    }
+  };
+
+  /// 按抓包范围导出 Cookie。
+  ///
+  /// 值的来源是**该环境的 Cookies 库**（解密后的全量快照），抓包记录在这里只
+  /// 负责回答「要哪些域名」：记录里的 `Cookie` 头可能已在采集期被遮成
+  /// `********`，而且只有那一次请求发出去的那几个。想拿到能直接复用的登录态，
+  /// 只有这条路。
+  const runCookies = async () => {
+    setCookieBusy(true);
+    setErr("");
+    try {
+      const ext = cookieFmt === "json" ? "json" : "txt";
+      const path = await saveDialog({
+        defaultPath: `cookies-${profileId}-${stamp()}.${ext}`,
+        filters: [{ name: cookieFmt === "json" ? "JSON cookie jar" : "Cookie 文本", extensions: [ext] }],
+      });
+      if (typeof path !== "string") return;
+      const r = await packetExportCookies(
+        profileId,
+        path,
+        cookieFmt,
+        scope,
+        scope === "filtered" ? query : undefined,
+        scope === "selected" ? selectedIds : undefined,
+      );
+      toast.ok(
+        `已导出 ${r.exported} 个 Cookie（${r.domains} 个域名，命中 ${r.hosts.length}/${r.hosts_total} 个站点）`,
+      );
+      const dir = r.path.replace(/[/\\][^/\\]*$/, "");
+      try {
+        await openPath(dir);
+      } catch {}
+    } catch (e) {
+      setErr(String(e));
+      toast.err(`导出 Cookie 失败: ${String(e)}`);
+    } finally {
+      setCookieBusy(false);
     }
   };
 
@@ -356,18 +433,18 @@ export function PacketExportScreen({
               <input
                 type="checkbox"
                 checked={redact}
-                disabled={format === "har"}
-                onChange={(e) => setRedact(e.target.checked)}
+                onChange={(e) => {
+                  setRedact(e.target.checked);
+                  setPlaintextAck(false);
+                }}
                 className="mt-0.5 size-3.5 accent-[var(--color-primary-base)]"
               />
               <span>
                 <span className="text-label-xs text-text-strong-950">脱敏</span>
                 <span className="mt-0.5 block text-[10.5px] leading-relaxed text-text-soft-400">
-                  {format === "har"
-                    ? "HAR 是分享格式，恒脱敏（Cookie / Bearer / 密钥类参数都会被遮掉），这个开关对它无效。"
-                    : redact
-                      ? "敏感头、密钥类查询参数、JSON 里的凭据字段都会被遮掉。"
-                      : "关掉导出的是明文凭据 —— 只在对内留档时这么做。"}
+                  {redact
+                    ? "敏感头、密钥类查询参数、JSON 里的凭据字段都会被遮成 ********。"
+                    : "关掉导出的是明文凭据（Cookie / Bearer / 密钥参数都在文件里）—— 只在对内留档时这么做。"}
                 </span>
               </span>
             </label>
@@ -388,6 +465,45 @@ export function PacketExportScreen({
                 </span>
               </label>
             )}
+          </div>
+
+          {/* ---- Cookie 导出：值来自环境的 Cookies 库，抓包只决定范围 ---- */}
+          <div className="flex flex-col gap-2 border-t border-stroke-soft-200 pt-3">
+            <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">Cookie</div>
+            <p className="m-0 text-[10.5px] leading-relaxed text-text-soft-400">
+              抓包记录里没有 Cookie 库，只有「抓到了哪些站点」。这里按上面的<b className="text-text-sub-600">范围</b>
+              收集域名，再从该环境的 Cookies 库导出完整明文（domain / path / expires / httpOnly /
+              sameSite 都在）—— 采集期的「敏感头脱敏」不影响这条路径。
+            </p>
+            <div className="flex items-center gap-1.5">
+              {COOKIE_FORMATS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setCookieFmt(f.id)}
+                  className={`cursor-pointer rounded-lg border-0 px-2 py-1 text-[10.5px] ring-1 ring-inset transition-colors ${
+                    cookieFmt === f.id
+                      ? "bg-primary-alpha-10 text-text-strong-950 ring-primary-alpha-24"
+                      : "bg-bg-white-0 text-text-sub-600 ring-stroke-soft-200 hover:bg-bg-weak-50"
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <p className="m-0 text-[10px] leading-relaxed text-text-soft-400">
+              {COOKIE_FORMATS.find((f) => f.id === cookieFmt)?.hint}
+            </p>
+            <Button
+              variant="neutral"
+              mode="stroke"
+              size="small"
+              leftIcon={<DownloadIcon className="size-3.5" />}
+              isLoading={cookieBusy}
+              onClick={() => void runCookies()}
+            >
+              导出这批域名的 Cookie…
+            </Button>
           </div>
         </section>
 
@@ -418,13 +534,32 @@ export function PacketExportScreen({
               )}
             </div>
 
+            {needsAck && (
+              <Alert status="warning" title="明文 HAR = 一份能直接用的登录态">
+                <div className="flex flex-col gap-2">
+                  <span>
+                    关掉「脱敏」后，Cookie / Authorization / 密钥类参数会以明文写进这份
+                    .har。拿到文件的人可以直接复用这个环境的登录态 —— 别外发、别进仓库。
+                  </span>
+                  <Button
+                    variant="error"
+                    mode="stroke"
+                    size="small"
+                    onClick={() => setPlaintextAck(true)}
+                  >
+                    我了解风险，继续导出
+                  </Button>
+                </div>
+              </Alert>
+            )}
+
             <Button
               variant="primary"
               mode="filled"
               size="small"
               leftIcon={<DownloadIcon className="size-4" />}
               isLoading={busy}
-              disabled={estimate.count === 0 && scope !== "filtered"}
+              disabled={(estimate.count === 0 && scope !== "filtered") || needsAck}
               onClick={() => void run()}
             >
               选择位置并导出
