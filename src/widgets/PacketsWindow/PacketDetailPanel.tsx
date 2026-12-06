@@ -4,7 +4,7 @@ import { ChevronDownIcon, CopyIcon, DownloadIcon } from "../../shared/icons";
 import { toast } from "../../shared/lib/toast";
 import type { PacketRecord } from "../../entities/packets";
 import { packetDecode, type PacketDecodeResult } from "../../entities/packets";
-import { fmtBytes, fmtMs, fmtTime, headersText, methodColor, prettyBody, statusColor, typeColor } from "./format";
+import { fmtBytes, fmtMs, fmtTime, headersText, methodColor, prettyBody, statusColor, typeColor, errorKindLabel, errorKindHint } from "./format";
 import { PacketFramesPanel } from "./PacketFramesPanel";
 
 export type DetailTab = "overview" | "request" | "response" | "timing" | "frames" | "ai";
@@ -432,6 +432,16 @@ function ResponseBody({ profileId, record }: { profileId: string; record: Packet
             二进制响应体，存的是 base64（{fmtBytes(b64.length)}）。切「结构化」看能否解出格式。
           </p>
         </>
+      ) : record.pending ? (
+        <p className="m-0 rounded-lg bg-bg-weak-50 p-2.5 text-paragraph-xs text-text-soft-400">
+          请求还在进行中，响应体要等它结束才能取到（这条记录结束后会自动刷新）。
+        </p>
+      ) : record.body_missing ? (
+        <p className="m-0 rounded-lg bg-bg-weak-50 p-2.5 text-paragraph-xs text-text-soft-400">
+          响应体没取到（{record.body_missing}）。
+          <br />
+          常见原因：响应已被浏览器从缓冲里淘汰、流式 / 推流响应没有完整正文、正文超出抓取上限。这不是请求失败 —— 状态码和耗时都正常。
+        </p>
       ) : (
         <p className="m-0 rounded-lg bg-bg-weak-50 p-2.5 text-paragraph-xs text-text-soft-400">
           未抓取响应体（body 开关关闭，或该请求无响应体）。
@@ -537,6 +547,27 @@ export function PacketDetailPanel({
         </button>
       </div>
 
+      <div className="flex shrink-0 flex-col gap-2 border-b border-stroke-soft-200 p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="primary"
+            mode="filled"
+            size="small"
+            leftIcon={<DownloadIcon className="size-4" />}
+            isLoading={savingTemplate}
+            onClick={onSaveTemplate}
+          >
+            存为协议模板
+          </Button>
+          <Button variant="neutral" mode="stroke" size="small" onClick={onCompose}>
+            重发 / 改写
+          </Button>
+        </div>
+        <p className="m-0 text-[10.5px] leading-relaxed text-text-soft-400">
+          存模板会自动剥离 Cookie 头；重放时带该环境登录态。
+        </p>
+      </div>
+
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
         {tab === "overview" && (
           <div className="flex flex-col gap-3">
@@ -567,8 +598,13 @@ export function PacketDetailPanel({
                 </span>
               )}
               {record.error && (
-                <span className="rounded-[4px] bg-error-alpha-10 px-1.5 py-px text-[10.5px] font-medium text-error-base ring-1 ring-inset ring-error-alpha-24">
-                  {record.error}
+                <span
+                  title={`${record.error}${
+                    record.error_kind ? ` · ${errorKindHint(record.error_kind)}` : ""
+                  }`}
+                  className="rounded-[4px] bg-error-alpha-10 px-1.5 py-px text-[10.5px] font-medium text-error-base ring-1 ring-inset ring-error-alpha-24"
+                >
+                  {record.error_kind ? errorKindLabel(record.error_kind) : record.error}
                 </span>
               )}
             </div>
@@ -596,23 +632,26 @@ export function PacketDetailPanel({
               )}
             </div>
 
+            {/* 失败原因单独成行：徽章只有分类名，原始 net::ERR_* 得能直接看到，
+                否则「拦截」和「DNS」在界面上还是同一个红块。 */}
+            {record.error && (
+              <div className="rounded-8 bg-error-alpha-10/60 p-2.5 ring-1 ring-inset ring-error-alpha-24">
+                <div className="mb-1 flex items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-error-base">
+                    {record.error_kind ? errorKindLabel(record.error_kind) : "加载失败"}
+                  </span>
+                  {record.error_kind && (
+                    <span className="text-[10.5px] text-text-soft-400">· {errorKindHint(record.error_kind)}</span>
+                  )}
+                </div>
+                <code className="mono block break-all text-[10.5px] text-text-sub-600">{record.error}</code>
+              </div>
+            )}
+
             {record.initiator && <InitiatorBlock initiator={record.initiator} />}
             <CookieBlock record={record} />
 
             <div className="flex items-center gap-2">
-              <Button
-                variant="primary"
-                mode="filled"
-                size="small"
-                leftIcon={<DownloadIcon className="size-4" />}
-                isLoading={savingTemplate}
-                onClick={onSaveTemplate}
-              >
-                存为协议模板
-              </Button>
-              <Button variant="neutral" mode="stroke" size="small" onClick={onCompose}>
-                重发 / 改写
-              </Button>
               {onCompare && (
                 <Button
                   variant="neutral"
@@ -629,18 +668,15 @@ export function PacketDetailPanel({
                 </Button>
               )}
             </div>
-            <p className="m-0 text-[10.5px] leading-relaxed text-text-soft-400">
-              存模板会自动剥离 Cookie 头；重放时带该环境登录态。
-            </p>
           </div>
         )}
 
         {tab === "request" && (
           <div className="flex flex-col gap-3">
             <Block
-              label="Post data"
-              text={record.post_data ? prettyBody(record.post_data, null) : ""}
-              empty="该请求没有请求体。"
+              label="请求载荷 Payload"
+              text={record.post_data ?? ""}
+              empty={record.post_data == null ? "未记录请求载荷，无法据此判断原始请求是否有请求体。" : "已记录请求载荷：0 个字符。"}
             />
             <Block label="Request headers" text={headersText(record.request_headers)} empty="没有请求头。" />
           </div>

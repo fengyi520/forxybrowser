@@ -157,6 +157,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 import { EmailPage } from "./email";
 import { ProxySourcesPage } from "./proxy-sources";
 import { WorkflowsPage } from "./workflows";
+import { useLang } from "../shared/i18n/store";
 
 /// A rendered page that hangs in an update loop makes React throw; letting the
 /// assertion fail with that error is the point of these tests.
@@ -172,6 +173,8 @@ describe("new pages mount", () => {
     // Each page keeps its state in a module-level zustand store; reset the
     // registries between tests so a page cannot pass on another's leftovers.
     vi.clearAllMocks();
+    // The markers below are English source strings; the UI is Chinese by default.
+    useLang.setState({ lang: "en" });
   });
 
   afterEach(() => {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Input, DialogModal } from "@proxyshard/shardx-ui-kit";
+import { queryToSearch } from "./search";
 import {
   packetViewsList,
   packetViewsSave,
@@ -142,14 +143,5 @@ export function SavedViewsBar({
 
 /** 把查询条件渲染成一行可读文本（标题提示 + 保存确认都用它）。 */
 export function describe(q: PacketQuery): string {
-  const parts: string[] = [];
-  if (q.q) parts.push(q.q);
-  if (q.status) parts.push(`status:${q.status}`);
-  if (q.domain) parts.push(`domain:${q.domain}`);
-  if (q.method) parts.push(`method:${q.method}`);
-  if (q.mime) parts.push(`mime:${q.mime}`);
-  if (q.type) parts.push(`type:${q.type}`);
-  if (q.min_size != null) parts.push(`larger-than:${q.min_size}`);
-  if (q.slower_than != null) parts.push(`slower-than:${q.slower_than}`);
-  return parts.length ? parts.join(" ") : "（无条件）";
+  return queryToSearch(q) || "（无条件）";
 }

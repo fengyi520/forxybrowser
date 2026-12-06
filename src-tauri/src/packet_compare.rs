@@ -145,8 +145,20 @@ pub fn snapshot_from_archive(name: &str, doc: &Value) -> Snapshot {
             if url.is_empty() {
                 continue;
             }
-            // 重定向中间跳不算独立接口（它只是链路的一环）。
-            if r.get("redirect_of").map(|v| !v.is_null()).unwrap_or(false) {
+            // 重定向中间跳不算独立接口（它只是链路的一环）。hop 记录的 id 带
+            // `#r{n}` 后缀。以前按 `redirect_of` 判 —— 但它是设给「被重定向之后的
+            // 那一跳」的：被排除的是最终那条 200，第一跳 3xx 反倒被当成了接口。
+            let is_hop = r
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|id| id.rsplit_once("#r"))
+                .map(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(false);
+            if is_hop {
+                continue;
+            }
+            // 还没结束的「进行中」记录不算一次完整请求。
+            if r.get("pending").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
             }
             let (key, display) = identity(method, url);
@@ -167,7 +179,7 @@ pub fn snapshot_from_archive(name: &str, doc: &Value) -> Snapshot {
                 status: r.get("status").and_then(|v| v.as_u64()).map(|s| s as u16),
                 duration_ms: r.get("duration_ms").and_then(|v| v.as_i64()),
                 body_bytes,
-                hits: 0,
+                hits: 1,
             };
             // 同一身份出现多次时合并（保留最慢的那次 —— 对比性能时最慢的才是瓶颈）
             match entries.iter_mut().find(|e| e.key == key) {

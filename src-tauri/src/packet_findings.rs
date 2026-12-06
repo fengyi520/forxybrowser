@@ -279,3 +279,69 @@ pub fn findings_json(findings: &[Finding]) -> Value {
         "findings": findings,
     })
 }
+
+/// 读一个归档里的 records（只读，不碰 profile 的抓包缓冲）。
+///
+/// 不能借用 [`crate::packet_capture::archive_load`]：那个会把归档**灌进**
+/// profile 缓冲、覆盖当前视图，扫异常的接口绝不能有这个副作用。
+fn archive_records(name: &str) -> anyhow::Result<Vec<PacketRecord>> {
+    let path = crate::packet_capture::archive_path(name)?;
+    let body = crate::vault::read_text(&path).or_else(|_| std::fs::read_to_string(&path))?;
+    let doc: Value = serde_json::from_str(&body)
+        .map_err(|e| anyhow::anyhow!("归档 `{name}` 不是合法 JSON：{e}"))?;
+    let records = doc
+        .get("records")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    Ok(serde_json::from_value(records).unwrap_or_default())
+}
+
+/// 扫一次当前抓包缓冲，产出异常发现。
+///
+/// 这是 findings 的**独立入口**（断言之外）：不用建用例、不用写断言，运行
+/// 中随手就能问一句"这轮有哪里不对劲"。给了 `baseline`（另一个归档名）时
+/// 才做相对判断（新域名 / 延迟劣化 / 请求尖峰），否则只报绝对信号。
+pub fn scan(profile_id: &str, limit: usize, baseline: Option<&str>) -> anyhow::Result<Value> {
+    let limit = limit.clamp(1, 20_000);
+    let records = crate::packet_capture::recent_records(profile_id, limit);
+
+    let (findings, used_baseline) = match baseline.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            let base = archive_records(name)?;
+            let (counts, durations) = baseline_maps(&base);
+            let domains = domain_set(&base);
+            let opts = DetectOptions {
+                known_domains: &domains,
+                ..Default::default()
+            };
+            (
+                detect_against_baseline(&records, &counts, &durations, &opts),
+                Some(name.to_string()),
+            )
+        }
+        None => {
+            // 没有基线：域名集合为空意味着「凡是域名都算已知」，否则第一次
+            // 扫就会把所有域名报成"新域名"，噪声盖住真信号。
+            let all_known = domain_set(&records);
+            let opts = DetectOptions {
+                known_domains: &all_known,
+                ..Default::default()
+            };
+            (detect(&records, &opts), None)
+        }
+    };
+
+    let errors = findings.iter().filter(|f| f.severity == "error").count();
+    let mut out = findings_json(&findings);
+    if let Some(o) = out.as_object_mut() {
+        o.insert("scanned".into(), json!(records.len()));
+        o.insert("baseline".into(), json!(used_baseline));
+        o.insert("errors".into(), json!(errors));
+        o.insert("warnings".into(), json!(findings.len() - errors));
+        o.insert(
+            "note".into(),
+            json!("findings 只是雷达，不判成败；断言才是硬门槛"),
+        );
+    }
+    Ok(out)
+}

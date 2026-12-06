@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Select } from "@proxyshard/shardx-ui-kit";
 import {
+  AlertIcon,
   DownloadIcon,
   FolderIcon,
   InfoIcon,
@@ -13,6 +14,7 @@ import {
 import type { PacketAggregateTotals } from "../../entities/packets";
 import type { PacketStreamStatus } from "../../entities/packets/model/stream";
 import { fmtBytes, fmtMs } from "./format";
+import { PacketPopover } from "./PacketPopover";
 
 /// 抓包控制台的两层工具条。旧版把 12 个控件平铺在一行 `flex-wrap` 里：环境、
 /// 搜索、方法、类型、状态、瀑布、刷新、设置、断点、归档、视图、AI —— 既没有
@@ -40,28 +42,6 @@ const METHOD_OPTIONS = ["", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OP
 const TYPE_OPTIONS = ["", "Document", "XHR", "Fetch", "Script", "Stylesheet", "Image", "Media", "WebSocket"].map(
   (t) => ({ label: t === "" ? "全部类型" : t, value: t }),
 );
-
-/// 点击空白关闭的小浮层。抓包面板是个自成一体的窗口，用一个 z 轴上的透明
-/// 遮罩关浮层，比给每个浮层挂 document 监听省事，也不会互相打架。
-function Popover({
-  open,
-  onClose,
-  children,
-}: {
-  open: boolean;
-  onClose: () => void;
-  children: React.ReactNode;
-}) {
-  if (!open) return null;
-  return (
-    <>
-      <div className="fixed inset-0 z-40" onClick={onClose} />
-      <div className="absolute right-0 top-full z-50 mt-1.5 min-w-52 rounded-xl bg-bg-white-0 p-1.5 shadow-lg ring-1 ring-inset ring-stroke-soft-200">
-        {children}
-      </div>
-    </>
-  );
-}
 
 function MenuItem({
   onClick,
@@ -97,24 +77,34 @@ export type CapturePillProps = {
 /// 一级录制开关。红色实心 = 正在录，描边 = 已停 —— 状态栏不再重复这句话。
 export function CapturePill({ enabled, workerAlive, busy, disabled, onToggle }: CapturePillProps) {
   const active = enabled && workerAlive;
-  const pending = enabled && !workerAlive;
-  const label = active ? "录制中" : pending ? "启动中" : "开始抓包";
+  const waiting = enabled && !workerAlive;
+  // 开关开着、采集器却没连上：头几秒是真的在启动，再往后就是环境没启动 / CDP
+  // 没连上。以前一律显示「启动中」—— 用户会一直等一个不会结束的启动。
+  const [stuck, setStuck] = useState(false);
+  useEffect(() => {
+    setStuck(false);
+    if (!waiting) return;
+    const t = window.setTimeout(() => setStuck(true), 5000);
+    return () => window.clearTimeout(t);
+  }, [waiting]);
+  const label = active ? "录制中" : waiting ? (stuck ? "未连接" : "启动中") : "开始抓包";
+  const title = disabled
+    ? "先选一个环境"
+    : active
+      ? "点击停止抓包（已捕获的记录会保留）"
+      : stuck
+        ? "抓包开关开着，但采集器没连上环境：请确认环境已启动。连上后会自动开始采集，不用再点。"
+        : "点击开始抓包（需环境已启动、CDP 已连接）";
   return (
     <button
       type="button"
       disabled={disabled || busy}
       onClick={() => onToggle(!enabled)}
-      title={
-        disabled
-          ? "先选一个环境"
-          : active
-            ? "点击停止抓包（已捕获的记录会保留）"
-            : "点击开始抓包（需环境已启动、CDP 已连接）"
-      }
+      title={title}
       className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 py-1.5 text-label-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
         active
           ? "bg-error-base text-white"
-          : pending
+          : waiting
             ? "bg-warning-alpha-10 text-warning-base ring-1 ring-inset ring-warning-alpha-24"
             : "bg-bg-weak-50 text-text-sub-600 ring-1 ring-inset ring-stroke-soft-200 hover:bg-soft-200"
       }`}
@@ -139,6 +129,7 @@ const HEALTH_ROWS: { key: keyof CaptureHealth; label: string; why: string }[] = 
 /// 旧版把这三个数和业务统计并排，全是红字，反而没人看。
 export function HealthPill({ health }: { health: CaptureHealth }) {
   const [open, setOpen] = useState(false);
+  const healthRef = useRef<HTMLButtonElement>(null);
   const total = health.evicted + health.dropped + health.sinkErrors;
   const bad = total > 0;
 
@@ -146,6 +137,8 @@ export function HealthPill({ health }: { health: CaptureHealth }) {
     <div className="relative shrink-0">
       <button
         type="button"
+        ref={healthRef}
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         title={bad ? "采集侧有告警，点击查看" : "采集侧没有发现问题"}
         className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 px-2.5 py-1 text-[11px] ring-1 ring-inset transition-colors ${
@@ -157,7 +150,7 @@ export function HealthPill({ health }: { health: CaptureHealth }) {
         <span className={`size-1.5 shrink-0 rounded-full ${bad ? "bg-error-base" : "bg-success-base"}`} />
         {bad ? `${total} 项告警` : "健康"}
       </button>
-      <Popover open={open} onClose={() => setOpen(false)}>
+      <PacketPopover open={open} anchorRef={healthRef} onClose={() => setOpen(false)}>
         <div className="px-2.5 pb-1 pt-1.5 text-[10px] uppercase tracking-wide text-text-soft-400">采集侧观测</div>
         {HEALTH_ROWS.map((r) => {
           const n = health[r.key];
@@ -177,7 +170,7 @@ export function HealthPill({ health }: { health: CaptureHealth }) {
             </div>
           );
         })}
-      </Popover>
+      </PacketPopover>
     </div>
   );
 }
@@ -342,6 +335,10 @@ export type FilterBarProps = {
 
   query: string;
   onQuery: (v: string) => void;
+  searching?: boolean;
+  warnings?: string[];
+  onClearFilters: () => void;
+  hasFilters: boolean;
   statusKind: StatusKind;
   onStatusKind: (v: StatusKind) => void;
   methodFilter: string;
@@ -361,6 +358,8 @@ export type FilterBarProps = {
   holdCount: number;
   onBreakpoints: () => void;
   onExport: () => void;
+  /// 扫一遍当前缓冲，报「这轮哪里不对劲」。低频动作 → 收进「更多」。
+  onScanFindings: () => void;
 };
 
 /// 检索条：回答「看哪些、怎么看」。搜索框输入的是服务端查询语法
@@ -369,6 +368,10 @@ export function FilterBar({
   disabled,
   query,
   onQuery,
+  searching = false,
+  warnings = [],
+  onClearFilters,
+  hasFilters,
   statusKind,
   onStatusKind,
   methodFilter,
@@ -384,20 +387,49 @@ export function FilterBar({
   holdCount,
   onBreakpoints,
   onExport,
+  onScanFindings,
 }: FilterBarProps) {
   const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const [searchHelp, setSearchHelp] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest('[role="dialog"]') || target?.tagName === "TEXTAREA") return;
+        event.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-xl bg-bg-white-0 px-3 py-2 ring-1 ring-inset ring-stroke-soft-200">
       <div className="flex min-w-56 flex-1 items-center gap-2 rounded-lg bg-bg-weak-50 px-2.5 ring-1 ring-inset ring-stroke-soft-200">
         <SearchIcon className="size-3.5 shrink-0 text-text-soft-400" />
         <input
+          ref={searchRef}
+          aria-label="搜索抓包记录"
+          aria-describedby="packet-search-help"
+          disabled={disabled}
           value={query}
           onChange={(e) => onQuery(e.target.value)}
-          placeholder="搜索：status:>=400 domain:x body:签名　或直接输入关键字"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") { event.stopPropagation(); onQuery(""); }
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) onRefresh();
+          }}
+          placeholder="搜索 URL、请求头、载荷或响应…（Ctrl+F）"
           className="h-7 w-full min-w-0 border-0 bg-transparent text-label-xs text-text-strong-950 outline-none placeholder:text-text-soft-400"
         />
+        {searching && <span role="status" className="shrink-0 text-[10.5px] text-text-soft-400">搜索中…</span>}
+        {query && <button type="button" aria-label="清空搜索文字" onClick={() => { onQuery(""); searchRef.current?.focus(); }} className="border-0 bg-transparent text-text-soft-400 hover:text-text-strong-950">×</button>}
       </div>
+      <button type="button" aria-expanded={searchHelp} onClick={() => setSearchHelp((value) => !value)} className="border-0 bg-transparent text-[11px] text-primary-base">搜索帮助</button>
+      {hasFilters && <button type="button" onClick={onClearFilters} className="border-0 bg-transparent text-[11px] text-text-sub-600">清空筛选</button>}
 
       <div className="flex shrink-0 items-center gap-1 rounded-lg bg-bg-weak-50 p-0.5">
         {STATUS_CHIPS.map((c) => (
@@ -480,13 +512,15 @@ export function FilterBar({
       <div className="relative shrink-0">
         <button
           type="button"
+          ref={moreRef}
+          aria-expanded={moreOpen}
           onClick={() => setMoreOpen((v) => !v)}
           className="inline-flex cursor-pointer items-center gap-1 rounded-lg border-0 bg-bg-white-0 px-2.5 py-1.5 text-[11px] text-text-sub-600 ring-1 ring-inset ring-stroke-soft-200 transition-colors hover:bg-bg-weak-50"
         >
           <MoreIcon className="size-3.5" />
           更多
         </button>
-        <Popover open={moreOpen} onClose={() => setMoreOpen(false)}>
+        <PacketPopover open={moreOpen} anchorRef={moreRef} onClose={() => setMoreOpen(false)}>
           <MenuItem
             disabled={disabled}
             onClick={() => {
@@ -516,8 +550,27 @@ export function FilterBar({
             <FolderIcon className="size-3.5" />
             导入 / 归档
           </MenuItem>
-        </Popover>
+          <MenuItem
+            disabled={disabled}
+            onClick={() => {
+              setMoreOpen(false);
+              onScanFindings();
+            }}
+          >
+            <AlertIcon className="size-3.5" />
+            扫描异常
+          </MenuItem>
+        </PacketPopover>
       </div>
+      <div id="packet-search-help" className={searchHelp ? "w-full text-[11px] leading-relaxed text-text-soft-400" : "sr-only"}>
+        搜索整个内存缓冲，多个关键字同时满足；body: 搜载荷与响应，request: 仅搜请求载荷，response: 仅搜响应，header: 搜请求/响应头。含空格的字段值用双引号；type:XHR 是资源类型，mime:json 是内容类型。
+        {searchHelp && <div className="mt-1.5 flex flex-wrap gap-1.5">
+          {["status:error", "type:XHR", "mime:json", "slower-than:1s", 'request:"hello world"', "url:*/api/*"].map((example) => (
+            <button key={example} type="button" disabled={disabled} onClick={() => { onQuery(query.trim() ? `${query.trim()} ${example}` : example); searchRef.current?.focus(); }} className="rounded bg-bg-weak-50 px-2 py-0.5 font-mono text-[10.5px] text-primary-base">{example}</button>
+          ))}
+        </div>}
+      </div>
+      {warnings.length > 0 && <div role="status" className="w-full text-[11px] text-warning-base">{warnings.join("；")}。无效条件按普通关键字搜索。</div>}
     </div>
   );
 }
@@ -565,22 +618,29 @@ export function FilterPausedBar({
   hitCount,
   totalCount,
   onResume,
+  onRemove,
+  onRefresh,
 }: {
   chips: { key: string; label: string }[];
   hitCount: number;
   totalCount: number | null;
   onResume: () => void;
+  onRemove: (key: string) => void;
+  onRefresh: () => void;
 }) {
   if (chips.length === 0) return null;
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-xl bg-bg-white-0 px-3 py-1.5 ring-1 ring-inset ring-stroke-soft-200">
       {chips.map((c) => (
-        <span
+        <button
+          type="button"
           key={c.key}
-          className="rounded-[4px] bg-primary-alpha-10 px-1.5 py-px text-[10.5px] text-primary-base ring-1 ring-inset ring-primary-alpha-24"
+          title={`移除条件：${c.label}`}
+          onClick={() => onRemove(c.key)}
+          className="max-w-64 truncate rounded-[4px] border-0 bg-primary-alpha-10 px-1.5 py-px text-[10.5px] text-primary-base ring-1 ring-inset ring-primary-alpha-24"
         >
-          {c.label}
-        </span>
+          {c.label} ×
+        </button>
       ))}
       <span className="inline-flex items-center gap-1 rounded-[6px] bg-warning-alpha-10 px-1.5 py-px text-[10.5px] text-warning-base ring-1 ring-inset ring-warning-alpha-24">
         <PauseIcon className="size-3" />
@@ -591,8 +651,9 @@ export function FilterPausedBar({
         onClick={onResume}
         className="cursor-pointer border-0 bg-transparent p-0 text-[10.5px] text-primary-base underline"
       >
-        恢复实时
+        清空并恢复实时
       </button>
+      <button type="button" onClick={onRefresh} className="border-0 bg-transparent text-[10.5px] text-primary-base underline">刷新筛选结果</button>
       <span className="flex-1" />
       <span className="text-[10.5px] text-text-soft-400">
         本页命中 <b className="tabular-nums text-text-sub-600">{hitCount.toLocaleString()}</b> 条

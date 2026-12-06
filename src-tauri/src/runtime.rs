@@ -22,10 +22,10 @@ const PUB_BASE: &str = "https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev";
 /// (`remote-manifest.json`) only, and the built-in engine specs still work.
 /// Archive downloads themselves always come from the project CDN (PUB_BASE).
 const MANIFEST_URL: &str = "";
-/// Own release repo for the launcher self-update check. Empty until the
-/// project is published under its own org: an empty repo turns the update
-/// check into a no-op (latest: None) instead of querying a repo we do not own.
-const LAUNCHER_RELEASE_REPO: &str = "";
+/// Own release repo for the launcher self-update check, as `owner/repo`.
+/// Queried anonymously through the GitHub Releases API, so the repo must be
+/// public; an empty value keeps the check a no-op (latest: None).
+const LAUNCHER_RELEASE_REPO: &str = "fengyi520/forxybrowser";
 /// Chromium version baked into the current bundle (used for Mac Framework path).
 pub const CHROMIUM_VERSION: &str = "156.0.8078.48";
 
@@ -630,9 +630,9 @@ async fn fetch_manifest() -> RemoteManifest {
         // always reading "up to date". The version number still comes off the
         // extracted engine, so a missing manifest never blocks the upgrade.
         for spec in builtin_engines() {
-            if m.archives.contains_key(&spec.archive_key) {
-                continue;
-            }
+            // Probe even when the cache already has the key: that cached ETag
+            // is the very thing that goes stale. A successful probe replaces
+            // it; a failed one keeps the last-seen value for offline runs.
             if let Some(etag) = probe_cdn_etag(&spec.archive_key).await {
                 m.archives.insert(spec.archive_key, etag);
             }
@@ -1779,8 +1779,8 @@ fn is_newer(latest: &str, current: &str) -> bool {
 pub async fn launcher_update_check(app: tauri::AppHandle) -> Result<LauncherVersionInfo, String> {
     let current = app.package_info().version.to_string();
 
-    // No release repo configured yet: there is no public update channel to
-    // query, so report "no update" instead of hitting a repo we do not own.
+    // No release repo configured: there is no update channel to query, so
+    // report "no update" instead of guessing a repo.
     if LAUNCHER_RELEASE_REPO.is_empty() {
         return Ok(LauncherVersionInfo {
             current,

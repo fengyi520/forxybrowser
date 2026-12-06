@@ -319,7 +319,7 @@ export function MailboxEditor({ initial, onClose }: { initial: Mailbox; onClose:
             label={t("Verification-code pattern")}
             value={form.code_pattern}
             onChange={(v) => patch({ code_pattern: v })}
-            placeholder={t("optional regex, e.g. code=(\d+)")}
+            placeholder={t("optional regex, e.g. code=(\\d+)")}
             mono
           />
           <Field

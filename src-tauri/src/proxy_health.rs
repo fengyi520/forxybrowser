@@ -75,7 +75,8 @@ pub struct HealthConfig {
     pub enabled: bool,
     /// Seconds between sweeps.
     pub interval_secs: u64,
-    /// Per-probe ceiling; a slower exit is treated as failed.
+    /// Per-probe ceiling; a slower exit is treated as failed. Clamped up to
+    /// [`MIN_PROBE_SECS`] on read — residential exits need 8–24 s just to dial.
     pub timeout_secs: u64,
     /// Consecutive failures before a node is parked.
     pub isolate_after: u32,
@@ -156,7 +157,13 @@ fn lock() -> &'static Mutex<()> {
 }
 
 pub fn config() -> HealthConfig {
-    load().map(|s| s.config).unwrap_or_default()
+    let mut cfg = load().map(|s| s.config).unwrap_or_default();
+    // Older builds persisted 12 s. A residential exit needs 8–24 s just to dial,
+    // so that ceiling marked healthy-but-slow nodes dead (269 "probe timed out
+    // after 12s" lines in a single log file). Clamp on read instead of rewriting
+    // the user's file on every load.
+    cfg.timeout_secs = cfg.timeout_secs.max(MIN_PROBE_SECS);
+    cfg
 }
 
 pub fn set_config(cfg: HealthConfig) -> Result<HealthConfig> {
@@ -325,6 +332,26 @@ fn mark_swept() {
 
 // ---- sweeping ----
 
+/// Floor for the per-probe ceiling. Below this, residential exits that are
+/// actually alive get reported dead.
+const MIN_PROBE_SECS: u64 = 15;
+/// A node with a usable exit snapshot in its history gets this multiple of the
+/// base budget — it has proven it can work, it is just slow to dial.
+const KNOWN_GOOD_SCALE: u64 = 2;
+/// Hard cap so a wedged probe cannot stall a sweep forever.
+const MAX_PROBE_SECS: u64 = 60;
+
+/// Per-proxy probe ceiling: known-good-but-slow exits get headroom, nodes that
+/// have never produced a snapshot keep the base budget so dead ones fail fast.
+fn probe_budget(base: u64, known_good: bool) -> Duration {
+    let secs = if known_good {
+        base.saturating_mul(KNOWN_GOOD_SCALE).min(MAX_PROBE_SECS)
+    } else {
+        base
+    };
+    Duration::from_secs(secs.max(2))
+}
+
 static SWEEP_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Probe every proxy that is due, honouring the concurrency and isolated
@@ -365,10 +392,13 @@ pub async fn sweep() -> usize {
     let probed = due.len();
     use futures_util::stream::StreamExt;
     let concurrency = cfg.concurrency.clamp(1, 64);
-    let timeout = Duration::from_secs(cfg.timeout_secs.clamp(2, 120));
+    let base = cfg.timeout_secs.clamp(2, 120);
+    // One history read for the whole sweep; see `probe_budget`.
+    let known_good = crate::proxy::ids_with_geo_history();
 
     futures_util::stream::iter(due.into_iter().map(|p| {
         let id = p.id.clone();
+        let timeout = probe_budget(base, known_good.contains(&p.id));
         async move {
             let outcome = match tokio::time::timeout(timeout, crate::proxy::probe(&p)).await {
                 Ok(Ok(ms)) => Ok(ms),
@@ -444,10 +474,12 @@ pub async fn batch_test(ids: Vec<String>) -> BatchOutcome {
 
     use futures_util::stream::StreamExt;
     let concurrency = cfg.concurrency.clamp(1, 64);
-    let timeout = Duration::from_secs(cfg.timeout_secs.clamp(2, 120));
+    let base = cfg.timeout_secs.clamp(2, 120);
+    let known_good = crate::proxy::ids_with_geo_history();
 
     futures_util::stream::iter(selected.into_iter().map(|p| {
         let progress = started.clone();
+        let timeout = probe_budget(base, known_good.contains(&p.id));
         async move {
             let outcome = match tokio::time::timeout(timeout, crate::proxy::probe(&p)).await {
                 Ok(Ok(ms)) => Ok(ms),

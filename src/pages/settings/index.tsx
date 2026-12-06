@@ -433,7 +433,7 @@ export function SettingsPage() {
   const [s, setS] = useState<Settings>({
     browser_path: null,
     theme: "dark",
-    language: "en",
+    language: "zh",
     geo_checker: "ip-api.com",
     screen_resolution_mode: "fingerprint",
     helper_enabled: true,
@@ -652,8 +652,8 @@ export function SettingsPage() {
             setS((prev) => ({ ...prev, language: l })); // keep the form in sync
           }}
           options={[
-            { value: "en", label: "English" },
             { value: "zh", label: "简体中文" },
+            { value: "en", label: "English" },
           ]}
         />
       </SettingsCard>

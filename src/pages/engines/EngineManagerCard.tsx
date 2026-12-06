@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Button, ProgressBar } from "@proxyshard/shardx-ui-kit";
 import { DownloadIcon, RefreshIcon, DeleteIcon } from "../../shared/icons";
-import type { RtEngineStatus, RtProgress } from "../../shared/types";
+import type { RtEngineStatus } from "../../shared/types";
+import { useEngineInstall } from "../../entities/engine";
 import { toast } from "../../shared/model/toast";
 
 const fmt = (b: number) =>
@@ -16,9 +16,13 @@ const fmt = (b: number) =>
  */
 export function EngineManagerCard() {
   const [engines, setEngines] = useState<RtEngineStatus[] | null>(null);
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [prog, setProg] = useState<RtProgress | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  // The install lives in the module store, not here: this card unmounts on
+  // every page switch while the download keeps going in the backend.
+  const activeId = useEngineInstall((s) => s.activeId);
+  const prog = useEngineInstall((s) => s.prog);
+  const settled = useEngineInstall((s) => s.settled);
+  const install = useEngineInstall((s) => s.install);
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
@@ -31,43 +35,11 @@ export function EngineManagerCard() {
     }
   }, []);
 
+  // On mount, and again whenever an install settles — including one that
+  // finished while the user was on another page.
   useEffect(() => {
-    let unProg: UnlistenFn | undefined;
-    let unDone: UnlistenFn | undefined;
-    (async () => {
-      unProg = await listen<RtProgress>("runtime:progress", (e) => setProg(e.payload));
-      unDone = await listen("runtime:done", () => {
-        setProg(null);
-        setActiveId(null);
-        refresh();
-      });
-    })();
     void refresh();
-    return () => {
-      unProg?.();
-      unDone?.();
-    };
-  }, [refresh]);
-
-  const install = async (engine: RtEngineStatus, force: boolean) => {
-    setActiveId(engine.id);
-    setProg(null);
-    try {
-      await invoke("runtime_install", { engineId: engine.id, force });
-      toast.ok(force ? `${engine.label} 已更新` : `${engine.label} 已安装`);
-    } catch (e: any) {
-      setActiveId(null);
-      setProg(null);
-      const msg = typeof e === "string" ? e : (e?.message ?? String(e));
-      toast.err(msg);
-      if (/未知引擎|unknown engine/.test(msg)) void refresh();
-    }
-    // `runtime:done` also refreshes; this covers the no-Tauri dev preview.
-    if (!("__TAURI_INTERNALS__" in window)) {
-      setActiveId(null);
-      void refresh();
-    }
-  };
+  }, [refresh, settled]);
 
   const uninstall = async (engine: RtEngineStatus) => {
     try {

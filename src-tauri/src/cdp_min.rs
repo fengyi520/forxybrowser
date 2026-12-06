@@ -302,9 +302,58 @@ async fn page_call(
 
 /// Evaluate a JS expression on the page and return its value.
 pub async fn evaluate(profile_id: &str, expression: &str) -> Result<Value> {
-    let mut st = attach(profile_id).await?;
+    evaluate_inner(profile_id, expression, None).await
+}
+
+/// 同 [`evaluate`]，但这一次调用可以等得比连接级默认的 30s 更久。
+///
+/// 重放模板里用户能把超时设到 60s / 120s：页面里的 fetch 还没放弃，这边不能先
+/// 判死 —— 以前超过 30s 的请求一律报成 CDP 超时，模板上的超时设置等于摆设。
+pub async fn evaluate_with_timeout(
+    profile_id: &str,
+    expression: &str,
+    timeout: std::time::Duration,
+) -> Result<Value> {
+    evaluate_inner(profile_id, expression, Some(timeout)).await
+}
+
+async fn evaluate_inner(
+    profile_id: &str,
+    expression: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<Value> {
+    let st = attach(profile_id).await?;
+    let params = json!({
+        "expression": expression,
+        "returnByValue": true,
+        "awaitPromise": true,
+    });
+    let res = match timeout {
+        // 单次调用覆盖连接级超时（见 `CdpHandle::call_timeout`）。
+        Some(t) => {
+            let session = st.session.clone();
+            let result = st.handle.call_timeout(Some(&session), "Runtime.evaluate", params, t).await?;
+            json!({ "result": result })
+        }
+        None => page_call(&st, "Runtime.evaluate", params).await?,
+    };
+    // 页面里的 JS 抛异常时**仍然返回 `Ok(null)`** —— 这是历史行为，全应用约 50 处调用
+    // （轮询等待、条件判断、「取到没有」）都建立在它上面，整体改成报错要逐处核对。
+    // 要分辨「没值」和「出错了」的调用用 [`evaluate_strict`]。
+    // （以前这里查的是 `/result/result/exceptionDetails`，路径多了一层，从来没匹配上。）
+    Ok(res
+        .pointer("/result/result/value")
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+
+/// 同 [`evaluate`]，但页面里的 JS 抛异常时返回 `Err`（带异常文本），不和「值就是
+/// null」混在一起。重放模板的 `params_js` / `captcha_js` 用它：算签名的代码报错了，
+/// 要让这次重放失败，而不是带着空变量把请求发出去。
+pub async fn evaluate_strict(profile_id: &str, expression: &str) -> Result<Value> {
+    let st = attach(profile_id).await?;
     let res = page_call(
-        &mut st,
+        &st,
         "Runtime.evaluate",
         json!({
             "expression": expression,
@@ -313,13 +362,24 @@ pub async fn evaluate(profile_id: &str, expression: &str) -> Result<Value> {
         }),
     )
     .await?;
-    if let Some(detail) = res.pointer("/result/result/exceptionDetails") {
-        return Err(anyhow!("page exception: {detail}"));
+    if let Some(detail) = res.pointer("/result/exceptionDetails") {
+        return Err(anyhow!("page exception: {}", exception_text(detail)));
     }
     Ok(res
         .pointer("/result/result/value")
         .cloned()
         .unwrap_or(Value::Null))
+}
+
+/// 异常的可读文本：优先 `exception.description`（「TypeError: xxx」+ 调用栈）。
+fn exception_text(detail: &Value) -> String {
+    detail
+        .pointer("/exception/description")
+        .and_then(|v| v.as_str())
+        .or_else(|| detail.pointer("/exception/value").and_then(|v| v.as_str()))
+        .or_else(|| detail.get("text").and_then(|v| v.as_str()))
+        .unwrap_or("page exception")
+        .to_string()
 }
 
 /// Navigate and wait for the load event (or timeout — then report readyState).
@@ -329,6 +389,14 @@ pub async fn navigate(profile_id: &str, url: &str, wait_load: bool) -> Result<Va
     // 订阅必须早于 navigate：事件总线不带历史，先发命令再订阅就可能漏掉已经
     // 在路上的 loadEventFired（拿到 20s 超时是这里唯一的表现）。
     let mut events = if wait_load { Some(st.subscribe()) } else { None };
+    // `Page.loadEventFired` 只在这个会话开过 Page 域之后才会发 —— 而常驻会话上只有注册
+    // 初始化脚本等少数路径会开它。以前这里不开就等：没注册过初始化脚本的 profile、以及
+    // `switch_tab` / `open_tab` 换过会话之后，「打开网址并等加载」一律空等 20 秒报
+    // `load timeout`（页面其实早就打开了）。真机实测 2026-12-05。Page.enable 幂等，
+    // 每次要等加载就先开一遍。
+    if wait_load {
+        let _ = page_call(&st, "Page.enable", json!({})).await;
+    }
     let res = page_call(&st, "Page.navigate", json!({ "url": url })).await?;
     if let Some(err) = res.get("error") {
         return Err(anyhow!("navigate: {err}"));
@@ -628,17 +696,53 @@ async fn browser_call(profile_id: &str, method: &str, params: Value) -> Result<V
 }
 
 /// Open a URL in a new tab (browser-level `Target.createTarget`) and return
-/// the new target id. Used by the AI agent's sync-windows matrix tool.
+/// the new target id. Used by the AI agent's sync-windows matrix tool, the
+/// script step and the workflow node.
 /// Engine-level init scripts registered for this profile are replayed onto
 /// the fresh target (best-effort) so agent-opened tabs carry the same hooks.
+///
+/// 标签页是**先开空白页、再跳转**的，不直接带地址创建。带地址创建时主文档请求在创建
+/// 那一刻就发出去了，而抓包 worker 要十几到几十毫秒后才 attach 得上，后开的
+/// `Network.enable` 也不会补报进行中的请求 —— 那一条永远抓不到（真机时间线实测
+/// 2026-12-05，见 [`crate::packet_capture::wait_target_ready`]）。空白页没有请求可漏：
+/// 等采集在它身上就位再跳转，整页从头到尾都在抓包范围内。初始化脚本也因此是在第一个
+/// 文档之前注册好的 —— 以前页面可能都已经开跑了才补注册，首个文档上不生效。
+///
+/// 抓包没开、或者等不到就位：照常跳转，最多是头几毫秒的请求抓不到，标签页不会打不开。
 pub async fn open_tab(profile_id: &str, url: &str) -> Result<Value> {
     let res = browser_call(
         profile_id,
         "Target.createTarget",
-        json!({ "url": url, "newWindow": false }),
+        json!({ "url": "about:blank", "newWindow": false }),
     )
     .await?;
     let target_id = res.pointer("/result/targetId").cloned().unwrap_or(Value::Null);
+    let Some(tid) = target_id.as_str().map(str::to_string) else {
+        return Ok(target_id);
+    };
+    let armed =
+        crate::packet_capture::wait_target_ready(profile_id, &tid, OPEN_TAB_ARM_TIMEOUT).await;
+    if armed == Some(false) {
+        eprintln!(
+            "[cdp_min] open_tab: capture not ready on {tid} within {OPEN_TAB_ARM_TIMEOUT:?} — navigating anyway"
+        );
+    }
+    let mut st = match attach_target(profile_id, &tid).await {
+        Ok(st) => st,
+        Err(e) => {
+            // 空白页上挂不上去（极少见）：退回老办法 —— 关掉它，直接带地址再开一个，
+            // 至少保证标签页是带着地址打开的。
+            eprintln!("[cdp_min] open_tab attach {tid} failed: {e} — falling back to createTarget(url)");
+            let _ = browser_call(profile_id, "Target.closeTarget", json!({ "targetId": tid })).await;
+            return browser_call(
+                profile_id,
+                "Target.createTarget",
+                json!({ "url": url, "newWindow": false }),
+            )
+            .await
+            .map(|res| res.pointer("/result/targetId").cloned().unwrap_or(Value::Null));
+        }
+    };
     let scripts: Vec<String> = INIT_SCRIPTS
         .lock()
         .map_err(|_| anyhow!("init-script registry poisoned"))?
@@ -646,47 +750,50 @@ pub async fn open_tab(profile_id: &str, url: &str) -> Result<Value> {
         .cloned()
         .unwrap_or_default();
     if !scripts.is_empty() {
-        if let Some(tid) = target_id.as_str() {
-            for attempt in 0..3 {
-                let mut st = match attach_target(profile_id, tid).await {
-                    Ok(st) => st,
-                    Err(e) => {
-                        if attempt < 2 {
-                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                            continue;
-                        }
-                        eprintln!("[cdp_min] open_tab attach {tid} failed: {e}");
-                        return Ok(target_id);
-                    }
-                };
-                let mut ok = true;
-                if let Err(e) = page_call(&mut st, "Page.enable", json!({})).await {
-                    eprintln!("[cdp_min] open_tab Page.enable failed: {e}");
+        for attempt in 0..3 {
+            let mut ok = true;
+            if let Err(e) = page_call(&st, "Page.enable", json!({})).await {
+                eprintln!("[cdp_min] open_tab Page.enable failed: {e}");
+                ok = false;
+            }
+            for source in &scripts {
+                if let Err(e) = page_call(
+                    &st,
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": source }),
+                )
+                .await
+                {
+                    eprintln!("[cdp_min] open_tab init-script replay failed: {e}");
                     ok = false;
                 }
-                for source in &scripts {
-                    if let Err(e) = page_call(
-                        &mut st,
-                        "Page.addScriptToEvaluateOnNewDocument",
-                        json!({ "source": source }),
-                    )
-                    .await
-                    {
-                        eprintln!("[cdp_min] open_tab init-script replay failed: {e}");
-                        ok = false;
+            }
+            if ok {
+                break;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                match attach_target(profile_id, &tid).await {
+                    Ok(s) => st = s,
+                    Err(e) => {
+                        eprintln!("[cdp_min] open_tab re-attach {tid} failed: {e}");
+                        break;
                     }
-                }
-                if ok {
-                    break;
-                }
-                if attempt < 2 {
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 }
             }
         }
     }
+    // 跳转放在最后：采集和初始化脚本都已就位，目标页的第一个请求就在覆盖范围内。
+    let target_url = url.trim();
+    if !target_url.is_empty() && target_url != "about:blank" {
+        page_call(&st, "Page.navigate", json!({ "url": target_url })).await?;
+    }
     Ok(target_id)
 }
+
+/// 开新标签页时等「采集就位」的上限。实测 attach + `Network.enable` 回包在创建后
+/// 50ms 内；真等了这么久说明采集 worker 自己卡住了，不该再拖住开标签页。
+const OPEN_TAB_ARM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Open a throwaway tab on `url`, read the JSON body it renders, close it.
 ///

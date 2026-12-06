@@ -450,6 +450,7 @@ export const zh: Record<string, string> = {
   "comma separated": "用逗号分隔",
   "Disable this mailbox": "停用该邮箱",
   "Last code": "最近验证码",
+  "code": "验证码",
   "Tests these settings without saving them.": "在不保存的情况下测试这组配置。",
   "Connected — {n} message(s) visible in {ms} ms": "连接成功 — {ms} 毫秒内可见 {n} 封邮件",
   "Failed: {error}": "失败：{error}",
@@ -494,6 +495,7 @@ export const zh: Record<string, string> = {
   "Mint a disposable address": "生成一次性地址",
   "Asks the provider for a fresh address and adds it to the pool. The password is generated and stored with the mailbox.":
     "向服务商申请一个新地址并加入邮箱池，密码自动生成并与邮箱一同保存。",
+  "optional": "可选",
 
   // ---- Proxy sources & health (代理源与健康) ----
   "Proxy sources": "代理源",
@@ -522,6 +524,11 @@ export const zh: Record<string, string> = {
     "启动器只能给 Chromium 传一个 proxy-server 值，因此加密协议需要本地中转（xray / sing-box），本版本未内置。这些节点被解析并计数，而不是被静默丢弃。",
   "Source name": "源名称",
   "optional — defaults to the URL": "可选 — 默认使用链接",
+  "Paste some nodes first": "请先粘贴节点",
+  "Give the source a name or a URL": "请为订阅源填写名称或链接",
+  "The source needs a URL, or switch to pasted nodes": "订阅源需要填写链接，或改用粘贴节点",
+  "Paste some nodes, or switch to a URL": "请粘贴节点，或改用链接",
+  "Pasted nodes": "粘贴的节点",
   "Pasted nodes instead of a URL": "粘贴节点而非链接",
   "For a list you already have in hand. It can be re-parsed later without the network.":
     "适用于手上已有的列表。之后可离线重新解析。",
@@ -642,6 +649,7 @@ export const zh: Record<string, string> = {
     "{nodes} 个节点 · {edges} 条连线 · 拖动节点右侧圆点即可连线",
   "Delete link": "删除连线",
   "Drag to connect `{port}`": "拖拽以连接 `{port}`",
+  "A node cannot connect to itself": "节点不能连接到自身",
   "Run & log": "运行与日志",
   "Problems": "问题",
   "Versions": "版本",
@@ -662,6 +670,7 @@ export const zh: Record<string, string> = {
   "Seeded before the trigger runs. Anything a node saves lands here too, so {{name}} works later in the flow.":
     "在触发器运行前注入。节点保存的值也会出现在这里，因此流程后面可以用 {{name}} 引用。",
   "Secret — masked in the run record": "敏感 — 在运行记录中脱敏",
+  "name": "变量名",
   "Loading runs…": "加载运行记录…",
   "No runs yet": "还没有运行记录",
   "Press Run to execute the saved graph. Every node's input, output, duration and error is recorded here.":
@@ -679,6 +688,7 @@ export const zh: Record<string, string> = {
   "checkpoint label": "检查点名称",
   "note (optional)": "备注（可选）",
   "Save checkpoint": "保存检查点",
+  "links": "条连线",
   "Drop": "删除",
   "Run not found": "未找到该运行记录",
   "It may have been trimmed from the history.": "它可能已从历史中被清理。",
@@ -1066,7 +1076,9 @@ export const zh: Record<string, string> = {
     "文件名会作为文档标题，正文内容原样建入索引。支持 .md、.mdx、.txt、.markdown。",
   "Or paste a note": "或粘贴笔记",
   "Title (required)": "标题（必填）",
+  "e.g. 登录 403 排查": "例如：登录 403 排查",
   "Category (optional)": "分类（可选）",
+  "e.g. 代理 / AI 网关 / 网络拦截": "例如：代理 / AI 网关 / 网络拦截",
   "Content (required, plain text or Markdown)": "内容（必填，纯文本或 Markdown）",
   "Add to index": "加入索引",
   "Imported documents": "已导入文档",
@@ -1074,6 +1086,11 @@ export const zh: Record<string, string> = {
   "File import": "文件导入",
   "Document added to the index.": "文档已加入索引。",
   "Document removed.": "文档已删除。",
+  "Cache whitelist updated": "缓存白名单已更新",
+  "Prefix must start with https:// and contain a valid domain": "前缀必须以 https:// 开头并包含有效域名",
+  "Prefix already in the list": "该前缀已在列表中",
+  "Cache whitelist restored to defaults": "缓存白名单已恢复默认",
+  "default": "默认",
   "Baked into the Agent's system prompt and confirmation flow: reply language, how detailed answers are, whether state-changing tools ask before they run, memory, and proactive alerts. The Agent page uses these settings immediately.":
     "这些偏好会注入助手（Agent）的系统提示词与确认流程：回复语言、回答详略、有状态操作是否先征询确认、跨会话记忆以及主动提醒。助手页面会立即生效。",
 
@@ -1647,6 +1664,10 @@ export const zh: Record<string, string> = {
   "Edit bookmark": "编辑书签",
   "Edit notes": "编辑备注",
   "Fill again": "再次填充",
+  "Fill {n} fields": "填充 {n} 个字段",
+  "Fill {n} selected": "填充选中的 {n} 个",
+  "Filled {n} windows — fill again": "已填充 {n} 个窗口 — 再次填充",
+  "Click to include or skip this field": "点击包含或跳过此字段",
   "Folder name": "文件夹名称",
   "Hold — work in one window alone": "暂停——仅在单个窗口内操作",
   "Launch these windows as one synchronised group": "将这些窗口作为同一同步组启动",
@@ -2236,6 +2257,7 @@ export const zh: Record<string, string> = {
   "Steps": "步骤",
   "Steps ({n})": "步骤（{n}）",
   "Total steps": "步骤总数",
+  "steps": "个步骤",
   "Running now": "运行中",
   "Runs": "运行次数",
   "Untitled": "未命名",
@@ -2548,4 +2570,7 @@ export const zh: Record<string, string> = {
   "Import failed: ": "导入失败：",
   // 以上键用于 data assets
   "Fail": "失败",
+  // ---- Captcha pipeline settings (验证码流水线 · 打码平台) ----
+  "Captcha pipeline (打码平台)": "验证码流水线（打码平台）",
+  "API key（vault 加密存储）": "API 密钥（由 vault 加密存储）",
 }

@@ -1304,6 +1304,48 @@ pub fn latest_test(proxy_id: &str) -> Option<TestSnapshot> {
         .and_then(|hs| hs.by_proxy.get(proxy_id).and_then(|v| v.last().cloned()))
 }
 
+/// Newest snapshot that actually carries location data.
+///
+/// `latest_test` returns the newest entry **even when that entry is a failed
+/// probe** (empty `ip` / `country_code` / `timezone`). The launcher treats a
+/// snapshot as an offline fallback, so handing it an empty one means it believes
+/// a fallback exists, gets `None` from the snapshot and lands on the host's real
+/// timezone — the exact leak `resolve_auto_fields` warns about. Scan newest →
+/// oldest for the last usable observation instead.
+pub fn latest_geo_test(proxy_id: &str) -> Option<TestSnapshot> {
+    load_history().ok().and_then(|hs| {
+        hs.by_proxy
+            .get(proxy_id)
+            .and_then(|v| {
+                v.iter()
+                    .rev()
+                    .find(|s| !s.country_code.is_empty() || !s.timezone.is_empty())
+            })
+            .cloned()
+    })
+}
+
+/// Proxy ids that have ever produced a usable exit snapshot.
+///
+/// The health sweep uses this to tell "known-good but slow" exits apart from
+/// "never worked" ones: residential pools routinely need 8–24 s just to dial,
+/// so a single fixed ceiling either kills slow-but-alive nodes or makes dead
+/// ones wait forever. One disk read covers the whole sweep.
+pub fn ids_with_geo_history() -> std::collections::HashSet<String> {
+    load_history()
+        .map(|hs| {
+            hs.by_proxy
+                .into_iter()
+                .filter(|(_, v)| {
+                    v.iter()
+                        .any(|s| !s.country_code.is_empty() || !s.timezone.is_empty())
+                })
+                .map(|(id, _)| id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn unix_now() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let s = SystemTime::now()

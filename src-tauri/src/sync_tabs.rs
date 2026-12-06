@@ -170,48 +170,156 @@ async fn watch_member(group: &str, member: &TabMember) {
                 .unwrap_or_default()
         };
         for target in targets {
-            next_id += 1;
-            let cmd = json!({
-                "id": next_id,
-                "method": "Target.createTarget",
-                "params": { "url": url, "newWindow": false }
-            });
-            // A short-lived connection per command: member sockets here are the
+            let id = next_id;
+            next_id += 3;
+            let mirror_url = url.to_string();
+            // A short-lived connection per mirror: member sockets here are the
             // watchers', but writing from this task's socket set is racy — so
             // the fan-out goes through a fresh connection, one per mirror.
             tokio::spawn(async move {
-                if let Ok((ws, _)) = tokio_tungstenite::connect_async(&target.ws).await {
-                    let (mut w, mut r) = ws.split();
-                    if w.send(Message::Text(cmd.to_string())).await.is_ok() {
-                        // Drain until the response for our id (or a short idle).
-                        let deadline = Instant::now() + Duration::from_millis(1500);
-                        while Instant::now() < deadline {
-                            let timeout = tokio::time::sleep(Duration::from_millis(200));
-                            tokio::pin!(timeout);
-                            tokio::select! {
-                                _ = &mut timeout => break,
-                                msg = r.next() => {
-                                    match msg {
-                                        Some(Ok(Message::Text(t))) => {
-                                            if let Ok(resp) = serde_json::from_str::<serde_json::Value>(&t) {
-                                                if resp.get("id").and_then(|i| i.as_u64()) == Some(next_id) {
-                                                    if resp.get("error").is_some() {
-                                                        eprintln!("[tabs] createTarget failed on {}: {resp}", target.profile);
-                                                    }
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        _ => break,
-                                    }
-                                }
-                            }
-                        }
+                let Ok((ws, _)) = tokio_tungstenite::connect_async(&target.ws).await else {
+                    return;
+                };
+                let (mut w, mut r) = ws.split();
+                // 镜像标签页同样「先开空白页 → 等抓包就位 → 再跳转」（原因见
+                // `cdp_min::open_tab`）：带地址创建时主文档请求在采集 worker attach
+                // 之前就发出去了，各窗口比对时这一条永远是缺的。
+                let mut blank: Option<String> = None;
+                let opened = async {
+                    let created = mirror_call(
+                        &mut w,
+                        &mut r,
+                        id,
+                        None,
+                        "Target.createTarget",
+                        json!({ "url": "about:blank", "newWindow": false }),
+                    )
+                    .await
+                    .ok_or("createTarget: no response")?;
+                    if let Some(err) = created.get("error") {
+                        return Err(format!("createTarget: {err}"));
                     }
+                    let tid = created
+                        .pointer("/result/targetId")
+                        .and_then(|v| v.as_str())
+                        .ok_or("createTarget: no targetId")?
+                        .to_string();
+                    blank = Some(tid.clone());
+                    let _ = crate::packet_capture::wait_target_ready(
+                        &target.profile,
+                        &tid,
+                        MIRROR_ARM_TIMEOUT,
+                    )
+                    .await;
+                    let attached = mirror_call(
+                        &mut w,
+                        &mut r,
+                        id + 1,
+                        None,
+                        "Target.attachToTarget",
+                        json!({ "targetId": tid, "flatten": true }),
+                    )
+                    .await
+                    .ok_or("attachToTarget: no response")?;
+                    if let Some(err) = attached.get("error") {
+                        return Err(format!("attachToTarget: {err}"));
+                    }
+                    let session = attached
+                        .pointer("/result/sessionId")
+                        .and_then(|v| v.as_str())
+                        .ok_or("attachToTarget: no sessionId")?
+                        .to_string();
+                    let nav = mirror_call(
+                        &mut w,
+                        &mut r,
+                        id + 2,
+                        Some(&session),
+                        "Page.navigate",
+                        json!({ "url": mirror_url }),
+                    )
+                    .await
+                    .ok_or("Page.navigate: no response")?;
+                    match nav.get("error") {
+                        Some(err) => Err(format!("Page.navigate: {err}")),
+                        None => Ok(()),
+                    }
+                }
+                .await;
+                if let Err(e) = opened {
+                    // 空白页那条路走不通：关掉它，退回直接带地址开（抓不全也先把标签页开出来）。
+                    eprintln!(
+                        "[tabs] mirror failed on {} ({mirror_url}): {e} — falling back to createTarget(url)",
+                        target.profile
+                    );
+                    if let Some(tid) = blank {
+                        let _ = mirror_call(
+                            &mut w,
+                            &mut r,
+                            id + 10,
+                            None,
+                            "Target.closeTarget",
+                            json!({ "targetId": tid }),
+                        )
+                        .await;
+                    }
+                    let _ = mirror_call(
+                        &mut w,
+                        &mut r,
+                        id + 11,
+                        None,
+                        "Target.createTarget",
+                        json!({ "url": mirror_url, "newWindow": false }),
+                    )
+                    .await;
                 }
             });
         }
     }
+}
+
+/// 镜像标签页等「抓包就位」的上限（同 `cdp_min` 的 `OPEN_TAB_ARM_TIMEOUT`）。
+const MIRROR_ARM_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// 镜像用的短连接上发一条命令、等它回包。回包带 `error` 也照样返回（调用方看）；
+/// 等不到回包返回 `None`。
+async fn mirror_call<S, R>(
+    w: &mut S,
+    r: &mut R,
+    id: u64,
+    session: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+) -> Option<serde_json::Value>
+where
+    S: SinkExt<Message> + Unpin,
+    R: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let mut cmd = json!({ "id": id, "method": method, "params": params });
+    if let Some(s) = session {
+        cmd["sessionId"] = json!(s);
+    }
+    w.send(Message::Text(cmd.to_string())).await.ok()?;
+    // Drain until the response for our id (or a short idle).
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        let timeout = tokio::time::sleep(Duration::from_millis(200));
+        tokio::pin!(timeout);
+        tokio::select! {
+            _ = &mut timeout => break,
+            msg = r.next() => match msg {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(resp) = serde_json::from_str::<serde_json::Value>(&t) {
+                        if resp.get("id").and_then(|i| i.as_u64()) == Some(id) {
+                            return Some(resp);
+                        }
+                    }
+                }
+                Some(Ok(_)) => {}
+                _ => break,
+            },
+        }
+    }
+    None
 }
 
 /// True = first sighting, go ahead. False = seen inside the echo window.

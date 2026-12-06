@@ -120,6 +120,20 @@ pub struct PacketRecord {
     /// `memory`、`revalidated`（304，走了网络但没传体）。`None` = 未命中。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_source: Option<String>,
+    /// 请求还在进行中（已发出、还没收尾）。请求一发出就先落一条进行中的记录，
+    /// 收尾时原地更新 —— 以前记录只在收尾时才出现，长连接（SSE / 下载 / 长轮询）
+    /// 进行中在列表里是看不见的。进行中的记录只存在于内存，不落盘。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending: bool,
+    /// 响应体没能取回的原因（被浏览器淘汰 / 流式响应 / 超出缓冲）。**不是错误**：
+    /// 请求本身是成功的。以前写进 `error`，错误数、`status:error` 筛选和异常扫描
+    /// 都会把它算成失败。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_missing: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One row in the capture list (no body payload). Deliberately without `seq`:
@@ -151,78 +165,137 @@ pub struct PacketSummary {
     /// 帧面板就能走 `by_ws_id` 索引精确归属，而不是按 URL 通配匹配。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ws_id: Option<String>,
+    /// 请求还在进行中：已发出、还没收尾（没有状态码也没有错误）。
+    #[serde(skip_serializing_if = "is_false")]
+    pub pending: bool,
 }
 
-/// Structured capture query. The console's search box and the REST query
-/// parameters both land here, so the two cannot drift apart.
-/// 抓包台搜索语法 → `PacketQuery`（与前端 `search.ts` 同一套语法）。
-///
-/// 前端那份解析跑在浏览器里；agent 的抓包工具只有一条字符串入口，所以在后端
-/// 补一份等价实现 —— 这样「模型照控制台语法写」也能得到同样的筛选结果：
-///   status:200 | status:4xx | status:>=500 | status:error
-///   domain:api.example.com（host 子串）、host: 同义
-///   method:POST
-///   mime:json、type: 同义
-///   larger-than:100k（b/kb/mb）
-///   slower-than:500（ms/s）
-///   body:signature（显式全文词）
-/// 其余 token 当全文关键词，空格分隔表示 AND。
-pub fn parse_console_query(input: &str, limit: Option<usize>) -> PacketQuery {
-    fn parse_size(v: &str) -> Option<usize> {
-        let v = v.trim();
-        let (num, unit) = match v.find(|c: char| c.is_ascii_alphabetic()) {
-            Some(i) => (&v[..i], &v[i..]),
-            None => (v, ""),
-        };
-        let n: f64 = num.trim().parse().ok()?;
-        let mult = match unit.trim().to_ascii_lowercase().as_str() {
-            "kb" | "k" => 1024.0,
-            "mb" | "m" => 1024.0 * 1024.0,
-            _ => 1.0,
-        };
-        Some((n * mult).round() as usize)
+/// Split terms without losing quoted phrases. Quotes only open at the start of
+/// a token or immediately after a colon; apostrophes in words stay literal.
+/// Keep delimiters until each field value is decoded.
+fn search_tokens(input: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut previous = None;
+    for (i, c) in input.char_indices() {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == delimiter {
+                quote = None;
+            }
+        } else if c.is_whitespace() {
+            if let Some(begin) = start.take() {
+                tokens.push(&input[begin..i]);
+            }
+        } else {
+            if (c == '"' || c == '\'') && (start.is_none() || previous == Some(':')) {
+                quote = Some(c);
+            }
+            start.get_or_insert(i);
+        }
+        previous = Some(c);
     }
-    fn parse_ms(v: &str) -> Option<i64> {
-        let v = v.trim();
-        let (num, unit) = match v.find(|c: char| c.is_ascii_alphabetic()) {
-            Some(i) => (&v[..i], &v[i..]),
-            None => (v, ""),
-        };
-        let n: f64 = num.trim().parse().ok()?;
-        let mult = if unit.trim().eq_ignore_ascii_case("s") { 1000.0 } else { 1.0 };
-        Some((n * mult).round() as i64)
+    if let Some(begin) = start {
+        tokens.push(&input[begin..]);
     }
+    tokens
+}
 
+/// Remove phrase delimiters and unescape only the active quote and backslash.
+/// Other backslashes (for example in paths) remain literal.
+fn search_term(raw: &str) -> String {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut previous = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(delimiter) = quote {
+            if c == '\\' && chars.peek().is_some_and(|next| *next == delimiter || *next == '\\') {
+                out.push(chars.next().unwrap());
+            } else if c == delimiter {
+                quote = None;
+            } else {
+                out.push(c);
+            }
+        } else if (c == '"' || c == '\'') && (previous.is_none() || previous == Some(':')) {
+            quote = Some(c);
+        } else {
+            out.push(c);
+        }
+        previous = Some(c);
+    }
+    out
+}
+
+/// Parse a finite nonnegative decimal with an explicitly supported unit.
+fn search_quantity(v: &str, units: &[(&str, f64)], upper: f64) -> Option<f64> {
+    let split = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
+    let (number, unit) = v.split_at(split);
+    let unit = unit.trim_start();
+    if number.is_empty() || number.ends_with('.') || number.bytes().filter(|c| *c == b'.').count() > 1 {
+        return None;
+    }
+    let n = number.parse::<f64>().ok()?;
+    let mult = units.iter().find(|(name, _)| unit.eq_ignore_ascii_case(name))?.1;
+    let value = (n * mult).round();
+    // Match the frontend's Number.isSafeInteger bound before integer conversion.
+    (n.is_finite() && n >= 0.0 && value.is_finite() && value < upper.min(9007199254740992.0)).then_some(value)
+}
+
+fn valid_search_status(s: &str) -> bool {
+    if s == "error" || (s.len() == 3 && s.ends_with("xx") && (b'1'..=b'5').contains(&s.as_bytes()[0])) {
+        return true;
+    }
+    let number = s.strip_prefix(">=").or_else(|| s.strip_prefix('<')).unwrap_or(s);
+    number.len() == 3 && number.bytes().all(|c| c.is_ascii_digit())
+        && number.parse::<u16>().is_ok_and(|n| (100..=599).contains(&n))
+}
+
+/// Console syntax shared with the frontend: type is resource kind, mime is
+/// MIME, body/request/response/header target only their corresponding fields.
+/// Unrecognized or invalid conditions remain full-text terms (AND).
+pub fn parse_console_query(input: &str, limit: Option<usize>) -> PacketQuery {
     let mut q = PacketQuery { limit, ..Default::default() };
-    let mut terms: Vec<String> = Vec::new();
-    for raw in input.trim().split_whitespace() {
+    let mut terms = Vec::new();
+    for raw in search_tokens(input) {
         let (key, val) = match raw.split_once(':') {
-            Some((k, v)) if !v.trim().is_empty() && k.chars().all(|c| c.is_ascii_alphabetic() || c == '-') => {
-                (k.to_ascii_lowercase(), v.trim().to_string())
+            Some((k, v)) if !v.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic() || c == '-') => {
+                (k.to_ascii_lowercase(), search_term(v).trim().to_string())
             }
             _ => {
-                terms.push(raw.to_ascii_lowercase());
+                terms.push(search_term(raw).to_lowercase());
                 continue;
             }
         };
+        if val.is_empty() {
+            terms.push(search_term(raw).to_lowercase());
+            continue;
+        }
         match key.as_str() {
-            "status" => q.status = Some(val),
+            "status" if valid_search_status(&val.to_ascii_lowercase()) => q.status = Some(val.to_ascii_lowercase()),
+            "url" => q.url = Some(val),
             "domain" | "host" => q.domain = Some(val),
-            "method" => q.method = Some(val.to_ascii_uppercase()),
-            "mime" | "type" => q.mime = Some(val),
-            "larger-than" => {
-                if let Some(n) = parse_size(&val) {
-                    q.min_size = Some(n);
-                }
-            }
-            "slower-than" => {
-                if let Some(n) = parse_ms(&val) {
-                    q.slower_than = Some(n);
-                }
-            }
-            "body" => terms.push(val.to_ascii_lowercase()),
-            // 认不出的前缀整条当关键词（与前端一致）
-            _ => terms.push(raw.to_ascii_lowercase()),
+            "method" if val.bytes().all(|c| c.is_ascii_alphabetic()) => q.method = Some(val.to_ascii_uppercase()),
+            "type" => q.kind = Some(val),
+            "mime" => q.mime = Some(val),
+            "body" => q.body = Some(val),
+            "request" | "req" => q.request_body = Some(val),
+            "response" | "res" => q.response_body = Some(val),
+            "header" | "headers" => q.header = Some(val),
+            "larger-than" => match search_quantity(&val, &[("", 1.0), ("b", 1.0), ("k", 1024.0), ("kb", 1024.0), ("m", 1048576.0), ("mb", 1048576.0)], usize::MAX as f64) {
+                Some(n) => q.min_size = Some(n as usize),
+                None => terms.push(search_term(raw).to_lowercase()),
+            },
+            "slower-than" => match search_quantity(&val, &[("", 1.0), ("ms", 1.0), ("s", 1000.0)], i64::MAX as f64) {
+                Some(n) => q.slower_than = Some(n as i64),
+                None => terms.push(search_term(raw).to_lowercase()),
+            },
+            _ => terms.push(search_term(raw).to_lowercase()),
         }
     }
     if !terms.is_empty() {
@@ -243,6 +316,14 @@ pub struct PacketQuery {
     /// Full-text over URL, request/response headers, request and response
     /// bodies. Whitespace-separated terms must all match (AND).
     pub q: Option<String>,
+    /// Case-insensitive substring of either request or response text body.
+    pub body: Option<String>,
+    /// Case-insensitive substring of request post_data only.
+    pub request_body: Option<String>,
+    /// Case-insensitive substring of response body_text only.
+    pub response_body: Option<String>,
+    /// Case-insensitive substring of request or response header names/values.
+    pub header: Option<String>,
     /// Host only, e.g. "api.example.com". Substring match, so it is **not**
     /// indexable (see `PacketStore::candidate_seqs`).
     pub domain: Option<String>,
@@ -524,6 +605,56 @@ impl PacketStore {
         self.records.get(&seq)
     }
 
+    /// 原地替换一条已有记录（同 id、同 seq）：进行中的请求收尾时用。索引按新内容
+    /// 重建一遍，占用按新旧差额调整。id 不存在时返回 `false`，由调用方决定是否新插。
+    pub fn replace(&mut self, rec: PacketRecord) -> bool {
+        let Some(seq) = self.index.by_id.get(&rec.id).copied() else {
+            return false;
+        };
+        let Some(old_cost) = self.records.get(&seq).map(record_cost) else {
+            return false;
+        };
+        let (records, index) = (&self.records, &mut self.index);
+        if let Some(old) = records.get(&seq) {
+            index_remove(index, seq, old);
+        }
+        self.bytes = self.bytes.saturating_sub(old_cost) + record_cost(&rec);
+        let mut rec = rec;
+        rec.seq = seq;
+        index_insert(&mut self.index, seq, &rec);
+        self.records.insert(seq, rec);
+        self.evict_to_budget();
+        true
+    }
+
+    /// 把缓冲区里所有还标着「进行中」的记录收尾。worker 换了一条连接之后，
+    /// 旧连接上没收尾的请求再也对不上了 —— 留着「进行中」就是永远转圈。
+    /// 返回收掉了几条。
+    ///
+    /// 已经拿到响应头的按「成功、正文没保留」收：服务端回过话，不算失败 ——
+    /// 和采集 worker 里 `loadingFailed(ERR_ABORTED)` 的口径一致。
+    pub fn abort_pending(&mut self, error: &str) -> usize {
+        let ids: Vec<String> = self
+            .records
+            .values()
+            .filter(|r| r.pending)
+            .map(|r| r.id.clone())
+            .collect();
+        for id in &ids {
+            if let Some(mut rec) = self.get(id).cloned() {
+                rec.pending = false;
+                if rec.status.is_some() {
+                    rec.body_missing =
+                        Some("采集器重连之前响应没有收尾，浏览器没有保留正文".to_string());
+                } else {
+                    rec.error = Some(error.to_string());
+                }
+                self.replace(rec);
+            }
+        }
+        ids.len()
+    }
+
     pub fn get_seq(&self, seq: u64) -> Option<&PacketRecord> {
         self.records.get(&seq)
     }
@@ -627,8 +758,8 @@ impl PacketStore {
     /// 返回 `None` = 没有可用索引（调用方退化为全扫）；返回 `Some(空集)` =
     /// 索引断言「不可能有命中」，这是合法的立即返回。
     ///
-    /// `url` / `q` / `domain` / `mime` / `min_size` / `slower_than` **刻意不进
-    /// 索引**：`domain` 的语义是 host 子串包含（`contains`），任何按 host 建的
+    /// `url` / `q` / body/header 定向字段 / `domain` / `mime` / `min_size` /
+    /// `slower_than` **刻意不进索引**：`domain` 是 host 子串包含（`contains`），任何按 host 建的
     /// 精确/后缀索引都会漏掉 `example.com` 命中 `example.com.cn` 这类情况。
     /// 要为它建 n-gram 倒排才有保证，留给 P0.5。
     fn candidate_seqs(&self, q: &PacketQuery) -> Option<BTreeSet<u64>> {
@@ -667,11 +798,8 @@ impl PacketStore {
             // error = failed || status >= 400 → 4xx/5xx + 失败 + 越界（6xx 也 >=400）
             return Some(self.buckets(&[3, 4, 5, OTHER]));
         }
-        // 类目语法在 `status_matches` 里是**区分大小写**的（`ends_with("xx")`），
-        // 于是 "5XX" 会一路落到「无法识别 → 忽略该条过滤」，等价于全中。这里必须
-        // 照抄这个行为：曾经写成 eq_ignore_ascii_case("xx")，把本该全中的查询裁成
-        // 只剩 5xx。
-        if s.len() == 3 && s.ends_with("xx") && s.as_bytes()[0].is_ascii_digit() {
+        // 与最终判定一致：结构化查询和控制台都接受大小写状态码类目。
+        if s.len() == 3 && s.get(1..).is_some_and(|suffix| suffix.eq_ignore_ascii_case("xx")) && s.as_bytes()[0].is_ascii_digit() {
             let class = (s.as_bytes()[0] - b'0') as usize;
             return match class {
                 // "1xx".."5xx" → 对应桶。
@@ -797,6 +925,14 @@ const FLUSH_LINES: usize = 64;
 /// 距上次 flush 超过这么久，下一次写入时顺带 flush（兜底；采集侧另有定时 tick）。
 const FLUSH_MS: u128 = 250;
 
+/// 单个 JSONL 的体积上限：256 MiB。
+///
+/// 采集现在默认全量落盘（body 不截断），没有上限就只是把「内存涨爆」换成
+/// 「磁盘涨爆」。到顶后轮转成 `<name>.1`（旧的 `.1` 直接覆盖），所以每
+/// profile 的磁盘峰值 = 2 × 该值。轮转出去的文件不再进读取路径（`capture_targets`
+/// 只认 `.jsonl`），相当于「最近 256 MiB 可查」。
+pub const MAX_JSONL_BYTES: u64 = 256 * 1024 * 1024;
+
 /// 长驻的 JSONL 追加器：一次 open 长期持有，写入进 `BufWriter`、按行数/时间 flush。
 ///
 /// 旧实现是"每条记录 `OpenOptions::open` + write"——高频抓包时每条一次建句柄与
@@ -806,16 +942,21 @@ pub struct JsonlSink {
     writer: BufWriter<std::fs::File>,
     lines: usize,
     last_flush: Instant,
+    /// 已写入字节数（含还压在 `BufWriter` 里没 flush 的部分）。轮转判断用它，
+    /// 不要去 stat 文件 —— 未 flush 的那截还没进磁盘，会低估。
+    bytes: u64,
 }
 
 impl JsonlSink {
     /// 以追加模式打开（不存在则创建）。
     pub fn open(path: &Path) -> Option<Self> {
         let f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        let bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
         Some(Self {
             writer: BufWriter::with_capacity(64 * 1024, f),
             lines: 0,
             last_flush: Instant::now(),
+            bytes,
         })
     }
 
@@ -825,10 +966,22 @@ impl JsonlSink {
             return false;
         }
         self.lines += 1;
+        self.bytes = self.bytes.saturating_add(line.len() as u64 + 1);
         if self.lines >= FLUSH_LINES || self.last_flush.elapsed().as_millis() >= FLUSH_MS {
             return self.flush();
         }
         true
+    }
+
+    /// 当前文件大小（含未 flush 的缓冲）。
+    pub fn size_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// 把体积计数归零。只给**轮转失败**的降级路径用：文件改名没成功时，
+    /// 从零重新计一遍，避免之后每一行都去撞一次注定失败的 `rename`。
+    pub fn reset_size(&mut self) {
+        self.bytes = 0;
     }
 
     /// 把缓冲区刷到磁盘。

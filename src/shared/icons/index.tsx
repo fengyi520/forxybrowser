@@ -64,6 +64,7 @@ import {
   Wallet01Icon,
   Timer01Icon,
   CheckmarkCircle01Icon,
+  Alert02Icon,
 } from "@hugeicons/core-free-icons";
 import type { ComponentProps } from "react";
 
@@ -145,6 +146,8 @@ export const PauseIcon = make(HugePauseIcon);
 export const WalletIcon = make(Wallet01Icon);
 export const TimerIcon = make(Timer01Icon);
 export const CheckCircleIcon = make(CheckmarkCircle01Icon);
+/// 异常发现用：比 InfoIcon 更能表达「这里不对劲」。
+export const AlertIcon = make(Alert02Icon);
 
 export function ShardLogo() {
   return (

@@ -134,7 +134,11 @@ function RuleEditor({
               key={s.id}
               type="button"
               title={s.hint}
-              onClick={() => set("stage", s.id)}
+              // 切到「请求前」时把状态码条件清掉：它只在响应后有意义，留着的话
+              // 保存会被后端拒掉（「status 只在 stage=response 时有意义」）。
+              onClick={() =>
+                onChange(s.id === "request" ? { ...draft, stage: s.id, status: "" } : { ...draft, stage: s.id })
+              }
               className={`cursor-pointer rounded-lg border-0 px-2.5 py-1 text-label-xs ring-1 ring-inset transition-colors ${
                 draft.stage === s.id
                   ? "bg-primary-alpha-10 text-primary-base ring-primary-alpha-24"
@@ -223,26 +227,62 @@ function RuleEditor({
 
 // ---------------------------------------------------------------- 待决卡片
 
+type HoldEdits = {
+  url?: string;
+  method?: string;
+  postData?: string;
+  status?: number;
+  headers?: Record<string, string>;
+};
+
+/** 待决卡片里预填的请求体上限：再大的整份塞进输入框又卡又没用（不动它就是原样放行）。 */
+const HOLD_POST_DATA_EDIT_LIMIT = 64 * 1024;
+
 function HoldCard({
   hold,
   now,
   busy,
   onRelease,
+  onFulfill,
   onFail,
 }: {
   hold: BreakpointHold;
   now: number;
   busy: boolean;
-  onRelease: (h: BreakpointHold, edits: { url?: string; postData?: string; status?: number; headers?: string }) => void;
+  onRelease: (h: BreakpointHold, edits: HoldEdits) => void;
+  /** 响应侧整体伪造：不发真实请求。单独一个回调 —— 以前靠「headers 里带 `::`」
+   *  这个约定区分，响应头里真出现 `::`（如 `X-Trace: a::b`）就会被当成伪造。 */
+  onFulfill: (h: BreakpointHold, status: number, body: string, headers?: Record<string, string>) => void;
   onFail: (h: BreakpointHold) => void;
 }) {
   const response = hold.stage === "response";
   const [open, setOpen] = useState(false);
   const [url, setUrl] = useState(hold.url);
-  const [postData, setPostData] = useState(hold.post_data ?? "");
+  const [method, setMethod] = useState(hold.method);
+  // 请求体只在真的改过时才回发（见 `edits`）；超过上限的不预填。
+  const initialPostData =
+    hold.post_data && hold.post_data.length <= HOLD_POST_DATA_EDIT_LIMIT ? hold.post_data : "";
+  const [postData, setPostData] = useState(initialPostData);
+  // 只写「要改 / 要加」的头，不预填现有请求头：整份原样回发容易把 Content-Length
+  // 这类由浏览器自己算的头固化掉（改了请求体就对不上）。
+  const [reqHeaders, setReqHeaders] = useState("");
   const [status, setStatus] = useState(String(hold.status ?? 200));
-  const [headers, setHeaders] = useState("");
+  const [respHeaders, setRespHeaders] = useState("");
   const [fulfillBody, setFulfillBody] = useState('{\n  "ok": true\n}');
+  const statusNum = Number.parseInt(status, 10);
+  const parsedStatus = Number.isFinite(statusNum) ? statusNum : undefined;
+
+  const edits = (): HoldEdits =>
+    response
+      ? { status: parsedStatus, headers: parseHeaderLines(respHeaders) }
+      : {
+          url: url.trim() || undefined,
+          method: method.trim().toUpperCase() || undefined,
+          // 没改就不发：以前把预填的请求体 trim 后整份发回去，首尾空白被悄悄改掉，
+          // 大请求体还会原样再传一遍。
+          postData: postData !== initialPostData ? postData : undefined,
+          headers: parseHeaderLines(reqHeaders),
+        };
 
   return (
     <div className="rounded-lg bg-bg-weak-50 p-2.5">
@@ -281,7 +321,7 @@ function HoldCard({
           mode="filled"
           size="2xsmall"
           isLoading={busy}
-          onClick={() => onRelease(hold, open ? { url, postData, status: Number(status) || undefined, headers } : {})}
+          onClick={() => onRelease(hold, open ? edits() : {})}
         >
           {open ? "按改动放行" : "放行"}
         </Button>
@@ -295,7 +335,7 @@ function HoldCard({
             size="2xsmall"
             isLoading={busy}
             title="不向真实服务端发请求，直接给页面一个响应 —— 这是响应侧唯一能改 body 的路子"
-            onClick={() => onRelease(hold, { headers: `${status}::${fulfillBody}` })}
+            onClick={() => onFulfill(hold, parsedStatus ?? 200, fulfillBody, parseHeaderLines(respHeaders))}
           >
             伪造响应
           </Button>
@@ -317,17 +357,21 @@ function HoldCard({
                 placeholder="200"
                 className="mono"
               />
-              <Input
-                label="响应头（每行 Name: Value，留空只改状态码）"
-                inputSize="small"
-                value={headers}
-                onChange={(e) => setHeaders(e.target.value)}
-                placeholder="X-Debug: 1"
-                className="mono"
-              />
               <div className="flex flex-col gap-1">
                 <span className="text-[10.5px] uppercase tracking-wide text-text-soft-400">
-                  伪造响应用的 body（点「伪造响应」时生效）
+                  响应头（每行 Name: Value；留空只改状态码）
+                </span>
+                <textarea
+                  value={respHeaders}
+                  onChange={(e) => setRespHeaders(e.target.value)}
+                  rows={3}
+                  placeholder="X-Debug: 1"
+                  className="w-full resize-y rounded-lg border-0 bg-bg-white-0 p-2 font-mono text-[10.5px] leading-relaxed text-text-strong-950 outline-none ring-1 ring-inset ring-stroke-soft-200"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-[10.5px] uppercase tracking-wide text-text-soft-400">
+                  伪造响应用的 body（点「伪造响应」时生效，同时带上面的状态码和响应头）
                 </span>
                 <textarea
                   value={fulfillBody}
@@ -343,20 +387,44 @@ function HoldCard({
             </>
           ) : (
             <>
-              <Input
-                label="改 URL"
-                inputSize="small"
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                className="mono"
-              />
-              <Input
-                label="改请求体"
-                inputSize="small"
-                value={postData}
-                onChange={(e) => setPostData(e.target.value)}
-                className="mono"
-              />
+              <div className="grid grid-cols-[minmax(0,1fr)_110px] gap-2">
+                <Input
+                  label="改 URL"
+                  inputSize="small"
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  className="mono"
+                />
+                <Input
+                  label="改方法"
+                  inputSize="small"
+                  value={method}
+                  onChange={(e) => setMethod(e.target.value.toUpperCase())}
+                  placeholder="POST"
+                  className="mono"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-[10.5px] uppercase tracking-wide text-text-soft-400">
+                  请求头（每行 Name: Value，只写要改 / 要加的；值留空 = 删掉这个头）
+                </span>
+                <textarea
+                  value={reqHeaders}
+                  onChange={(e) => setReqHeaders(e.target.value)}
+                  rows={3}
+                  placeholder={"X-Debug: 1\nX-Old:"}
+                  className="w-full resize-y rounded-lg border-0 bg-bg-white-0 p-2 font-mono text-[10.5px] leading-relaxed text-text-strong-950 outline-none ring-1 ring-inset ring-stroke-soft-200"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-[10.5px] uppercase tracking-wide text-text-soft-400">改请求体</span>
+                <textarea
+                  value={postData}
+                  onChange={(e) => setPostData(e.target.value)}
+                  rows={3}
+                  className="w-full resize-y rounded-lg border-0 bg-bg-white-0 p-2 font-mono text-[10.5px] leading-relaxed text-text-strong-950 outline-none ring-1 ring-inset ring-stroke-soft-200"
+                />
+              </div>
             </>
           )}
         </div>
@@ -479,29 +547,36 @@ export function PacketBreakpointsScreen({ profileId, onClose }: { profileId: str
     }
   };
 
-  const release = async (
-    hold: BreakpointHold,
-    edits: { url?: string; postData?: string; status?: number; headers?: string },
-  ) => {
+  const release = async (hold: BreakpointHold, edits: HoldEdits) => {
     setBusy(true);
     try {
-      // 「伪造响应」走一个约定：headers 里塞 `状态码::body`，避免再加一个回调参数
-      // 把整个卡片签名的可读性拖垮。
-      if (hold.stage === "response" && edits.headers?.includes("::")) {
-        const [s, body] = edits.headers.split("::");
-        await breakpointFulfill(profileId, hold.key, body, Number.parseInt(s, 10) || 200);
-      } else if (hold.stage === "response") {
-        const hdrs = parseHeaderLines(edits.headers ?? "");
-        await breakpointContinueResponse(profileId, hold.key, edits.status, hdrs);
+      if (hold.stage === "response") {
+        await breakpointContinueResponse(profileId, hold.key, edits.status, edits.headers);
       } else {
+        // 请求侧：方法和请求头也能改（后端早支持，以前界面只给了 URL 和请求体）。
         await breakpointContinue(profileId, hold.key, {
-          url: edits.url?.trim() || undefined,
-          post_data: edits.postData?.trim() || undefined,
+          url: edits.url,
+          method: edits.method,
+          headers: edits.headers,
+          post_data: edits.postData,
         });
       }
       await load();
     } catch (e) {
       toast.err(`放行失败: ${String(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /// 响应侧整体伪造。和「按改动放行」是两条路，各走各的回调。
+  const fulfill = async (hold: BreakpointHold, status: number, body: string, headers?: Record<string, string>) => {
+    setBusy(true);
+    try {
+      await breakpointFulfill(profileId, hold.key, body, status, headers);
+      await load();
+    } catch (e) {
+      toast.err(`伪造响应失败: ${String(e)}`);
     } finally {
       setBusy(false);
     }
@@ -747,7 +822,15 @@ export function PacketBreakpointsScreen({ profileId, onClose }: { profileId: str
             ) : (
               <div className="flex flex-col gap-2">
                 {holds.map((h) => (
-                  <HoldCard key={h.key} hold={h} now={now} busy={busy} onRelease={release} onFail={fail} />
+                  <HoldCard
+                    key={h.key}
+                    hold={h}
+                    now={now}
+                    busy={busy}
+                    onRelease={release}
+                    onFulfill={(h, code, body, headers) => void fulfill(h, code, body, headers)}
+                    onFail={fail}
+                  />
                 ))}
               </div>
             )}

@@ -29,6 +29,11 @@ export type PacketQuery = {
   type?: string;
   /** Full-text over URL, headers and bodies; whitespace = AND terms. */
   q?: string;
+  /** Targeted substring search, separate from full-text keywords. */
+  body?: string;
+  request_body?: string;
+  response_body?: string;
+  header?: string;
   domain?: string;
   mime?: string;
   min_size?: number;
@@ -337,6 +342,38 @@ export const packetArchiveSnapshot = (name: string) =>
 export const packetCompareArchives = (baseline: string, current: string) =>
   invoke<CaptureComparison>("packet_compare_archives", { baseline, current });
 
+// ---- 自动异常发现 ----
+
+/** 一条异常发现。`kind` 决定图标/颜色，`detail` 已经是可读中文。 */
+export type PacketFinding = {
+  kind: "server_error" | "request_failed" | "new_domain" | "latency_regressed" | "request_spike" | string;
+  detail: string;
+  severity: "error" | "warn" | string;
+  url?: string | null;
+};
+
+export type PacketFindingsResult = {
+  count: number;
+  findings: PacketFinding[];
+  scanned: number;
+  errors: number;
+  warnings: number;
+  /** 给了归档名才有值，说明这次做了相对判断。 */
+  baseline?: string | null;
+  note?: string;
+};
+
+/**
+ * 扫当前抓包缓冲的异常（不判成败，只是雷达）。
+ * 不给 `baseline` 只报绝对信号（5xx / 失败请求）；给了才比新域名与延迟劣化。
+ */
+export const packetFindings = (profileId: string, limit = 500, baseline?: string) =>
+  invoke<PacketFindingsResult>("packet_findings", {
+    profileId,
+    limit,
+    baseline: baseline ?? null,
+  });
+
 // ---- 保存视图 ----
 
 /** 保存的搜索视图：把一组筛选条件存起来随时复用。 */
@@ -403,6 +440,36 @@ export const packetExport = (
   invoke<PacketExportResult>("packet_export", {
     profileId,
     path,
+    format,
+    scope,
+    query: query ?? null,
+    ids: ids ?? null,
+    bodies: options.bodies ?? true,
+    redact: options.redact ?? true,
+    dedupe: options.dedupe ?? false,
+  });
+
+export type PacketExportEstimate = {
+  ok: boolean;
+  /** 实际会被导出的条数（「当前筛选」是缓冲区里全部命中的，不只是已加载的那页）。 */
+  count: number;
+  /** 按导出的序列化方式累计的字节数（解压后的正文，不是传输字节）。 */
+  bytes: number;
+  /** 同一口径、不带正文的字节数。 */
+  bytes_no_bodies: number;
+};
+
+/** 导出前的体量预估：与导出同口径、同序列化，只累计字节数不落盘。 */
+export const packetExportEstimate = (
+  profileId: string,
+  format: PacketExportFormat,
+  scope: PacketExportScope,
+  options: PacketExportOptions = {},
+  query?: PacketQuery,
+  ids?: string[],
+) =>
+  invoke<PacketExportEstimate>("packet_export_estimate", {
+    profileId,
     format,
     scope,
     query: query ?? null,

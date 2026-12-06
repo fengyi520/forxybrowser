@@ -10,6 +10,7 @@ type ReplayResult = {
   status?: number;
   headers?: Record<string, string>;
   body?: string;
+  error?: string;
   [k: string]: unknown;
 };
 
@@ -71,7 +72,34 @@ export function PacketComposer({
     }
   };
 
+  const bodyMethodError = ["GET", "HEAD"].includes(method.trim().toUpperCase()) && body.length > 0
+    ? "GET / HEAD 请求不能携带非空请求体（包括纯空白）。请清空请求体或修改方法后再发送。"
+    : "";
+
+  const restoreOriginal = () => {
+    setMethod(record.method.toUpperCase());
+    setUrl(record.url);
+    setHeaders(headersText(record.request_headers));
+    setBody(record.post_data ?? "");
+    setResult(null);
+    setErr("");
+  };
+
+  const formatJson = () => {
+    try {
+      setBody(JSON.stringify(JSON.parse(body), null, 2));
+      setErr("");
+    } catch {
+      setErr("请求载荷不是有效 JSON，已保留原始文本");
+    }
+  };
+
   const send = async () => {
+    if (sending) return;
+    if (bodyMethodError) {
+      setErr(bodyMethodError);
+      return;
+    }
     if (!url.trim()) {
       setErr("URL 不能为空");
       return;
@@ -79,14 +107,15 @@ export function PacketComposer({
     const hdrs = parseHeaders();
     if (hdrs == null) return;
     setSending(true);
+    setResult(null);
     setErr("");
     try {
       const r = await invoke<ReplayResult>("replay_inline", {
         profileId,
-        method,
+        method: method.trim().toUpperCase(),
         url: url.trim(),
         headers: Object.keys(hdrs).length ? hdrs : null,
-        body: body.trim() ? body : null,
+        body: body.length > 0 ? body : null,
         vars: null,
         timeoutMs: 30_000,
       });
@@ -116,13 +145,30 @@ export function PacketComposer({
       confirmLabel={sending ? "发送中…" : "发送"}
       onConfirm={() => void send()}
       isLoading={sending}
-      isDisabled={sending}
+      isDisabled={sending || Boolean(bodyMethodError)}
       cancelLabel="关闭"
       onCancel={onClose}
       maxWidthClassName="max-w-2xl"
     >
       <div className="flex max-h-[70vh] flex-col gap-3 overflow-y-auto py-3">
         {err && <Alert status="error" title={err} />}
+        {bodyMethodError && <Alert status="error" title={bodyMethodError} />}
+
+        <div className="flex flex-col gap-2 rounded-lg bg-bg-weak-50 p-2.5">
+          <p className="m-0 break-all text-[11px] text-text-sub-600">
+            预填来源：抓包记录 {record.method} {record.url}
+          </p>
+          <p className="m-0 text-[10.5px] text-text-soft-400">
+            {record.post_data == null
+              ? "原始请求载荷未记录，编辑框以空文本开始；无法据此判断原始请求是否有请求体。"
+              : `原始请求载荷：${record.post_data.length} 个字符，按记录原文预填（含空白）。`}
+          </p>
+          <div>
+            <Button variant="neutral" mode="stroke" size="small" onClick={restoreOriginal} disabled={sending}>
+              恢复原始请求
+            </Button>
+          </div>
+        </div>
 
         <div className="grid grid-cols-[110px_1fr] gap-3">
           <div>
@@ -150,18 +196,21 @@ export function PacketComposer({
           rows={5}
         />
         <Textarea
-          label="请求体（原始文本，GET 可留空）"
+          label={`请求载荷 Payload（原始文本，当前 ${body.length} 个字符）`}
           value={body}
           onChange={(e) => setBody(e.target.value)}
           className="mono"
           rows={4}
         />
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button variant="neutral" mode="stroke" size="small" onClick={() => void copyCurl()}>
             复制为 cURL
           </Button>
-          <span className="text-[10.5px] text-text-soft-400">改完参数直接发，不用改代码</span>
+          <Button variant="neutral" mode="stroke" size="small" onClick={formatJson} disabled={sending}>
+            格式化 JSON
+          </Button>
+          <span className="text-[10.5px] text-text-soft-400">仅点击格式化时改写 JSON；发送保留空白文本。</span>
         </div>
 
         {result && (
@@ -178,6 +227,7 @@ export function PacketComposer({
               </span>
               <span className="text-[10.5px] text-text-soft-400">重放响应</span>
             </div>
+            {result.error && <Alert status="error" title={result.error} />}
             {result.headers && (
               <pre className="m-0 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-weak-50 p-2.5 font-mono text-[10.5px] leading-relaxed text-text-sub-600">
                 {headersText(result.headers as Record<string, string>)}

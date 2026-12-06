@@ -1098,11 +1098,25 @@ async fn start_profile(Path(id): Path<String>, body: Option<Json<StartReq>>) -> 
     )
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // `cdp: null` means "the engine is up but its DevTools port was not ready
+    // within the wait window" — never "the launch failed". Say so explicitly:
+    // an automation client that saw only `cdp: null` assumed the start had
+    // failed, while every retry answered 500 "already running". The launcher
+    // now arms a background backfill, so `cdp_pending: true` means "poll
+    // /running (or this profile's DevToolsActivePort) instead of retrying".
+    let cdp_ready = outcome.cdp.is_some();
+    if !cdp_ready {
+        eprintln!(
+            "[api] start {id}: engine is up but CDP is not ready yet; returning 200 with \
+             cdp: null + cdp_pending: true"
+        );
+    }
     Ok(Json(json!({
         "profile_id": id,
         "pid": outcome.pid,
         "headless": headless,
         "cdp": outcome.cdp,
+        "cdp_pending": !cdp_ready,
     })))
 }
 
@@ -2673,7 +2687,22 @@ struct CompareQuery {
     current: String,
 }
 
-// ---- saved capture views (保存的搜索视图) ----
+#[derive(serde::Deserialize)]
+struct FindingsQuery {
+    limit: Option<usize>,
+    /// 给一个归档名才做相对判断（新域名 / 延迟劣化 / 尖峰）。
+    baseline: Option<String>,
+}
+
+/// GET /profiles/:id/packet-findings?limit=&baseline= — 扫当前抓包缓冲的异常。
+///
+/// 与用例里的 findings 同一个引擎，区别是**不用建用例**：跑完一轮流程随手
+/// 问一句"哪里有不对劲"。findings 不判成败，所以这里也永远返回 200。
+async fn packet_findings_ep(Path(id): Path<String>, Query(q): Query<FindingsQuery>) -> ApiResult {
+    let out = crate::packet_findings::scan(&id, q.limit.unwrap_or(500), q.baseline.as_deref())
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}// ---- saved capture views (保存的搜索视图) ----
 /// GET /packet-views — saved reusable search filters.
 async fn views_list_ep() -> ApiResult {
     let out = crate::packet_views::list_json()
@@ -4381,6 +4410,10 @@ fn api_router() -> Router {
         .route(
             "/profiles/:id/packet-archives/:name/load",
             post(archive_load_ep),
+        )
+        .route(
+            "/profiles/:id/packet-findings",
+            get(packet_findings_ep),
         )
         .route("/packet-archives", get(archive_list_ep))
         .route("/packet-archives/:name", delete(archive_delete_ep))

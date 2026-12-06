@@ -69,7 +69,7 @@ pub async fn run_for(profile_id: &str) -> Result<CoherenceReport> {
         .proxy_id
         .as_deref()
         .filter(|id| !id.is_empty())
-        .and_then(proxy::latest_test)
+        .and_then(proxy::latest_geo_test)
         .or_else(|| {
             stored
                 .meta
@@ -77,7 +77,7 @@ pub async fn run_for(profile_id: &str) -> Result<CoherenceReport> {
                 .as_ref()
                 .map(|p| p.id.as_str())
                 .filter(|id| !id.is_empty())
-                .and_then(proxy::latest_test)
+                .and_then(proxy::latest_geo_test)
         })
         .map(|snap| snap.ip)
         .filter(|ip| !ip.is_empty());

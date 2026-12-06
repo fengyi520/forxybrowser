@@ -76,6 +76,19 @@ impl Tracker {
                 }
                 _ = rx.recv() => {
                     reason = "graceful-killed";
+                    // Windows 上 `taskkill /PID`（不带 /F）只是投一个 WM_CLOSE。
+                    // 自动化客户端在 stop 之前往往已经关掉了所有标签页，Chromium
+                    // 没有窗口可以收这条消息，于是每次收尾都必然滑到 5s 后的强杀：
+                    // 一个「优雅关闭」从头到尾没成功过一次。CDP 的 Browser.close
+                    // 不依赖窗口，先走它；失败或超时再回落到原来的窗口消息路径。
+                    let cdp_url = Tracker::shared()
+                        .cdp(&profile_id)
+                        .map(|info| info.web_socket_debugger_url);
+                    if let Some(url) = cdp_url {
+                        if try_cdp_browser_close(&url).await {
+                            eprintln!("[launcher] CDP Browser.close accepted for {profile_id}");
+                        }
+                    }
                     #[cfg(unix)]
                     {
                         if let Some(p) = child.id() {
@@ -105,7 +118,22 @@ impl Tracker {
                         Ok(res) => { exit_status = res.ok(); }
                         Err(_) => {
                             reason = "hard-killed";
-                            let _ = child.kill().await;
+                            // 只杀了主进程等于没关窗口：Chromium 是多进程架构，
+                            // 主进程一死就再没人回收它拉起的 renderer/gpu/utility
+                            // 子进程，它们变成孤儿继续占着内存和 user-data 目录。
+                            // 注册这类连续启动几十个窗口的场景里，孤儿越积越多，
+                            // 下一次启动被拖慢，最终 CDP 迟迟不就绪。整棵树一起杀
+                            // 才是真的关掉了这个窗口。
+                            #[cfg(windows)]
+                            {
+                                if !kill_tree(tracked_pid) {
+                                    let _ = child.kill().await;
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = child.kill().await;
+                            }
                             let _ = child.wait().await;
                         }
                     }
@@ -290,15 +318,56 @@ pub fn kill_all_sync() {
         let g = Tracker::shared().inner.lock().unwrap_or_else(|p| p.into_inner());
         g.values().map(|e| e.pid).collect()
     };
+    // 与 track() 的收尾路径保持一致：关窗口就要连子进程树一起关，否则 launcher
+    // 退出时留下一堆 renderer 孤儿，下次启动的 orphan sweep 才补收。
     for pid in pids {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string()])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let _ = kill_tree(pid);
     }
+}
+
+/// Best-effort CDP `Browser.close` against a profile's DevTools endpoint.
+///
+/// 返回 `true` 表示命令已送达（引擎随后会自己退出）。返回 `false` 的常见原因：
+/// profile 没有 CDP 端点（UI 启动、DevToolsActivePort 从未出现）、握手超时、
+/// 或 socket 已被引擎自己断开。调用方拿到 `false` 时继续走窗口消息 + 强杀，
+/// 所以这里不区分失败原因。
+///
+/// 存在的理由：`taskkill /PID`（不带 `/F`）只是投一个 WM_CLOSE，而没有窗口的
+/// Chromium 收不到它 —— 自动化场景下「优雅关闭」几乎必然失败，每个窗口都靠
+/// 5s 强杀收尾。
+async fn try_cdp_browser_close(web_socket_url: &str) -> bool {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    // 握手单独限时：端口可能已被 accept 但引擎还没起好，裸等会把整条关闭
+    // 链路一起挂住。
+    let ws = match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio_tungstenite::connect_async(web_socket_url),
+    )
+    .await
+    {
+        Ok(Ok((ws, _))) => ws,
+        _ => return false,
+    };
+
+    let (mut sink, mut stream) = ws.split();
+    if sink
+        .send(Message::Text(
+            r#"{"id":1,"method":"Browser.close"}"#.into(),
+        ))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    // 引擎受理后会主动断开连接。读到流结束或等到我方超时都算已送达 ——
+    // 真正的退出确认交给调用方的 `child.wait()`。
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while stream.next().await.is_some() {}
+    })
+    .await;
+    true
 }
 
 #[cfg(windows)]

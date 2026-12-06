@@ -484,7 +484,7 @@ function RunDialog({ template, onClose }: { template: ReplayTemplate; onClose: (
       const r = await replayRun(profileId, template.id, undefined);
       setResult(r);
       if (r.auth_required) {
-        toast.info("检测到登录态失效（401/3xx）— 请去该环境浏览器重新登录一次");
+        toast.info("检测到登录态失效（401/403）— 请去该环境浏览器重新登录一次");
       } else if (r.ok) {
         toast.ok(`重放成功 HTTP ${r.status ?? "?"}`);
       } else {
@@ -547,9 +547,18 @@ function RunDialog({ template, onClose }: { template: ReplayTemplate; onClose: (
             {result.auth_required && (
               <Alert
                 status="warning"
-                title="登录态可能已失效（401/403/302）"
+                title="登录态可能已失效（401/403）"
               >
                 去该环境的浏览器窗口里重新登录一次，再回来重放即可（cookie 自动保鲜，无需改模板）。
+              </Alert>
+            )}
+            {result.missing_vars_hint && <Alert status="warning" title={result.missing_vars_hint} />}
+            {(result.dropped_headers?.names?.length ?? 0) > 0 && (
+              <Alert
+                status="information"
+                title={`没有发出这些请求头：${(result.dropped_headers?.names ?? []).join(", ")}`}
+              >
+                {result.dropped_headers?.reason}
               </Alert>
             )}
             {result.error && <Alert status="error" title={`执行错误: ${result.error}`} />}

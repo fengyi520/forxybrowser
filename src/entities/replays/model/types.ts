@@ -78,6 +78,10 @@ export type ReplayRunResult = {
   time_ms?: number;
   profile_id?: string;
   template_id?: string;
+  /** 模板里写了 `{{占位符}}`、变量表里却没有的：已按空值发出，这里点名。 */
+  missing_vars_hint?: string;
+  /** 抓包记录里已脱敏（********）的请求头：没有发出，需要的话在模板里补真实值。 */
+  dropped_headers?: { names: string[]; reason?: string };
 };
 
 export type ReplayBatchResult = {

@@ -311,7 +311,7 @@ function MonitorSettings({
             label={t("Probe timeout (seconds)")}
             type="number"
             value={String(cfg.timeout_secs)}
-            onChange={(v) => patch({ timeout_secs: num(v, 12) })}
+            onChange={(v) => patch({ timeout_secs: num(v, 15) })}
           />
           <Field
             label={t("Park after N failures")}

@@ -976,6 +976,25 @@ server.tool(
 );
 
 server.tool(
+  "scan_packet_findings",
+  "Scan a profile's current capture buffer for anomalies WITHOUT building a test case: 5xx responses, failed requests, unseen domains, latency regressions and request spikes. Read-only. Pass 'baseline' (an archive name) to also get relative signals (new domains / slower endpoints / spikes); without it only absolute signals are reported. Findings never decide pass/fail — assertions do.",
+  {
+    profile_id: z.string(),
+    limit: z.number().int().positive().max(20000).optional(),
+    baseline: z.string().optional(),
+  },
+  async ({ profile_id, limit, baseline }) => {
+    const qs = new URLSearchParams();
+    if (limit) qs.set("limit", String(limit));
+    if (baseline) qs.set("baseline", baseline);
+    const q = qs.toString();
+    return text(
+      await api(`/profiles/${profile_id}/packet-findings${q ? `?${q}` : ""}`),
+    );
+  },
+);
+
+server.tool(
   "export_test_report",
   "Render a test case's last run (and, if provided, a matrix result) as a self-contained HTML report, save it under the data root's reports/ directory, and return the file path. Attach it to tickets or CI artifacts as-is.",
   { case_id: z.string() },

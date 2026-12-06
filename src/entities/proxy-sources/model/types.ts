@@ -180,7 +180,9 @@ export const emptySubscription = (): Subscription => ({
 export const defaultHealthConfig = (): HealthConfig => ({
   enabled: true,
   interval_secs: 300,
-  timeout_secs: 12,
+  // 15s floor matches the backend's MIN_PROBE_SECS: residential exits need
+  // 8–24 s just to dial, so 12 s reported live nodes as dead.
+  timeout_secs: 15,
   isolate_after: 3,
   recover_after: 1,
   concurrency: 8,

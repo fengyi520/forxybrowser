@@ -10,9 +10,14 @@ pub struct Settings {
     /// Theme: "dark" (default) or "light".
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// UI language: "en" (default) or "zh".
+    /// UI language: "zh" (default) or "en".
     #[serde(default = "default_language")]
     pub language: String,
+    /// Set once this file's UI language has been reconciled with the Chinese
+    /// default (see `migrate_language`). Every settings file written by an
+    /// older build lacks it.
+    #[serde(default)]
+    pub language_migrated: bool,
     /// Geo-IP checker provider used by the proxy "Test" button.
     /// One of "ip-api.com" | "ipapi.co" | "ipwho.is" | "ippure".
     #[serde(default)]
@@ -465,7 +470,26 @@ fn default_theme() -> String {
 }
 
 fn default_language() -> String {
-    "en".into()
+    "zh".into()
+}
+
+/// Carry a settings file over to the Chinese UI default. Older builds
+/// defaulted the language to English and saved that default into every
+/// settings file: any settings change round-trips the whole struct, and so
+/// does finishing onboarding. So a stored "en" is that leftover, not a
+/// choice, until the file says otherwise — and after that an "en" picked on
+/// purpose is kept, because by then the flag is set.
+///
+/// Applied on every load and persisted by the next save, so it is idempotent
+/// whether or not anything was written back yet.
+fn migrate_language(s: &mut Settings) {
+    if s.language_migrated {
+        return;
+    }
+    s.language_migrated = true;
+    if s.language == "en" {
+        s.language = default_language();
+    }
 }
 
 fn default_minimize_to_tray() -> bool {
@@ -514,6 +538,7 @@ pub fn load() -> Result<Settings> {
             browser_path: None,
             theme: default_theme(),
             language: default_language(),
+            language_migrated: true,
             geo_checker: Some("ip-api.com".into()),
             screen_resolution_mode: Some("fingerprint".into()),
             helper_enabled: default_true(),
@@ -546,7 +571,9 @@ pub fn load() -> Result<Settings> {
         });
     }
     let body = vault::read_text(&path).or_else(|_| fs::read_to_string(&path)).unwrap_or_default();
-    store::parse_json_or_backup(&path, &body)
+    let mut s: Settings = store::parse_json_or_backup(&path, &body)?;
+    migrate_language(&mut s);
+    Ok(s)
 }
 
 /// Load settings, generating + persisting the API JWT secret if it's

@@ -1,8 +1,14 @@
 export type Settings = {
   browser_path: string | null;
   theme: string;
-  /** UI language: "en" (default) or "zh". */
+  /** UI language: "zh" (default) or "en". */
   language?: string;
+  /**
+   * Set once the stored language has been carried over to the Chinese default.
+   * Files written by older builds lack it: their "en" was that build's default,
+   * not a choice. Round-trips with the rest of the settings; never set by hand.
+   */
+  language_migrated?: boolean;
   geo_checker?: string | null;
   /** Optional IPQualityScore key; when present, proxy tests enrich the geo result with fraud_score + vpn/tor/hosting flags. */
   ip_quality_key?: string | null;

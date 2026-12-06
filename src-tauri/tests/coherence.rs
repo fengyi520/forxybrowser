@@ -973,15 +973,17 @@ fn console_query_grammar_parses_like_the_console() {
     assert_eq!(q.status.as_deref(), Some(">=400"));
     assert_eq!(q.domain.as_deref(), Some("api.example.com"));
     assert_eq!(q.method.as_deref(), Some("POST"), "方法统一大写");
-    assert_eq!(q.mime.as_deref(), Some("json"));
+    assert_eq!(q.kind.as_deref(), Some("json"));
+    assert!(q.mime.is_none(), "资源类型与 MIME 独立");
     assert_eq!(q.limit, Some(30));
     assert!(q.q.is_none(), "全是结构化条件时没有自由文本");
 
-    // 大小/耗时带单位；body: 是显式全文词
+    // 大小/耗时带单位；body: 仅搜索请求载荷和响应正文
     let q = ps::parse_console_query("larger-than:2kb slower-than:1s body:signature login", None);
     assert_eq!(q.min_size, Some(2048));
     assert_eq!(q.slower_than, Some(1000));
-    assert_eq!(q.q.as_deref(), Some("signature login"));
+    assert_eq!(q.body.as_deref(), Some("signature"));
+    assert_eq!(q.q.as_deref(), Some("login"));
 
     // 认不出的前缀整条当关键词（与前端 search.ts 一致）
     let q = ps::parse_console_query("weird:thing status:5xx", None);
@@ -1446,11 +1448,14 @@ fn packet_capture_targets_includes_persisted_jsonl() {
     let targets2 = forxybrowser_lib::packet_capture::capture_targets();
     assert!(!targets2.iter().any(|id| id == "notes"));
 
-    // 抓包默认不限制条数（0 = unlimited，不再有 500 条硬上限）
-    assert_eq!(
-        forxybrowser_lib::packet_capture::PacketCaptureConfig::default().buffer_size,
-        0
-    );
+    // 抓包的主存储是磁盘，内存只留最近 2000 条热窗口：旧默认 0（不限制）
+    // 跑一晚上能把 RSS 吃满。
+    let cfg = forxybrowser_lib::packet_capture::PacketCaptureConfig::default();
+    assert_eq!(cfg.buffer_size, 2000);
+    // 全量落盘是默认行为（内存窗口之外的历史只在 JSONL 上）。
+    assert!(cfg.persist, "packet capture must persist to JSONL by default");
+    // body 一条不砍：0 = 不截断。内存那份由条数 + max_total_bytes 兜底。
+    assert_eq!(cfg.max_body_bytes, 0, "bodies must never be truncated");
 
     set_data_root(None);
     let _ = fs::remove_dir_all(&root);
@@ -2690,7 +2695,12 @@ fn jsonl_sink_buffers_and_flushes_on_one_handle() {
     // 重开句柄（模拟 sink 被关闭后重新打开）→ append 模式，旧内容保留
     drop(sink);
     let mut again = JsonlSink::open(&path).expect("reopen");
+    // 体积计数必须从文件实际大小续上：从 0 起算会让轮转永远不触发，
+    // 文件涨到几 GB 也不动一下（轮转闸门只看 size_bytes）。
+    assert_eq!(again.size_bytes(), read(&path).len() as u64);
+    let before = again.size_bytes();
     again.append_line("{\"i\":4}");
+    assert_eq!(again.size_bytes(), before + 8, "行尾换行也要计入体积");
     again.flush();
     assert_eq!(read(&path).lines().count(), 5);
 
@@ -4865,4 +4875,101 @@ fn schedule_action_wire_format_accepts_test_case() {
     assert_eq!(out["kind"], "test_case");
     assert_eq!(out["case_id"], "c1");
     assert_eq!(out["fail_on_assertion"], true);
+}
+
+/// 新标签页能不能打开，取决于 `fetch_intercept` 的事件循环收不收得到
+/// `Target.attachedToTarget`：丢一条，那个标签页就永久停在
+/// `waitForDebuggerOnStart` 的冻结态，而且没有任何东西会报错 —— 表现为
+/// "老标签页正常、新标签页打不开"。
+///
+/// 所以那条循环**必须**用 `recv_strict`（把 `Lagged` 交回调用方），不能退回
+/// `recv`（静默 skip），并且 `Lagged` 必须直接返回 Err 触发重建。
+#[test]
+fn intercept_never_swallows_lagged_events() {
+    let src = include_str!("../src/fetch_intercept.rs");
+    assert!(
+        src.contains("events.recv_strict()"),
+        "fetch_intercept 必须用 recv_strict 读 CDP 事件总线"
+    );
+    assert!(
+        !src.contains("events.recv()"),
+        "发现 events.recv()：它会静默跳过 Lagged。丢掉一条 attachedToTarget 就是一个永久空白的标签页，请用 recv_strict"
+    );
+    assert!(
+        src.contains("Recv::Lagged(n)"),
+        "Lagged 必须被显式处理（返回 Err 触发重建），不能只匹配 Recv::Event"
+    );
+    // 解冻路径必须集中在一个 helper 里：分散成多处 await 的话，任意一处卡住
+    // 都会让后面所有新标签页陪葬。
+    assert!(
+        src.contains("fn resume_target"),
+        "缺少 resume_target：放行被冻结 target 的唯一入口"
+    );
+    assert!(
+        src.matches("resume_target(&worker.conn").count() >= 3,
+        "attachedToTarget 的放行点少于 3 处，可能被改回了内联 await"
+    );
+}
+
+/// "worker 不会变成僵尸"的全部依靠只有两样：连接死亡必须能叫醒订阅者，
+/// 以及没人说话时必须有人主动去问。
+#[test]
+fn cdp_worker_has_a_death_signal_and_a_watchdog() {
+    let conn = include_str!("../src/cdp_conn.rs");
+    assert!(
+        conn.contains("lock_events().take()"),
+        "mark_dead 必须 take 掉事件总线发送端：不这么做订阅者永远等不到 Closed，recv 永久阻塞"
+    );
+    assert!(
+        conn.contains("fn lock_events"),
+        "缺少 lock_events（事件总线需要可关闭）"
+    );
+    let fi = include_str!("../src/fetch_intercept.rs");
+    assert!(
+        fi.contains("health.tick()"),
+        "worker 缺少心跳：socket 静默死亡时 recv_strict 会永久阻塞，既不报错也不重建"
+    );
+    assert!(
+        fi.contains("Target.getTargets"),
+        "心跳必须发主动探针 —— 只查 is_closed() 发现不了半开连接（reader 还安静地卡在 stream.next）"
+    );
+    assert!(
+        fi.contains("CDP connection died mid-session"),
+        "心跳分支必须返回 Err 才能触发 run_worker 重建"
+    );
+    assert!(
+        fi.contains("CloseConnOnDrop"),
+        "worker_once 必须确定性关闭连接，否则重建时旧连接的 autoAttach 还挂着"
+    );
+}
+
+/// 心跳只能发现"连接死了"，发现不了"循环体卡住"：`select!` 里的 health 分支
+/// 要等循环转回 `select!` 才会被评估，而循环体里任何一个不设超时的数据面调用
+/// （`continueRequest` / `fulfillRequest`）等不到回包，循环就永远回不去 —— 不报错、
+/// 不重建，之后每个新标签页都冻在 `Target.attachedToTarget` 的队尾。所以必须有一个
+/// **不在循环里**的任务盯着"循环有多久没转完一圈"。
+#[test]
+fn intercept_loop_has_a_stall_watchdog() {
+    let fi = include_str!("../src/fetch_intercept.rs");
+    assert!(
+        fi.contains("const LOOP_STALL"),
+        "worker 缺少循环体卡死阈值"
+    );
+    assert!(
+        fi.contains("struct StallWatchdog"),
+        "看门狗必须随 worker_once 返回一起停掉（Drop 里 abort），否则旧 worker 的看门狗会掐掉新连接"
+    );
+    assert!(
+        fi.contains("closing the connection so it is rebuilt"),
+        "看门狗必须关连接：卡住的那次调用拿到错误返回，循环才会回到 select! 去重建"
+    );
+    assert!(
+        fi.contains("LOOP_ALIVE_TICK"),
+        "循环在 select! 里空等时必须报平安，否则空闲的 worker 会被看门狗误杀"
+    );
+    // 规则表变更后的重发是控制面调用：和 attach 路径一样必须有上限。
+    assert!(
+        fi.contains("call_on_timeout(Some(s), \"Fetch.enable\""),
+        "bp_tick 里重发 Fetch.enable 没有超时：一个不应答的 session 会把判决和新标签页一起钉住"
+    );
 }

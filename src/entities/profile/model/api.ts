@@ -99,11 +99,18 @@ export const syncClosePanel = () => invoke<void>("sync_close_panel");
 
 export type HelperField = { kind: string; select: boolean; x: number; y: number };
 export type HelperReport = { fields: HelperField[] } | null;
+export type HelperReadback = { kind: string; value: string | null };
 
 export const helperProfiles = () => invoke<string[]>("helper_profiles");
 export const helperFields = (profile: string) => invoke<HelperReport>("helper_fields", { profile });
 /** Returns how many windows were told to fill — the whole group, when in one. */
 export const helperFill = (profile: string) => invoke<number>("helper_fill", { profile });
+/** Mask the fields the operator left unchecked; returns how many were masked. */
+export const helperMaskFields = (profile: string, kinds: string[]) =>
+  invoke<number>("helper_mask_fields", { profile, kinds });
+/** Restore those masks and read back what got typed (CDP, read-only). */
+export const helperRestoreAndRead = (profile: string) =>
+  invoke<HelperReadback[]>("helper_restore_and_read", { profile });
 export const helperShow = (profile: string) => invoke<void>("helper_show", { profile });
 export const helperClose = () => invoke<void>("helper_close");
 /** The operator closed the panel — a refusal about this page only. */

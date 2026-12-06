@@ -551,6 +551,9 @@ async fn run_worker(
     ready: watch::Sender<bool>,
 ) {
     let mut backoff_ms = 300u64;
+    // 与 fetch_intercept 的 worker 同因：「端点已消失」是终止性错误，重试没
+    // 有意义，只会在 launcher 日志里刷屏，并让 wait_worker_ready 每次都白等满。
+    let mut gone_streak = 0u32;
     loop {
         if *cancel.borrow() {
             return;
@@ -561,6 +564,17 @@ async fn run_worker(
                 eprintln!("[traffic-stats] worker {profile_id}: {error}");
                 if *cancel.borrow() {
                     return;
+                }
+                if error.to_string().contains("no active CDP endpoint") {
+                    gone_streak += 1;
+                    if gone_streak >= 3 {
+                        eprintln!(
+                            "[traffic-stats] worker {profile_id}: endpoint gone {gone_streak}x — worker exits instead of retrying"
+                        );
+                        return;
+                    }
+                } else {
+                    gone_streak = 0;
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}

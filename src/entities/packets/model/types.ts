@@ -29,6 +29,11 @@ export type PacketSummary = {
   protocol?: string | null;
   /** WebSocket / SSE 记录的连接 id（= CDP requestId，同 WsFrame.ws_id）。老数据没有。 */
   ws_id?: string | null;
+  /**
+   * 请求已发出、还没结束（响应没回来 / 长连接还开着）。收尾时同一条记录原地
+   * 更新，不是新纪录 —— 界面上别把它当新行顶上去。
+   */
+  pending?: boolean;
 };
 
 /** HAR-shaped phase breakdown in ms; -1 = not applicable for this request. */
@@ -66,6 +71,11 @@ export type PacketRecord = PacketSummary & {
    * 回答「这个请求为什么会出现」——只有 URL 判不出是业务代码发的还是 SDK 发的。
    */
   initiator?: { type?: string; url?: string; stack?: string[] } | null;
+  /**
+   * 响应体没取到的原因（被浏览器淘汰 / 流式响应 / 超出缓冲）。**不是请求失败**：
+   * 状态码、耗时都正常，只是正文看不了。老数据没有。
+   */
+  body_missing?: string | null;
 };
 
 export type PacketCaptureConfig = {

@@ -78,11 +78,16 @@ pub fn save_view(name: &str, query: PacketQuery) -> Result<SavedView> {
         query,
         created_at: chrono::Utc::now().to_rfc3339(),
     };
-    // 同名 → 替换（保留原 id，别让"保存视图"变成一堆同名项）
-    if let Some(existing) = st.views.iter_mut().find(|v| v.name == name) {
+    let replaced = st.views.iter_mut().find(|v| v.name == name).map(|existing| {
         existing.query = view.query.clone();
         existing.created_at = view.created_at.clone();
-        return Ok(existing.clone());
+        existing.clone()
+    });
+    // 同名覆盖也要落盘：以前这条分支直接 return，改过的筛选条件只活在内存里，
+    // 重启应用就退回旧的条件。
+    if let Some(existing) = replaced {
+        save(&st)?;
+        return Ok(existing);
     }
     st.views.push(view.clone());
     save(&st)?;

@@ -24,7 +24,9 @@ mod captcha;
 pub mod coherence;
 mod cookie_formats;
 mod cookies;
-mod detect;
+/// pub：集成测试（tests/new_tab_live.rs）要在真机上跑一遍完整的指纹采集脚本
+/// （`detect::run`）—— 指纹检测页转不转圈，取决于它能否及时带着结果回来。
+pub mod detect;
 mod extensions;
 pub mod fetch_intercept;
 pub mod packet_capture;
@@ -43,7 +45,8 @@ pub mod test_case;
 /// pub：集成测试（tests/coherence.rs）覆盖脱敏与非图片内容的摘要口径；
 /// lib 单测在 Windows 上挂不上（`[lib] test = false`），约定走 tests/。
 pub mod packet_ai;
-mod packet_replay;
+/// pub：集成测试（tests/）要覆盖模板保存 / 导出 cURL 与 Python / 从抓包记录建模板。
+pub mod packet_replay;
 mod fingerprints;
 /// pub：集成测试（tests/traffic_stats_live.rs）要让**应用自己的启动路径**起一个
 /// 临时窗口来验证轻量流量观察者会自动跟上它 —— 直接调 `launch_profile_opts`，
@@ -66,7 +69,9 @@ pub mod scheduler;
 /// pub：集成测试（tests/agent_sessions.rs）用真实会话文件跑增删改查，
 /// 因为该模块没有单元测试入口（见 Cargo.toml `[lib] test = false`）。
 pub mod sessions;
-mod settings;
+/// pub：集成测试（tests/settings_language.rs）用临时配置根验证 UI 语言的
+/// 一次性迁移；lib 单测挂不上（`[lib] test = false`），约定走 tests/。
+pub mod settings;
 mod spawn;
 mod accounts;
 mod sms;
@@ -108,7 +113,8 @@ pub use store::set_data_root;
 /// Test-only override of the config root (where net-rules.json lives).
 pub use store::set_config_root_for_test;
 mod sync_bus;
-mod sync_tabs;
+/// pub：真机集成测试要组一个同步组、验证镜像标签页从主文档起就在抓包范围内。
+pub mod sync_tabs;
 mod trash;
 mod vault;
 mod webhook;
@@ -1854,17 +1860,142 @@ async fn helper_fill(profile: String) -> Result<usize, String> {
     }
 }
 
-/// Opens (or re-focuses) the helper panel for one profile.
+/// Temporarily make the fields the operator did NOT select read-only, so the
+/// engine's human-typing fill skips them. Returns how many fields were masked.
+///
+/// The engine reports fields by page position (`x`/`y`), not by selector, so
+/// masking goes through `elementFromPoint`. A field whose position is stale
+/// (page scrolled since the report) is skipped rather than failing the batch —
+/// the engine gets a chance to skip it on its own via the focus check.
+#[tauri::command]
+async fn helper_mask_fields(profile: String, kinds: Vec<String>) -> Result<usize, String> {
+    let report = bus()
+        .await?
+        .helper_fields(&profile)
+        .ok_or_else(|| "no helper report for this profile".to_string())?;
+    let fields = report
+        .get("fields")
+        .and_then(|f| f.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let selected: Vec<&str> = kinds.iter().map(|s| s.as_str()).collect();
+    let mask: Vec<(i64, i64, bool)> = fields
+        .iter()
+        .filter_map(|f| {
+            let kind = f.get("kind")?.as_str()?;
+            // Only mask fields the operator left unchecked.
+            if selected.iter().any(|k| *k == kind) {
+                return None;
+            }
+            let x = f.get("x")?.as_i64()?;
+            let y = f.get("y")?.as_i64()?;
+            Some((x, y, f.get("select").and_then(|s| s.as_bool()).unwrap_or(false)))
+        })
+        .collect();
+    if mask.is_empty() {
+        return Ok(0);
+    }
+
+    // JS puts the original readonly flag on the element itself so restore can
+    // find it without a second lookup. A field we cannot resolve is counted as
+    // unmasked; its value is left alone.
+    let expr = format!(
+        "(() => {{ const items = {}; let masked = 0; \
+         for (const it of items) {{ \
+           const el = document.elementFromPoint(it.x, it.y); \
+           if (!el) continue; \
+           const f = el.closest('input, textarea, select, [contenteditable]') || el; \
+           if (!f || f.dataset.fxHelperMask === '1') continue; \
+           f.dataset.fxHelperMask = '1'; \
+           f.dataset.fxHelperHadRo = f.readOnly ? '1' : '0'; \
+           if ('readOnly' in f) {{ try {{ f.readOnly = true; }} catch (e) {{}} }} \
+           masked++; \
+         }} \
+         return masked; }})()",
+        json!(mask.iter().map(|(x, y, _)| json!({ "x": x, "y": y })).collect::<Vec<_>>())
+    );
+    let v = cdp_min::evaluate(&profile, &expr)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(v.as_u64().unwrap_or(0) as usize)
+}
+
+/// Undo `helper_mask_fields` and read back what the engine typed. Returns one
+/// `{kind, value}` per field, with `value: null` where no element could be found.
+/// Read-only: the CDP call only reads DOM values and restores attributes.
+#[tauri::command]
+async fn helper_restore_and_read(profile: String) -> Result<Value, String> {
+    let report = bus()
+        .await?
+        .helper_fields(&profile)
+        .ok_or_else(|| "no helper report for this profile".to_string())?;
+    let fields = report
+        .get("fields")
+        .and_then(|f| f.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let points: Vec<(String, i64, i64)> = fields
+        .iter()
+        .filter_map(|f| {
+            Some((
+                f.get("kind")?.as_str()?.to_string(),
+                f.get("x")?.as_i64()?,
+                f.get("y")?.as_i64()?,
+            ))
+        })
+        .collect();
+
+    let expr = format!(
+        "(() => {{ \
+           document.querySelectorAll('[data-fx-helper-mask=\"1\"]').forEach(f => {{ \
+             if (f.dataset.fxHelperHadRo !== '1') {{ try {{ f.readOnly = false; }} catch (e) {{}} }} \
+             delete f.dataset.fxHelperMask; delete f.dataset.fxHelperHadRo; \
+           }}); \
+           const out = []; \
+           for (const it of {}) {{ \
+             const el = document.elementFromPoint(it.x, it.y); \
+             const f = el && (el.closest('input, textarea, select, [contenteditable]') || el); \
+             const v = f ? (f.value !== undefined && f.value !== null ? f.value : (f.innerText || '')) : null; \
+             out.push({{kind: it.kind, value: v}}); \
+           }} \
+           return out; }})()",
+        json!(points.iter().map(|(k, x, y)| json!({ "kind": k, "x": x, "y": y })).collect::<Vec<_>>())
+    );
+    cdp_min::evaluate(&profile, &expr)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Opens the helper panel for one profile, pinned to the bottom-right of the
+/// primary display. Centred it covered whatever the operator was reading.
 fn open_helper_panel(app: &tauri::AppHandle, profile: &str) {
     use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
     if let Some(w) = app.get_webview_window("helper-panel") {
-        let _ = w.set_focus();
+        // Show only: focusing here would steal the keyboard mid-form.
+        let _ = w.show();
         return;
     }
+    let (x, y) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let scale = m.scale_factor();
+            let p = m.position().to_logical::<i32>(scale);
+            let s = m.size().to_logical::<i32>(scale);
+            // 16px margin plus room for the taskbar.
+            (
+                (p.x + s.width.saturating_sub(316)) as f64,
+                (p.y + s.height.saturating_sub(214)) as f64,
+            )
+        })
+        .unwrap_or((0.0, 0.0));
     let url = format!("index.html#/?helperPanel={profile}");
     if let Err(e) = WebviewWindowBuilder::new(app, "helper-panel", WebviewUrl::App(url.into()))
         .title("Shard Helper")
         .inner_size(300.0, 150.0)
+        .position(x, y)
         .resizable(false)
         .always_on_top(true)
         .decorations(false)
@@ -2604,6 +2735,11 @@ fn settings_save(mut value: settings::Settings) -> Result<(), String> {
     // Lock spans load→merge→save so a concurrent engine pick / agent-tool
     // write cannot be reverted by this form's snapshot.
     let _g = settings::io_lock();
+    // Whatever language the form saves is what the UI showed or the user just
+    // picked — never the leftover older builds wrote — so mark it as past the
+    // legacy migration even if a client did not round-trip the flag. Without
+    // this an English picked on purpose would be undone on the next load.
+    value.language_migrated = true;
     // Owned by the migration, not the form — which round-trips the whole struct
     // and would reset it while the data sits on another disk.
     if let Ok(cur) = settings::load() {
@@ -2966,6 +3102,24 @@ fn packet_archive_snapshot(name: String) -> Result<Value, String> {
 #[tauri::command]
 fn packet_compare_archives(baseline: String, current: String) -> Result<Value, String> {
     crate::packet_compare::compare_archives(&baseline, &current).map_err(|e| e.to_string())
+}
+
+// ---- 自动异常发现（断言之外的雷达） ----
+
+/// Scan the current capture buffer for anomalies (5xx / failed requests /
+/// new domains / latency regressions / request spikes) without building a
+/// test case first (REST GET /profiles/:id/packet-findings).
+///
+/// `baseline` 给一个归档名才做相对判断（新域名 / 延迟劣化 / 请求尖峰）；
+/// 不给就只报绝对信号。
+#[tauri::command]
+async fn packet_findings(
+    profile_id: String,
+    limit: Option<usize>,
+    baseline: Option<String>,
+) -> Result<Value, String> {
+    crate::packet_findings::scan(&profile_id, limit.unwrap_or(500), baseline.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 // ---- 保存的搜索视图 ----
@@ -3416,9 +3570,11 @@ fn packet_export_har_to_file(profile_id: String, path: String) -> Result<usize, 
 ///
 /// 为什么不是「每格式一个命令」：真正会出错的是口径、脱敏、体量这三件事，
 /// 所以它们是参数；格式只是最后那个 `match`。
+///
+/// `async`：几百 MB 的导出要写一阵，同步命令跑在主线程上会把界面冻住。
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn packet_export(
+async fn packet_export(
     profile_id: String,
     path: String,
     format: String,
@@ -3443,6 +3599,44 @@ fn packet_export(
     crate::packet_capture::export_to_file(
         &profile_id,
         &path,
+        &format,
+        &scope,
+        q.as_ref(),
+        ids.as_deref(),
+        &opts,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 导出前的体量预估：与 `packet_export` 同口径、同序列化，只累计字节数不落盘。
+/// 界面上的「约 N MB」以前是前端拿传输字节乘系数估的，与实际写出体积差十几倍。
+///
+/// `async`：大缓冲区要把每条记录都过一遍，别在主线程上做。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn packet_export_estimate(
+    profile_id: String,
+    format: String,
+    scope: String,
+    query: Option<Value>,
+    ids: Option<Vec<String>>,
+    bodies: Option<bool>,
+    redact: Option<bool>,
+    dedupe: Option<bool>,
+) -> Result<Value, String> {
+    let q: Option<crate::packet_capture::PacketQuery> = match query {
+        Some(v) if !v.is_null() => {
+            Some(serde_json::from_value(v).map_err(|e| format!("invalid query: {e}"))?)
+        }
+        _ => None,
+    };
+    let opts = crate::packet_capture::ExportOptions {
+        bodies: bodies.unwrap_or(true),
+        redact: redact.unwrap_or(true),
+        dedupe: dedupe.unwrap_or(false),
+    };
+    crate::packet_capture::estimate_export(
+        &profile_id,
         &format,
         &scope,
         q.as_ref(),
@@ -4811,6 +5005,8 @@ pub fn run() {
             helper_profiles,
             helper_fields,
             helper_fill,
+            helper_mask_fields,
+            helper_restore_and_read,
             helper_show,
             helper_close,
             helper_dismiss,
@@ -4924,6 +5120,7 @@ pub fn run() {
             har_baseline_delete,
             packet_archive_snapshot,
             packet_compare_archives,
+            packet_findings,
             packet_views_list,
             packet_views_save,
             packet_views_delete,
@@ -4976,6 +5173,7 @@ pub fn run() {
             packet_export_har,
             packet_export_har_to_file,
             packet_export,
+            packet_export_estimate,
             write_text_file,
             replay_list,
             replay_get,

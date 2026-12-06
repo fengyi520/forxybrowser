@@ -227,20 +227,25 @@ async fn serve_one(client: &mut TcpStream, up: &Hop, bound: &Hop) -> Result<()> 
     let target = format!("{addr}:{port}");
 
     // Hop 1: browser → prepend(up) → bound proxy port.
+    // Both the outer timeout and the inner handshake error carry the hop label:
+    // `connect_hop` reports bare SOCKS5 rep codes, so without this context a
+    // "CONNECT refused (rep=0x4)" in the log cannot be attributed to a hop.
     let bound_addr = format!("{}:{}", bound.host, bound.port);
     let mut up_stream = timeout(
         Duration::from_secs(15),
         TcpStream::connect((up.host.as_str(), up.port)),
     )
     .await
-    .context("prepend connect timeout")??;
+    .context("hop1 prepend connect timeout")??;
     timeout(Duration::from_secs(15), connect_hop(&mut up_stream, up, &bound_addr))
         .await
-        .context("prepend handshake timeout")??;
+        .context("hop1 prepend handshake timeout")?
+        .with_context(|| format!("hop1 prepend {} -> {bound_addr}", up.host))?;
     // Hop 2: the same stream now sits at the bound proxy → real target.
     timeout(Duration::from_secs(20), connect_hop(&mut up_stream, bound, &target))
         .await
-        .context("bound handshake timeout")??;
+        .context("hop2 bound handshake timeout")?
+        .with_context(|| format!("hop2 bound {}:{} -> {target}", bound.host, bound.port))?;
 
     // Tell the browser the tunnel is up, then relay bytes both ways.
     client

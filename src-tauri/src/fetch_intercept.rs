@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,7 +39,7 @@ use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::cdp_conn::{CdpConn, CdpHandle, Timeout};
+use crate::cdp_conn::{CdpConn, CdpHandle, Recv, Timeout};
 use crate::process::Tracker;
 
 // ======================= rule model =======================
@@ -932,6 +933,14 @@ fn validate_bp_rule(r: &BreakpointRule) -> Result<()> {
     if !r.status.trim().is_empty() && r.stage != "response" {
         return Err(anyhow!("status 只在 stage=response 时有意义"));
     }
+    // 以前不校验写法：填错的状态码条件在匹配时被当成「不限制」，规则会停在
+    // 每一个响应上，用户还以为条件生效了。
+    if !r.status.trim().is_empty() && !crate::packet_capture::status_spec_valid(&r.status) {
+        return Err(anyhow!(
+            "状态码条件写法不对：`{}`。可填 404（精确）、4xx / 5xx（一类）、error、>=500、<300",
+            r.status.trim()
+        ));
+    }
     Ok(())
 }
 
@@ -1138,6 +1147,10 @@ fn bp_rule_matches(r: &BreakpointRule, url: &str, method: &str, rt: &str, status
     let st = r.status.trim();
     // `failed = false`：响应侧暂停意味着请求**拿到了**响应，CDP 层面的
     // net::ERR_* 不会出现在这里，所以 `status:error` 在这里等价于 >=400。
+    // 写法不合法的条件按「不命中」处理：保存时已经校验过，这里只兜住旧数据。
+    if !st.is_empty() && !crate::packet_capture::status_spec_valid(st) {
+        return false;
+    }
     if !st.is_empty() && !crate::packet_capture::status_matches(status, false, st) {
         return false;
     }
@@ -1224,6 +1237,76 @@ pub fn list_holds(profile_id: &str) -> Value {
     json!({ "profile_id": profile_id, "count": holds.len(), "holds": holds })
 }
 
+/// 待决记录里最多放多大的请求体（它要原样发给界面编辑）。
+const HOLD_POST_DATA_CAP: usize = 1024 * 1024;
+
+/// `Fetch.requestPaused` 里的请求体：小的时候是 `postData` 字符串，大了改用
+/// `postDataEntries`（分块、base64）。
+///
+/// 以前按 HAR 的形状读 `postData.text` —— 协议里没有这一层，请求侧断点的待决记录里
+/// 请求体永远是空的（实测 2026-12-05，内核 156）。
+///
+/// pub：集成测试（tests/fetch_intercept_bp.rs）覆盖两种形状。
+pub fn post_data_of(req: &Value) -> Option<String> {
+    if let Some(s) = req.get("postData").and_then(|v| v.as_str()) {
+        return Some(s.to_string());
+    }
+    let entries = req.get("postDataEntries")?.as_array()?;
+    let mut out: Vec<u8> = Vec::new();
+    for e in entries {
+        let Some(b) = e.get("bytes").and_then(|v| v.as_str()) else { continue };
+        match base64::engine::general_purpose::STANDARD.decode(b) {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(_) => return None,
+        }
+        if out.len() > HOLD_POST_DATA_CAP {
+            return None;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// 断点放行时发给 `Fetch.continueRequest` 的完整请求头（`[{name, value}]`）。
+///
+/// 这个参数是**整份替换**，不是合并：只发改动的那几个，原请求里其它头全被丢掉；值为空的
+/// 头会原样发成空头，不会被删掉（真机实测 2026-12-05：X-Keep 丢了、X-Drop 变成空头）。
+/// 所以从原请求头出发：和改动同名的（不分大小写）先摘掉，改动里值非空的再放回去 ——
+/// 改动里值为空就是「删掉这个头」。
+///
+/// pub：集成测试（tests/fetch_intercept_bp.rs）覆盖合并规则。
+pub fn merge_continue_headers(
+    original: &Value,
+    edits: &std::collections::BTreeMap<String, String>,
+) -> Value {
+    let mut merged: Vec<(String, String)> = Vec::new();
+    // 引擎给的是对象（名字 → 值）；万一是 `[{name, value}]` 数组也认。
+    match original {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(s) = v.as_str() {
+                    merged.push((k.clone(), s.to_string()));
+                }
+            }
+        }
+        Value::Array(list) => {
+            for h in list {
+                match (h.get("name").and_then(|v| v.as_str()), h.get("value").and_then(|v| v.as_str())) {
+                    (Some(k), Some(v)) if !k.is_empty() => merged.push((k.to_string(), v.to_string())),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    for (k, v) in edits {
+        merged.retain(|(name, _)| !name.eq_ignore_ascii_case(k));
+        if !v.is_empty() {
+            merged.push((k.clone(), v.clone()));
+        }
+    }
+    Value::Array(merged.into_iter().map(|(k, v)| json!({ "name": k, "value": v })).collect())
+}
+
 /// 造一条待决记录。请求侧 / 响应侧只差几个字段，共用一份去重 + 上限逻辑。
 #[allow(clippy::too_many_arguments)]
 fn make_hold(
@@ -1248,10 +1331,7 @@ fn make_hold(
             .and_then(|v| v.as_u64())
             .map(|n| n as u16),
         response_headers: params.get("responseHeaders").cloned().unwrap_or(Value::Null),
-        post_data: req
-            .pointer("/postData/text")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        post_data: post_data_of(req),
         rule_id: rule.id.clone(),
         rule_name: if rule.name.trim().is_empty() {
             rule.id.chars().take(8).collect()
@@ -1263,7 +1343,9 @@ fn make_hold(
     }
 }
 
-fn park_hold(profile_id: &str, hold: BreakpointHold) {
+/// 返回是否真的入了队。同一条请求的重复暂停事件返回 false —— 这种情况不该
+/// 再记一次命中。
+fn park_hold(profile_id: &str, hold: BreakpointHold) -> bool {
     let key = hold.key.clone();
     // Duplicate pause events for the same request are ignored, and the queue
     // is bounded: a runaway page must not pin unbounded memory while parked.
@@ -1271,7 +1353,7 @@ fn park_hold(profile_id: &str, hold: BreakpointHold) {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         let list = st.holds.entry(profile_id.to_string()).or_default();
         if list.iter().any(|h| h.key == key) {
-            return;
+            return false;
         }
         let mut evicted = None;
         if list.len() >= 64 {
@@ -1293,9 +1375,19 @@ fn park_hold(profile_id: &str, hold: BreakpointHold) {
                 reason: "TimedOut".to_string(),
             });
     }
+    true
 }
 
-/// 请求侧命中检查。命中则记一次 hit 并把记录塞进待决队列，返回 true
+/// 连接没了 = 停在上面的请求一起没了。devtools 会话断开时 Chromium 会把所有被
+/// Fetch 暂停的请求放行（或直接判失败），重连之后旧记录全是幽灵：界面里永远
+/// 「等待放行」，点放行也只是往新连接发一条对不上号的命令。
+fn drop_stale_holds(profile_id: &str) -> usize {
+    let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    st.bp_commands.remove(profile_id);
+    st.holds.remove(profile_id).map(|l| l.len()).unwrap_or(0)
+}
+
+/// 请求侧命中检查。命中则把记录塞进待决队列，返回 true
 /// （调用方必须**不**再对这次暂停发任何 CDP 命令 —— 暂停就这样挂着）。
 pub fn park_request_breakpoint(
     profile_id: &str,
@@ -1311,11 +1403,14 @@ pub fn park_request_breakpoint(
     let Some(rule) = match_breakpoint(profile_id, url, method, resource_type, None, "request") else {
         return false;
     };
-    bump_bp_hit(profile_id, &rule.id);
-    park_hold(
+    if !park_hold(
         profile_id,
         make_hold(key, request_id, session, &rule, "request", req, params),
-    );
+    ) {
+        return true;
+    }
+    // 入队成功才计命中：重复的暂停事件不再白加一次。
+    bump_bp_hit(profile_id, &rule.id);
     true
 }
 
@@ -1335,11 +1430,13 @@ pub fn park_response_breakpoint(
     let Some(rule) = match_breakpoint(profile_id, url, method, resource_type, status, "response") else {
         return false;
     };
-    bump_bp_hit(profile_id, &rule.id);
-    park_hold(
+    if !park_hold(
         profile_id,
         make_hold(key, request_id, session, &rule, "response", req, params),
-    );
+    ) {
+        return true;
+    }
+    bump_bp_hit(profile_id, &rule.id);
     true
 }
 
@@ -1764,25 +1861,70 @@ pub fn stop_worker(profile_id: &str) {
 
 async fn run_worker(profile_id: String, mut cancel: watch::Receiver<bool>, ready: watch::Sender<bool>) {
     let mut backoff_ms = 300u64;
+    // 「profile 已经不在运行」是终止性错误：worker 是随 profile 启动注册的，
+    // 引擎退出后就没有可 attach 的对象了。原来这里以 5s 上限无限重试，一个
+    // 僵死的 worker 能刷出上千条同样的日志（2026-10-29 实测 1307 条），除了
+    // 噪声，还会让下一次 wait_worker_ready 白等满整个超时。
+    let mut gone_streak = 0u32;
+    // 一次连接活够这么久才算"稳定过"。没有这条，退避只涨不落：偶发一次抖动
+    // 之后，后面每次重连都要白等 5s，用户看到的就是"新标签页要卡好几秒"。
+    const STABLE_RUN: Duration = Duration::from_secs(30);
+    // worker 因「profile 已经停了」退出时，停在断点上的请求也随连接一起没了：
+    // 待决列表别留到下一次启动才清。
+    let _holds_guard = DropHoldsOnExit(profile_id.clone());
     loop {
         if *cancel.borrow() {
             return;
         }
+        let attempt_started = Instant::now();
         match worker_once(&profile_id, &mut cancel, &ready).await {
             Ok(()) => return, // clean shutdown (cancel while connected)
             Err(e) => {
+                let ran_for = attempt_started.elapsed();
                 let _ = ready.send(false);
                 eprintln!("[net-intercept] worker {profile_id}: {e}");
                 if *cancel.borrow() {
                     return;
                 }
+                if is_profile_gone(&e) {
+                    gone_streak += 1;
+                    if gone_streak >= 3 {
+                        eprintln!(
+                            "[net-intercept] worker {profile_id}: profile gone {gone_streak}x — worker exits instead of retrying"
+                        );
+                        return;
+                    }
+                } else {
+                    gone_streak = 0;
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
                     _ = cancel.changed() => return,
                 }
-                backoff_ms = (backoff_ms * 2).min(5000);
+                backoff_ms = if ran_for >= STABLE_RUN {
+                    300
+                } else {
+                    (backoff_ms * 2).min(5000)
+                };
             }
         }
+    }
+}
+
+/// worker 的错误是否属于「这个 profile 已经不该再 attach」的终止性情况。
+///
+/// 只看目标是否消失，不看网络/TLS 之类的瞬时错误 —— 后者仍然值得退避重试。
+fn is_profile_gone(err: &anyhow::Error) -> bool {
+    let text = err.to_string();
+    text.contains("profile not running with CDP") || text.contains("intercept worker missing")
+}
+
+/// worker 退出（任何原因）时清掉这个 profile 的待决断点记录。
+struct DropHoldsOnExit(String);
+
+impl Drop for DropHoldsOnExit {
+    fn drop(&mut self) {
+        drop_stale_holds(&self.0);
     }
 }
 
@@ -1821,6 +1963,123 @@ impl Ctx {
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.call_on(Some(&self.session), method, params).await
     }
+
+    /// 控制面命令：本机回环是毫秒级，给个短上限。
+    ///
+    /// 只用于"装拦截 / 放行"这类**必须尽快结束**的调用。数据面
+    /// （`continueRequest` / `fulfillRequest` / `continueResponse`）不要用 ——
+    /// 它们的等待可能合法地很长，那里仍然是连接级的 `Timeout::None`。
+    async fn call_on_timeout(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.conn.call_timeout(session, method, params, timeout).await
+    }
+}
+
+/// attach 阶段控制面命令的上限。本机回环是毫秒级，3s 已经极度宽松；
+/// 目的不是"等得起"，而是"等不起也必须有尽头"。
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 新标签页 attach 时，**回包要等渲染进程**的那两条命令（UA 覆盖、限速）的上限。
+///
+/// 前台新标签页：渲染进程一起来就回包，实测几十毫秒以内，这个上限碰不到。
+///
+/// 后台打开的新标签页（点 `target="_blank"` 的链接那种）在提交导航之前**没有
+/// 渲染进程**，而导航又被 `waitForDebuggerOnStart` 冻着、要等这里放行才开始 ——
+/// 这两条命令于是谁也等不到谁，只能等超时。以前上限是 3s：放行排在它们后面，
+/// 实测（内核 156）点完链接 6.0 秒主文档请求才发出，标签页空白 6 秒。
+///
+/// 超时之后直接放行是安全的：浏览器一侧的生效在命令**派发**时就完成了（实测
+/// 那条 6 秒后发出的主文档请求，UA / UA-CH 与配置一致），而且同一条连接的
+/// 命令是先进先出 —— 覆盖一定排在 `runIfWaitingForDebugger` 前面被处理。
+const ATTACH_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 健康探针的单次上限。本机回环应当毫秒级；超过 1.5s 基本可以认定这条连接
+/// 已经没有救了（连丢两次才算数，见 `worker_once` 的 health 分支）。
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// 事件循环体一次迭代的最长合法耗时，超过即判"卡死"。
+///
+/// 正常的迭代远小于 1 秒。唯一合法的慢路径是新标签页的 attach 安装：Fetch.enable
+/// 上限 3s，要等渲染进程的两条各 500ms（见 [`ATTACH_REPLY_TIMEOUT`]），全部超时
+/// 也只到 4s。所以 20s 还没转完一圈，只可能是某个不设超时的数据面调用
+/// （`continueRequest` / `fulfillRequest` 之类，连接级 `Timeout::None`）等不到回包了。
+const LOOP_STALL: Duration = Duration::from_secs(20);
+/// 看门狗的检查间隔。
+const LOOP_STALL_CHECK: Duration = Duration::from_secs(5);
+/// 循环在 `select!` 里空等时给看门狗报平安的节拍。
+const LOOP_ALIVE_TICK: Duration = Duration::from_secs(1);
+
+/// `worker_once` 返回时停掉看门狗。
+struct StallWatchdog(tokio::task::JoinHandle<()>);
+
+impl Drop for StallWatchdog {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 放行一个被 `waitForDebuggerOnStart` 冻结的 target。
+///
+/// **刻意不等回包。** 这是所有新标签页（以及新 service worker / OOPIF）的
+/// 唯一解冻路径 —— 一旦这次调用自己卡住，后面每一个新标签页都会跟着陪葬，
+/// 而已经打开的页面毫发无损（它们早就放行过了）。不等回包仍然安全：
+/// writer 是单任务 FIFO 队列，调用方在放行之前已经把 `Fetch.enable` await
+/// 完成（入队更早），"先装拦截、再放行"的顺序不会乱；`runIfWaitingForDebugger`
+/// 本身也是幂等的，重复发没有副作用。
+fn resume_target(conn: &CdpHandle, session: &str) {
+    if session.is_empty() {
+        return;
+    }
+    let conn = conn.clone();
+    let session = session.to_string();
+    crate::spawn::detach(async move {
+        let _ = conn
+            .call(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}))
+            .await;
+    });
+}
+
+/// 给一个页面会话开 Network 域（只读，只为缓存命中统计），**不等回包**。
+///
+/// 放在 [`resume_target`] 之后调用：这条命令的回包同样要等渲染进程，放进 attach
+/// 流程里同步等，后台新标签页就得为一条纯统计多空白一个超时周期。
+fn observe_network(conn: &CdpHandle, session: &str, profile_id: &str) {
+    if session.is_empty() {
+        return;
+    }
+    let conn = conn.clone();
+    let session = session.to_string();
+    let profile_id = profile_id.to_string();
+    crate::spawn::detach(async move {
+        if let Err(e) = conn
+            .call_timeout(Some(&session), "Network.enable", json!({}), CONTROL_TIMEOUT)
+            .await
+        {
+            eprintln!(
+                "[net-intercept] worker {profile_id}: Network.enable unavailable, http-cache hit stats disabled: {e}"
+            );
+        }
+    });
+}
+
+/// 让 `worker_once` 的**每一条**返回路径都确定性关闭连接。
+///
+/// 为什么不能靠默认的"最后一个句柄消失才关"：意外退出（事件总线 lag、心跳失败、
+/// socket 报错）之后，后台捕获任务手里可能还攥着 `CdpHandle` clone，socket 会
+/// 多活十几秒。这段时间里**旧连接的 `autoAttach(waitForDebuggerOnStart: true)`
+/// 依然生效** —— 新标签页会被新旧两条连接同时冻结，而旧连接已经没有事件循环
+/// 去 resume 它们了。那正好又回到"新标签页永远打不开"。
+struct CloseConnOnDrop(CdpConn);
+
+impl Drop for CloseConnOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 async fn worker_once(
@@ -1839,11 +2098,20 @@ async fn worker_once(
     //
     // 超时策略：这里**刻意不设**（`Timeout::None`）。带 Fetch 暂停的调用可能
     // 合法地等很久，而 socket 死掉时由 reader drain 未决调用兜底。
-    let conn = CdpConn::open(&cdp.web_socket_debugger_url, Timeout::None).await?;
-    let mut events = conn.handle().subscribe();
+    // 控制面命令另外用 `call_on_timeout(CONTROL_TIMEOUT)` 单独设上限。
+    //
+    // `CloseConnOnDrop`：本函数任何一条返回路径（包括下面 lag 触发的重建）都会
+    // 立刻关掉 socket，不留"旧连接还挂着 autoAttach"的窗口。
+    let conn = CloseConnOnDrop(CdpConn::open(&cdp.web_socket_debugger_url, Timeout::None).await?);
+    let mut events = conn.0.handle().subscribe();
+    // 新连接上不可能有旧连接的暂停：上一条连接断开时 Chromium 已经把它们全放行了。
+    let stale = drop_stale_holds(profile_id);
+    if stale > 0 {
+        eprintln!("[net-intercept] worker {profile_id}: dropped {stale} breakpoint hold(s) left over from a closed connection");
+    }
 
     let mut worker = Ctx {
-        conn: conn.handle(),
+        conn: conn.0.handle(),
         session: String::new(),
         profile_id: profile_id.to_string(),
         // 项目归因按 worker 会话解析一次即可：profile_set_project 中途改绑
@@ -1917,15 +2185,64 @@ async fn worker_once(
     let mut delay_seq: u64 = 0;
     // Poll cadence for interactive-breakpoint verdicts queued by the UI.
     let mut bp_tick = tokio::time::interval(Duration::from_millis(250));
+    // socket 静默死亡的兜底。对端半开 / NAT 超时 / 引擎崩溃时不会有任何事件
+    // 到达，而事件总线也不会自己发 `Closed`（发送端还好端端挂在 `Shared` 里）
+    // —— `recv_strict()` 会永久阻塞，worker 变成僵尸：不报错、不重建，新标签页
+    // 永远停在冻结态。
+    //
+    // 只查 `is_closed()` 不够：那只在 reader 已经退出时才为真，而真正的半开
+    // 连接上 reader 正安安静静地卡在 `stream.next()` 里。必须**主动问一句**。
+    let mut health = tokio::time::interval(Duration::from_secs(5));
+    health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut probe_misses = 0u32;
     // 上次生效的断点规则表版本号。对不上就重发 `Fetch.enable` —— 响应侧断点
     // 需要 Response-stage pattern，而 pattern 只能在 enable 时给。
     // 初值取当前版本：worker 起来时 attach 那一刻已经按当前规则表 enable 过了。
     let mut applied_bp_gen: u64 = bp_gen_of(profile_id);
 
+    // 循环体卡死的兜底。
+    //
+    // 上面的 health 心跳只在循环回到 `select!` 时才被评估：循环体里任何一个不设
+    // 超时的数据面调用若等不到回包（渲染进程僵住时 `Network.enable` 就会这样，
+    // 日志里有先例），心跳永远轮不到执行 —— worker 不报错、不重建，之后每个新
+    // 标签页都冻在 `Target.attachedToTarget` 的队尾。所以由一个独立任务盯着
+    // 「循环有多久没转完一圈」：循环每转一圈在圈头报时，空等时由 alive_tick 报时；
+    // 两个都不动，就是在跑的那一圈卡住了。
+    let loop_base = Instant::now();
+    let progressed = Arc::new(AtomicU64::new(0));
+    let watchdog = {
+        let progressed = progressed.clone();
+        let conn = worker.conn.clone();
+        let profile_id = profile_id.to_string();
+        crate::spawn::detach(async move {
+            loop {
+                tokio::time::sleep(LOOP_STALL_CHECK).await;
+                let idle_ms = loop_base.elapsed().as_millis() as u64
+                    - progressed.load(Ordering::Relaxed);
+                if idle_ms <= LOOP_STALL.as_millis() as u64 {
+                    continue;
+                }
+                // 关连接而不是只标记：卡住的那次调用会立刻拿到错误返回，循环体
+                // 走完回到 `select!`，看到总线已关闭才去重建 —— 新连接重新
+                // setAutoAttach 一遍现存 target，把还冻着的逐个放行。
+                eprintln!(
+                    "[net-intercept] worker {profile_id}: event loop stalled for {idle_ms} ms — closing the connection so it is rebuilt"
+                );
+                conn.close();
+                return;
+            }
+        })
+    };
+    let _watchdog = StallWatchdog(watchdog);
+    let mut alive_tick = tokio::time::interval(LOOP_ALIVE_TICK);
+
     loop {
+        progressed.store(loop_base.elapsed().as_millis() as u64, Ordering::Relaxed);
         let next_due = delayed.keys().next().map(|(t, _)| *t);
         tokio::select! {
             _ = cancel.changed() => return Ok(()),
+            // 只为给看门狗报"我还在等事件"。
+            _ = alive_tick.tick() => {},
             _ = capture_tasks.join_next(), if !capture_tasks.is_empty() => {},
             // Injected latencies ripen here rather than inside the handler, so
             // a 10s-delayed request never blocks the ones behind it.
@@ -1949,6 +2266,7 @@ async fn worker_once(
                             &mut public_fulfilled_rid,
                             &mut delayed,
                             &mut delay_seq,
+                            &capture_slots,
                             ev,
                         )
                         .await;
@@ -1966,8 +2284,10 @@ async fn worker_once(
                     applied_bp_gen = gen;
                     let patterns = fetch_enable_patterns(profile_id);
                     for s in sessions.iter() {
+                        // 控制面调用：和 attach 路径一样设上限，一个不应答的
+                        // session 不能把后面的判决和新标签页一起钉住。
                         if let Err(e) = worker
-                            .call_on(Some(s), "Fetch.enable", json!({ "patterns": patterns }))
+                            .call_on_timeout(Some(s), "Fetch.enable", json!({ "patterns": patterns }), CONTROL_TIMEOUT)
                             .await
                         {
                             eprintln!("[net-intercept] worker {profile_id}: re-Fetch.enable {s}: {e}");
@@ -2006,12 +2326,24 @@ async fn worker_once(
                                 params_cont["method"] = json!(m.trim().to_uppercase());
                             }
                             if let Some(h) = headers.filter(|m| !m.is_empty()) {
-                                params_cont["headers"] = json!(h);
+                                let original = hold.as_ref().map(|h| h.headers.clone()).unwrap_or(Value::Null);
+                                params_cont["headers"] = merge_continue_headers(&original, &h);
                             }
                             if let Some(pd) = post_data.filter(|s| !s.is_empty()) {
-                                params_cont["postData"] = json!(pd);
+                                // 协议里这个字段是 binary：按 base64 发，引擎解码后才交给网络层
+                                // （规则改写那条路一直是这么发的）。以前发原文 —— 不是合法 base64
+                                // 时整条放行被拒、退回原样放行，改写悄悄丢了；碰巧像 base64 时
+                                // 发出去的是解码后的乱码。
+                                params_cont["postData"] =
+                                    json!(base64::engine::general_purpose::STANDARD.encode(pd.as_bytes()));
                             }
-                            let _ = worker.call("Fetch.continueRequest", params_cont).await;
+                            if worker.call("Fetch.continueRequest", params_cont).await.is_err() {
+                                // 带修改的放行被拒（比如改出了一个非法 URL）：退回原样放行，
+                                // 别让页面永远挂着 —— 这条记录已经从待决列表里摘掉了。
+                                let _ = worker
+                                    .call("Fetch.continueRequest", json!({ "requestId": request_id }))
+                                    .await;
+                            }
                         }
                         BpCommand::ContinueResponse { status, headers, .. } => {
                             bp_continue_response_call(&mut worker, &request_id, hold.as_ref(), status, headers.as_ref())
@@ -2040,8 +2372,54 @@ async fn worker_once(
                     }
                 }
             }
-            ev = events.recv() => {
-                let Ok(ev) = ev else { return Err(anyhow!("CDP event bus closed")) };
+            // P0-4：连接被判死就退出，让 `run_worker` 重建并重新枚举 target。
+            // 5s 一拍、连丢两次才判定 —— 单次抖动不该重建（重建会让所有断点上
+            // 的请求一起消失），但也不能一直忍着。
+            _ = health.tick() => {
+                if worker.conn.is_closed() {
+                    return Err(anyhow!("CDP connection died mid-session"));
+                }
+                // 半开连接只能靠主动探针发现。`Target.getTargets` 是只读的浏览器级
+                // 命令，本机回环应当毫秒级返回。
+                match worker
+                    .conn
+                    .call_timeout(None, "Target.getTargets", json!({}), HEALTH_PROBE_TIMEOUT)
+                    .await
+                {
+                    Ok(_) => probe_misses = 0,
+                    Err(e) => {
+                        if worker.conn.is_closed() {
+                            return Err(anyhow!("CDP connection died mid-session"));
+                        }
+                        // 只有"等不到回包"才算连接没救；协议错误（比如引擎不认
+                        // 这条命令）不该触发重建，否则会变成无脑重启。
+                        if e.to_string().contains("timeout waiting for CDP") {
+                            probe_misses += 1;
+                            if probe_misses >= 2 {
+                                return Err(anyhow!(
+                                    "CDP connection unresponsive ({probe_misses} probes) — rebuilding"
+                                ));
+                            }
+                        } else {
+                            probe_misses = 0;
+                        }
+                    }
+                }
+            }
+            ev = events.recv_strict() => {
+                let ev = match ev {
+                    Ok(Recv::Event(v)) => v,
+                    // 丢过事件 ⇒ `sessions` 与"谁还被冻着"这两份状态都不可信了。
+                    // 继续跑只会产出更诡异的行为（某个标签页永远空白、某条请求
+                    // 永远挂着）。唯一安全的动作是断开重连：新连接用 setAutoAttach
+                    // 把现存 target 重新枚举一遍，并逐个重新安装拦截 + 放行。
+                    Ok(Recv::Lagged(n)) => {
+                        return Err(anyhow!(
+                            "event bus lagged, {n} events dropped — rebuilding to re-attach every target"
+                        ))
+                    }
+                    Err(e) => return Err(e),
+                };
                 match ev.get("method").and_then(|m| m.as_str()) {
                     Some("Target.attachedToTarget") => {
                         let Some(params) = ev.get("params") else { continue };
@@ -2053,22 +2431,35 @@ async fn worker_once(
                         if !is_page {
                             // Auto-attach pauses *all* new target types. Even
                             // targets we do not instrument must be resumed.
-                            let _ = worker.call_on(Some(session), "Runtime.runIfWaitingForDebugger", json!({})).await;
+                            resume_target(&worker.conn, session);
                             continue;
                         }
                         if !sessions.insert(session.to_string()) {
-                            let _ = worker.call_on(Some(session), "Runtime.runIfWaitingForDebugger", json!({})).await;
+                            resume_target(&worker.conn, session);
                             continue;
                         }
+                        // 下面这一串全是**控制面**调用：本机回环毫秒级。给它们设上限
+                        // 的原因不是"等得起"，而是这条路径同时负责解冻**后面每一个**
+                        // 新标签页 —— 任何一次调用不发回包，整个事件循环停摆，新标签页
+                        // 就永久停在空白页（这正是用户报的现象）。
                         // UA / UA-CH override, replayed onto every page
                         // session: the command is page-scoped, so each new tab
                         // and each out-of-process iframe needs its own copy.
                         // It lands while the target is still paused, i.e. before
                         // the first request can leave — so the very first
                         // Sec-CH-UA-* header already matches the config.
+                        //
+                        // 回包要等渲染进程，所以上限是 [`ATTACH_REPLY_TIMEOUT`] 而不是
+                        // 3s：后台打开的新标签页在放行之前根本没有渲染进程（见那边的
+                        // 注释），这里每多等一秒，页面就多空白一秒。
                         if let Some(params) = ua_override_of(profile_id) {
                             if let Err(e) = worker
-                                .call_on(Some(session), "Emulation.setUserAgentOverride", params)
+                                .call_on_timeout(
+                                    Some(session),
+                                    "Emulation.setUserAgentOverride",
+                                    params,
+                                    ATTACH_REPLY_TIMEOUT,
+                                )
                                 .await
                             {
                                 eprintln!(
@@ -2087,30 +2478,29 @@ async fn worker_once(
                         // makes whitelisted responses pause.
                         let patterns = fetch_enable_patterns(profile_id);
                         if let Err(e) = worker
-                            .call_on(Some(session), "Fetch.enable", json!({ "patterns": patterns }))
+                            .call_on_timeout(
+                                Some(session),
+                                "Fetch.enable",
+                                json!({ "patterns": patterns }),
+                                CONTROL_TIMEOUT,
+                            )
                             .await
                         {
                             eprintln!("[net-intercept] worker {profile_id}: Fetch.enable {session}: {e}");
                             sessions.remove(session);
-                            let _ = worker.call_on(Some(session), "Runtime.runIfWaitingForDebugger", json!({})).await;
+                            resume_target(&worker.conn, session);
                             continue;
-                        }
-                        // 项目共享 HTTP 缓存的命中统计需要 Network 域的只读
-                        // 观察事件（responseReceived 的 fromDiskCache /
-                        // cachedTime）。不拦截任何请求，只是被动接收事件。
-                        if let Err(e) = worker.call_on(Some(session), "Network.enable", json!({})).await {
-                            eprintln!(
-                                "[net-intercept] worker {profile_id}: Network.enable unavailable, http-cache hit stats disabled: {e}"
-                            );
                         }
                         // Shaping has to be re-applied per session: it is a
                         // page-scoped CDP setting that a reconnect resets.
+                        // 同样要等渲染进程回包，所以同样用短上限。
                         if let Some(th) = throttle_of(profile_id) {
                             if let Err(e) = worker
-                                .call_on(
+                                .call_on_timeout(
                                     Some(session),
                                     "Network.emulateNetworkConditions",
                                     emulate_params(&th),
+                                    ATTACH_REPLY_TIMEOUT,
                                 )
                                 .await
                             {
@@ -2119,9 +2509,17 @@ async fn worker_once(
                                 );
                             }
                         }
-                        // Release the newly created tab only after both
-                        // interception and passive Network observation are up.
-                        let _ = worker.call_on(Some(session), "Runtime.runIfWaitingForDebugger", json!({})).await;
+                        // Release the newly created tab only once interception is up.
+                        // 不等回包 —— 见 `resume_target` 的注释。
+                        resume_target(&worker.conn, session);
+                        // 项目共享 HTTP 缓存的命中统计需要 Network 域的只读
+                        // 观察事件（responseReceived 的 fromDiskCache /
+                        // cachedTime）。不拦截任何请求，只是被动接收事件。
+                        //
+                        // 放在放行**之后**发、不等回包：它只是统计，晚到几毫秒最多漏掉
+                        // 第一条响应的缓存标记；放在放行之前等回包，后台新标签页就得多
+                        // 空白 3 秒。
+                        observe_network(&worker.conn, session, profile_id);
                     }
                     Some("Target.detachedFromTarget") => {
                         let Some(params) = ev.get("params") else { continue };
@@ -2160,6 +2558,7 @@ async fn worker_once(
                             &mut public_fulfilled_rid,
                             &mut delayed,
                             &mut delay_seq,
+                            &capture_slots,
                             ev,
                         )
                         .await;
@@ -2512,6 +2911,10 @@ async fn handle_paused(
     // sleeping in the handler, so one slow request cannot stall the others.
     delayed: &mut BTreeMap<(Instant, u64), Value>,
     delay_seq: &mut u64,
+    // Concurrency budget for the global-cache write-back bodies. The bodies
+    // themselves are read by a background task (see `spawn_public_cache`) —
+    // never here.
+    capture_slots: &Arc<Semaphore>,
     ev: Value,
 ) {
     // Route subsequent CDP calls (continue/fulfill/continueResponse) to the
@@ -2564,7 +2967,8 @@ async fn handle_paused(
         } else if pending_cache.remove(&key) {
             // Global-cache write-back: capture the whitelisted static body so
             // the next profile (any project) can serve it without a download.
-            capture_public_cache(w, &request_id, &params).await;
+            // Handed off the event loop — see `spawn_public_cache`.
+            spawn_public_cache(w, &session, &request_id, &params, capture_slots);
         } else {
             // Not tracked (rule rewrites live in pending_resp; cache misses
             // in pending_cache). With the whitelist Response patterns this
@@ -2592,7 +2996,7 @@ async fn handle_paused(
                     w.project_id.as_deref(),
                     &w.profile_id,
                 );
-                capture_public_cache(w, &request_id, &params).await;
+                spawn_public_cache(w, &session, &request_id, &params, capture_slots);
             } else {
                 // No rewrite queued for this response — let it through untouched.
                 let _ = w
@@ -2641,6 +3045,35 @@ async fn handle_paused(
     // human decision, so it outranks rules; the pause stays open (the page
     // waits) until the verdict arrives via the worker's command tick.
     let rt = params.get("resourceType").and_then(|v| v.as_str()).unwrap_or("");
+    // 请求体较大时引擎不在暂停事件里带正文（只有 `hasPostData = true`）。断点停在这儿
+    // 本来就是给人看的：专门取一次，否则界面上请求体是空的、也没法在原文上改。
+    // 只在确实会停的时候才取，普通请求不多这一次往返。
+    let req_full;
+    let req = if req.get("postData").is_none()
+        && req.get("postDataEntries").is_none()
+        && req.get("hasPostData").and_then(|v| v.as_bool()) == Some(true)
+        && match_breakpoint(&w.profile_id, url, method, rt, None, "request").is_some()
+    {
+        req_full = match w
+            .call_on_timeout(
+                Some(&*session),
+                "Fetch.getRequestPostData",
+                json!({ "requestId": request_id }),
+                CONTROL_TIMEOUT,
+            )
+            .await
+        {
+            Ok(v) if v.get("postData").is_some() => {
+                let mut r = req.clone();
+                r["postData"] = v.get("postData").cloned().unwrap_or(Value::Null);
+                r
+            }
+            _ => req.clone(),
+        };
+        &req_full
+    } else {
+        req
+    };
     if park_request_breakpoint(
         &w.profile_id,
         &key,
@@ -2879,17 +3312,59 @@ async fn fulfill_from_cache(
     Ok(())
 }
 
+/// Hand a Response-stage global-cache write-back to a background task.
+///
+/// **必须离开事件循环执行。** `Fetch.getResponseBody` 要等引擎回包，而引擎
+/// 此刻正被我们停在 Fetch 断点上 —— 任何一次慢响应都会把 `tokio::select!`
+/// 主循环钉住。那个循环同时负责 `Target.attachedToTarget`，而新标签页是被
+/// `waitForDebuggerOnStart` 冻结着的：循环一卡，`Runtime.runIfWaitingForDebugger`
+/// 就发不出去，新标签页永远停在空白页（看着像"一直转圈"）。已打开的页面
+/// 早就放过行了，所以只有新开的窗口受影响 —— 这正是用户报的现象。
+///
+/// 与 `capture_observed_static` 共用同一套 `capture_slots` 并发预算。
+fn spawn_public_cache(
+    w: &Ctx,
+    session: &str,
+    request_id: &str,
+    params: &Value,
+    slots: &Arc<Semaphore>,
+) {
+    let conn = w.conn.clone();
+    let project = w.project_id.clone();
+    let profile = w.profile_id.clone();
+    let session = session.to_string();
+    let rid = request_id.to_string();
+    let params = params.clone();
+    let slots = slots.clone();
+    crate::spawn::detach(async move {
+        // Held for the whole capture. Never bail out before `continueResponse`
+        // has been sent: the request is paused and the page waits on it.
+        let _permit = slots.acquire().await;
+        capture_public_cache(&conn, &session, project.as_deref(), &profile, &rid, &params).await;
+    });
+}
+
 /// Response-stage write-back: fetch the real body of a whitelisted static
 /// request and store it in the global cache. Every failure falls back to
 /// continueResponse so the page never hangs.
-async fn capture_public_cache(w: &mut Ctx, request_id: &str, params: &Value) {
+///
+/// Runs on a background task (see [`spawn_public_cache`]); every CDP call here
+/// is bounded so a dead window cannot pin a worker slot forever.
+async fn capture_public_cache(
+    conn: &CdpHandle,
+    session: &str,
+    project_id: Option<&str>,
+    profile_id: &str,
+    request_id: &str,
+    params: &Value,
+) {
     // The response stage actually fired for a tracked request — this single
     // counter proves the per-request interceptResponse opt-in works end to
     // end (the #124/#125 investigation had no way to see this).
-    // Owned copies: the tuple must not borrow `w` across the `w.call(...)`
-    // mutable borrows below (E0502).
-    let scope = (w.project_id.clone(), w.profile_id.clone());
-    let (scope_p, scope_pr) = (scope.0.as_deref(), scope.1.as_str());
+    let (scope_p, scope_pr) = (project_id, profile_id);
+    // 超时口径：body 读取不该等太久（正常是毫秒级）。等不到就当空 body，
+    // 下面的 `continueResponse` 才是不能省的那一步。
+    const BODY_TIMEOUT: Duration = Duration::from_secs(15);
     crate::public_cache::bump_event("capture:reached", scope_p, scope_pr);
     let url = params
         .pointer("/request/url")
@@ -2904,15 +3379,15 @@ async fn capture_public_cache(w: &mut Ctx, request_id: &str, params: &Value) {
     // Response stage with the real response in hand.
     if status != 200 {
         crate::public_cache::bump_event_url("capture:non200", url, scope_p, scope_pr);
-        let _ = w
-            .call("Fetch.continueResponse", json!({ "requestId": request_id }))
+        let _ = conn
+            .call(Some(session), "Fetch.continueResponse", json!({ "requestId": request_id }))
             .await;
         return;
     }
     if !crate::public_cache::eligible(url, "GET", rt) {
         crate::public_cache::bump_event_url("capture:ineligible", url, scope_p, scope_pr);
-        let _ = w
-            .call("Fetch.continueResponse", json!({ "requestId": request_id }))
+        let _ = conn
+            .call(Some(session), "Fetch.continueResponse", json!({ "requestId": request_id }))
             .await;
         return;
     }
@@ -2927,16 +3402,18 @@ async fn capture_public_cache(w: &mut Ctx, request_id: &str, params: &Value) {
     // Set-Cookie, so a cached entry is always cookie-free.
     if crate::public_cache::has_disallowed_set_cookie(&headers) {
         crate::public_cache::bump_event_url("capture:set-cookie", url, scope_p, scope_pr);
-        let _ = w
-            .call("Fetch.continueResponse", json!({ "requestId": request_id }))
+        let _ = conn
+            .call(Some(session), "Fetch.continueResponse", json!({ "requestId": request_id }))
             .await;
         return;
     }
-    let body = match w
-        .call("Fetch.getResponseBody", json!({ "requestId": request_id }))
-        .await
+    let body = match tokio::time::timeout(
+        BODY_TIMEOUT,
+        conn.call(Some(session), "Fetch.getResponseBody", json!({ "requestId": request_id })),
+    )
+    .await
     {
-        Ok(v) => {
+        Ok(Ok(v)) => {
             let raw = v.get("body").and_then(|b| b.as_str()).unwrap_or("");
             let is_b64 = v
                 .get("base64Encoded")
@@ -2950,7 +3427,8 @@ async fn capture_public_cache(w: &mut Ctx, request_id: &str, params: &Value) {
                 raw.as_bytes().to_vec()
             }
         }
-        Err(_) => Vec::new(),
+        // 超时 / 引擎拒答（窗口中途关闭、body 已被回收）：当空 body 处理。
+        _ => Vec::new(),
     };
     if body.is_empty() {
         crate::public_cache::bump_event_url("capture:body-empty", url, scope_p, scope_pr);
@@ -2962,8 +3440,8 @@ async fn capture_public_cache(w: &mut Ctx, request_id: &str, params: &Value) {
             crate::public_cache::bump_stored(scope_p, scope_pr);
         }
     }
-    let _ = w
-        .call("Fetch.continueResponse", json!({ "requestId": request_id }))
+    let _ = conn
+        .call(Some(session), "Fetch.continueResponse", json!({ "requestId": request_id }))
         .await;
 }
 

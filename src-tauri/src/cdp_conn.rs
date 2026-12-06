@@ -28,7 +28,12 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// 事件总线容量。溢出时最老的订阅者收到 `Lagged`，`wait_event` 直接跳过 ——
 /// 宁可漏掉过期事件，也不让慢消费者拖住 reader。
-const EVENT_BUS_CAP: usize = 2048;
+///
+/// 容量只决定"多容易 lag"，不改变 lag 的后果：对 `fetch_intercept` 来说丢一条
+/// `Target.attachedToTarget` 就是一个永久空白的标签页，所以它走
+/// [`EventStream::recv_strict`] 而不是把 `Lagged` 吞掉。8192 只是把重建频率
+/// 压下来，真正的兜底在调用方。
+const EVENT_BUS_CAP: usize = 8192;
 
 type WsStream = tokio_tungstenite::WebSocketStream<
     tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -88,19 +93,33 @@ impl ConnStats {
 struct Shared {
     pending: Mutex<Pending>,
     next_id: AtomicU64,
-    events: broadcast::Sender<Value>,
+    /// 事件总线的发送端。
+    ///
+    /// `Option` 不是摆设：连接一死就要把它 **take 掉**，让所有订阅者的
+    /// `recv()` 立刻拿到 `Closed`。否则 socket 已经不会再产生任何事件，订阅者
+    /// 却永远等在那里 —— 心跳再准也救不回来，因为 `worker_once` 会永久阻塞在
+    /// `recv_strict()` 里，既不返回也不重建（"僵尸 worker"）。
+    ///
+    /// 用 `Mutex` 而不是 `Option` + 原子交换，是因为 `broadcast::Sender` 不能
+    /// "只丢一份"：clone 出去的那份会把 `Closed` 一直拖到它消失。
+    events: Mutex<Option<broadcast::Sender<Value>>>,
     stats: Arc<ConnStats>,
     timeout: Timeout,
     dead: AtomicBool,
 }
 
 impl Shared {
-    /// socket 关闭 / 显式关闭时收尾：把还挂着的调用全部失败掉。
+    /// socket 关闭 / 显式关闭时收尾：**先关事件总线**，再失败未决调用。
+    ///
+    /// 顺序有讲究：订阅者可能正是"要不要重建"的决策者，得先让它醒来；未决
+    /// 调用只会拿到一个错误，晚一步无所谓。
     ///
     /// 用的错误文本与改这层之前的两个 worker 一致（`{"error": "CDP socket
     /// closed"}`），调用方的错误信息不会变。
     fn mark_dead(&self, reason: &str) {
         self.dead.store(true, Ordering::SeqCst);
+        // `Closed` 是唯一能让阻塞中的 `recv()` 立刻返回的信号。
+        let _ = self.lock_events().take();
         let leftovers: Vec<oneshot::Sender<Value>> = {
             let mut g = self.lock_pending();
             g.drain().map(|(_, tx)| tx).collect()
@@ -124,6 +143,10 @@ impl Shared {
     fn lock_pending(&self) -> std::sync::MutexGuard<'_, Pending> {
         self.pending.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    fn lock_events(&self) -> std::sync::MutexGuard<'_, Option<broadcast::Sender<Value>>> {
+        self.events.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 /// 可从任意处持有、并发调用的连接句柄。
@@ -138,7 +161,39 @@ pub struct CdpHandle {
 
 impl CdpHandle {
     /// 发一条 CDP 命令并等它的响应。`session = None` 表示浏览器级命令。
+    /// 超时取连接级策略（[`Timeout`]）。
     pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        self.call_inner(session, method, params, None).await
+    }
+
+    /// 单次调用覆盖连接级超时。
+    ///
+    /// 给**控制面**命令用（attach 时的 `Fetch.enable` / `runIfWaitingForDebugger`
+    /// 之类）：本机回环是毫秒级，一条不发回包的调用不该把调用方的事件循环
+    /// 永久钉住。数据面（带 Fetch 暂停的 continue/fulfill）继续用连接级的
+    /// `Timeout::None`，那里的等待可能合法地很长。
+    pub async fn call_timeout(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.call_inner(session, method, params, Some(timeout)).await
+    }
+
+    /// `call` 与 `call_timeout` 的唯一实现。
+    ///
+    /// 超时**必须**在这里做：从外面用 `tokio::time::timeout` 包 `call()` 会在
+    /// 取消时跳过下面那行 `lock_pending().remove(&id)`，`pending` 里就留下一个
+    /// 永远等不到响应的 id（还会让 `dropped_pending` 的统计失真）。
+    async fn call_inner(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout_override: Option<Duration>,
+    ) -> Result<Value> {
         if self.shared.is_dead() {
             return Err(anyhow!("CDP connection is closed"));
         }
@@ -159,9 +214,17 @@ impl CdpHandle {
             return Err(anyhow!("send {method}: CDP writer is gone"));
         }
 
-        let awaited = match self.shared.timeout {
-            Timeout::None => Ok(rx.await),
-            Timeout::After(d) => tokio::time::timeout(d, rx).await,
+        // 单次覆盖优先；否则落回连接级策略。
+        let effective = match timeout_override {
+            Some(d) => Some(d),
+            None => match self.shared.timeout {
+                Timeout::None => None,
+                Timeout::After(d) => Some(d),
+            },
+        };
+        let awaited = match effective {
+            None => Ok(rx.await),
+            Some(d) => tokio::time::timeout(d, rx).await,
         };
         // 超时 / 响应者被丢这两种情况都要摘掉 —— 同上，不能只靠 reader。
         self.shared.lock_pending().remove(&id);
@@ -204,7 +267,17 @@ impl CdpHandle {
     /// 之后再订阅就可能漏掉已经到达的事件（`navigate` 等 `Page.loadEventFired`
     /// 就是这种时序）。
     pub fn subscribe(&self) -> EventStream {
-        EventStream { rx: self.shared.events.subscribe() }
+        let rx = match self.shared.lock_events().as_ref() {
+            Some(tx) => tx.subscribe(),
+            None => {
+                // 连接已经死了：给一个"立刻 Closed"的订阅者。调用方会马上收到
+                // `CDP event bus closed` 并去重建，而不是永远等一条不会来的事件。
+                let (tx, rx) = broadcast::channel(1);
+                drop(tx);
+                rx
+            }
+        };
+        EventStream { rx }
     }
 
     /// 该连接的计数快照（拷出来，连接关掉后仍可读）。
@@ -225,6 +298,20 @@ impl CdpHandle {
 /// 事件订阅者。由 [`CdpHandle::subscribe`] 创建。
 pub struct EventStream {
     rx: broadcast::Receiver<Value>,
+}
+
+/// [`EventStream::recv_strict`] 的读取结果。
+#[derive(Debug)]
+pub enum Recv {
+    /// 一条正常事件。
+    Event(Value),
+    /// 消费者跟不上，`n` 条事件已经被丢弃。
+    ///
+    /// **不要当"跳过继续"处理。** 丢掉的可能是 `Target.attachedToTarget`
+    /// （那些 target 会永久停在 `waitForDebuggerOnStart` 的冻结态）或
+    /// `Fetch.requestPaused`（那个请求永远等不到 continue）。拿到这个值时，
+    /// 唯一安全的动作是重建连接、重新枚举 target。
+    Lagged(u64),
 }
 
 impl EventStream {
@@ -265,7 +352,9 @@ impl EventStream {
         }
     }
 
-    /// 下一条事件（不过滤）。
+    /// 下一条事件（不过滤）。**`Lagged` 会被静默跳过** —— 只适合"丢几条无所谓"
+    /// 的消费者（抓包统计、流量聚合）。需要每条控制事件都处理的地方用
+    /// [`EventStream::recv_strict`]。
     pub async fn recv(&mut self) -> Result<Value> {
         loop {
             match self.rx.recv().await {
@@ -275,6 +364,20 @@ impl EventStream {
                     return Err(anyhow!("CDP event bus closed"))
                 }
             }
+        }
+    }
+
+    /// 读一条事件，但**不把 `Lagged` 藏起来**。
+    ///
+    /// 给 `fetch_intercept` 用：那条循环负责给 `waitForDebuggerOnStart` 冻结的
+    /// 新标签页解冻，丢掉一条 `Target.attachedToTarget` 的后果是"这个标签页永远
+    /// 空白，且没有任何人会发现"。把 `Lagged` 交回调用方，它才能做唯一正确的
+    /// 事 —— 断开重连、重新 `setAutoAttach` 枚举一遍现存 target。
+    pub async fn recv_strict(&mut self) -> Result<Recv> {
+        match self.rx.recv().await {
+            Ok(v) => Ok(Recv::Event(v)),
+            Err(broadcast::error::RecvError::Lagged(n)) => Ok(Recv::Lagged(n)),
+            Err(broadcast::error::RecvError::Closed) => Err(anyhow!("CDP event bus closed")),
         }
     }
 }
@@ -291,8 +394,14 @@ impl CdpConn {
     /// `stats.connects` 每调用一次加一 —— 「一次录制 / 一次脚本只建一条连接」
     /// 这类断言就是靠它。
     pub async fn open(url: &str, timeout: Timeout) -> Result<CdpConn> {
-        let (ws, _) = tokio_tungstenite::connect_async(url)
+        // 握手单独限时。`timeout` 参数只作用于建连之后的命令调用，握手本身
+        // 原来是裸 await：引擎的 CDP 端口已被 accept 但浏览器还没起好（或进程
+        // 已经半死）时，connect_async 可以无限期挂着，调用方的 worker 既不
+        // 报错也不重试，表现为「启动后 CDP 就绪永远等不到」。
+        const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let (ws, _) = tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(url))
             .await
+            .map_err(|_| anyhow!("connect {url}: handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
             .map_err(|e| anyhow!("connect {url}: {e}"))?;
         let (sink, stream) = ws.split();
 
@@ -306,14 +415,14 @@ impl CdpConn {
         let shared = Arc::new(Shared {
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
-            events,
+            events: Mutex::new(Some(events)),
             stats: stats.clone(),
             timeout,
             dead: AtomicBool::new(false),
         });
 
-        spawn_reader(stream, shared.clone(), alive_rx);
-        spawn_writer(sink, rx, shared.clone());
+        spawn_reader(stream, shared.clone(), alive_rx.clone());
+        spawn_writer(sink, rx, shared.clone(), alive_rx);
 
         Ok(CdpConn {
             handle: CdpHandle { shared, tx, alive: Arc::new(alive_tx) },
@@ -351,8 +460,16 @@ fn spawn_reader(
                 // Err，正好就是"没有句柄了"这个条件。
                 _ = alive.changed() => break,
                 msg = stream.next() => {
-                    let Some(msg) = msg else { break };
-                    let Ok(Message::Text(text)) = msg else { continue };
+                    // 读错误 / 对端 Close / 流结束：socket 已经不可用。
+                    //
+                    // 这里原来只有 `let Some(msg) = msg else { break }`，读错误走
+                    // `continue` —— 在已经坏掉的 stream 上会**忙等自旋**（100% CPU），
+                    // 而且永远走不到下面的 `mark_dead`，连接就一直"半死"着。
+                    let text = match msg {
+                        Some(Ok(Message::Text(t))) => t,
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        _ => continue,
+                    };
                     let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                     if let Some(idv) = v.get("id").and_then(|x| x.as_u64()) {
                         let waiter = shared.lock_pending().remove(&idv);
@@ -364,7 +481,11 @@ fn spawn_reader(
                     }
                     shared.stats.events.fetch_add(1, Ordering::Relaxed);
                     // 没有订阅者时返回 Err —— 事件没人听是正常情况，不是错误。
-                    let _ = shared.events.send(v);
+                    // 持锁 send、不 clone：clone 会让 `mark_dead` 里的 take 拖不到
+                    // 订阅者（Sender 的 clone 还在，`Closed` 就不会发出）。
+                    if let Some(tx) = shared.lock_events().as_ref() {
+                        let _ = tx.send(v);
+                    }
                 }
             }
         }
@@ -372,14 +493,33 @@ fn spawn_reader(
     });
 }
 
-fn spawn_writer(mut sink: WsSink, mut rx: mpsc::UnboundedReceiver<Value>, shared: Arc<Shared>) {
+fn spawn_writer(
+    mut sink: WsSink,
+    mut rx: mpsc::UnboundedReceiver<Value>,
+    shared: Arc<Shared>,
+    mut alive: watch::Receiver<bool>,
+) {
     crate::spawn::detach(async move {
-        while let Some(v) = rx.recv().await {
-            if sink.send(Message::Text(v.to_string())).await.is_err() {
-                // 写不出去 = socket 已经坏了。立刻收尾，不等 reader 从下一帧才发现。
-                shared.mark_dead("CDP socket closed");
-                break;
+        loop {
+            tokio::select! {
+                // 任一句柄 `close()`、或最后一个句柄被丢弃：立刻收尾。
+                //
+                // **socket 必须由 writer 来关。** 只靠 `rx.recv()` 返回 None 的话，
+                // 后台 capture 任务手里的 `CdpHandle` clone 能把 socket 多拖十几秒
+                // —— 旧连接的 `autoAttach` 还挂着，重建出来的新连接就会和它并行
+                // 冻结同一个 target，而旧连接已经没人处理事件了。
+                _ = alive.changed() => break,
+                v = rx.recv() => {
+                    let Some(v) = v else { break };
+                    if sink.send(Message::Text(v.to_string())).await.is_err() {
+                        // 写不出去 = socket 已经坏了。立刻收尾，不等 reader 从下一帧才发现。
+                        shared.mark_dead("CDP socket closed");
+                        break;
+                    }
+                }
             }
         }
+        // 显式发 Close 帧再 drop，让对端立刻知道我们走了。
+        let _ = sink.close().await;
     });
 }

@@ -6,7 +6,9 @@ import { CloseIcon, DownloadIcon, FolderIcon } from "../../shared/icons";
 import { toast } from "../../shared/lib/toast";
 import {
   packetExport,
+  packetExportEstimate,
   type PacketAggregateTotals,
+  type PacketExportEstimate,
   type PacketExportFormat,
   type PacketExportScope,
   type PacketQuery,
@@ -119,9 +121,50 @@ export function PacketExportScreen({
     if (scope === "filtered" && !filtering) setScope("all");
   }, [scope, selectedIds.length, filtering]);
 
-  /// 预估条数 + 大小。条数来自全量聚合（真实口径），字节按「有无正文」粗估 ——
-  /// 是估算，所以界面上写「约」，别假装精确。
-  const estimate = useMemo(() => {
+  /// 后端实算的预估：与导出同口径、同序列化，只累计字节数不落盘。选项变化后
+  /// 防抖重取；聚合的条数变了也重取，采集中数字才是新的。
+  const queryKey = JSON.stringify(query);
+  const selectedKey = selectedIds.join("\n");
+  // 采集中条数一直在变。每次实算都要把缓冲区过一遍，所以不跟着条数走，固定
+  // 15 秒重算一次。
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    const t = window.setInterval(() => setTick((n) => n + 1), 15_000);
+    return () => window.clearInterval(t);
+  }, []);
+  // 实算结果连同「它是按哪组选项算的」一起存：选项一变，旧结果立刻作废（退回
+  // 粗估），不会拿上一组选项的数字顶一会儿。条数变化不进 key —— 采集中条数
+  // 一直在变，进了 key 就会不停地「实算 ↔ 粗估」来回闪。
+  const estimateKey = `${profileId}|${format}|${scope}|${bodies}|${redact}|${dedupe}|${queryKey}|${selectedKey}`;
+  const [measured, setMeasured] = useState<{ key: string; value: PacketExportEstimate } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      packetExportEstimate(
+        profileId,
+        format,
+        scope,
+        { bodies, redact, dedupe },
+        scope === "filtered" ? (JSON.parse(queryKey) as PacketQuery) : undefined,
+        scope === "selected" && selectedKey ? selectedKey.split("\n") : undefined,
+      )
+        .then((r) => {
+          if (!cancelled) setMeasured({ key: estimateKey, value: r });
+        })
+        .catch(() => {
+          // 这个环境没有抓包状态（导出同样会失败）：保留粗估，错误在导出时才报。
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [estimateKey, tick]);
+  const live = measured && measured.key === estimateKey ? measured.value : null;
+
+  /// 粗估兜底，只在后端还没回的那一小会儿用。以前界面上只有这一份：字节是拿
+  /// **传输字节**（压缩后）乘系数算的，而导出写的是解压后的正文，能差十几倍。
+  const fallback = useMemo(() => {
     const allCount = totals?.count ?? 0;
     const allBytes = totals?.bytes ?? 0;
     const count =
@@ -135,6 +178,11 @@ export function PacketExportScreen({
     if (format === "urls" && dedupe) bytes = Math.round(bytes * 0.7);
     return { count, bytes: Math.max(bytes, 0) };
   }, [scope, format, bodies, dedupe, totals, pageCount, selectedIds.length]);
+
+  const estimate = live ?? fallback;
+  /// 正文在这份导出里占的比例。只有实算过、且这个格式带正文时才有。
+  const bodyShare =
+    live && bodies && fmt.usesBodies && live.bytes > 0 ? 1 - live.bytes_no_bodies / live.bytes : null;
 
   const run = async () => {
     setBusy(true);
@@ -352,21 +400,22 @@ export function PacketExportScreen({
             <div className="rounded-lg bg-bg-weak-50 p-3">
               <div className="text-[10.5px] uppercase tracking-wide text-text-soft-400">预计</div>
               <div className="mt-1 text-label-sm text-text-strong-950">
-                {/* 「当前筛选」的条数只是已加载页的下界，加个 ≥ 免得看着像准数 */}
-                {scope === "filtered" ? "≥ " : ""}
                 {estimate.count.toLocaleString()} 条
                 <span className="ml-2 text-[10.5px] font-normal text-text-sub-600">
                   约 {fmtBytes(estimate.bytes)}
                 </span>
               </div>
               <div className="mt-1 text-[10.5px] leading-relaxed text-text-soft-400">
-                {scope === "all"
-                  ? "条数取自全量聚合，是准的；"
-                  : scope === "selected"
-                    ? "条数就是勾选的那几条，是准的；"
-                    : "条数只算到已加载的那几页（列表路径不算 total），实际会更多；"}
-                大小是按「有无正文」粗估的，均以导出结果为准。
+                {live
+                  ? "条数与大小按导出的同一口径实算（JSON 正文导出时会被压缩，实际文件可能略小）；缓冲区还在变的话，以导出结果为准。"
+                  : "条数与大小是粗估，正在按导出口径实算…"}
               </div>
+              {live && bodyShare != null && bodyShare >= 0.5 && (
+                <div className="mt-1 text-[10.5px] leading-relaxed text-text-soft-400">
+                  正文占约 {Math.round(bodyShare * 100)}%：导出写的是解压后的内容，比列表里的
+                  传输体积大。取消「带请求体 / 响应体」后约 {fmtBytes(live.bytes_no_bodies)}。
+                </div>
+              )}
             </div>
 
             <Button

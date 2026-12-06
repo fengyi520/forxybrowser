@@ -16,6 +16,22 @@ pub struct LaunchOutcome {
     pub chain_port: Option<u16>,
 }
 
+/// True when `host` is a loopback literal or `localhost` — an address that only
+/// means "this machine", so a remote proxy hop can never dial it.
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
 /// Resolve the ShardX executable from settings, runtime cache, or dev guess.
 pub fn resolve_binary() -> Result<PathBuf> {
     if let Some(p) = settings::load()?.browser_path {
@@ -203,20 +219,33 @@ async fn launch_profile_synced_inner(
             None
         };
         if let Some(up) = upstream {
-            match crate::chain::start_or_reuse(&up, p).await {
-                Ok(port) => {
-                    eprintln!(
-                        "[launcher] chained: settings network {}:{} -> {} -> target (loopback :{port})",
-                        up.host, up.port, p.host
-                    );
-                    chain_applied = true;
-                    chain_port = Some(port);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[launcher] chain forwarder failed ({e}); falling back to single hop {}",
-                        p.host
-                    );
+            // A loopback bound is a proxy client running on THIS machine. The
+            // prepend hop runs somewhere else, so asking it to CONNECT
+            // 127.0.0.1:<port> makes the far side dial its own loopback — every
+            // connection comes back as SOCKS5 rep=0x4 (host unreachable) and the
+            // window looks dead. Skip the chain rather than build a forwarder
+            // that can never work.
+            if is_loopback_host(&p.host) {
+                eprintln!(
+                    "[launcher] chain skipped: bound {}:{} is a loopback address a remote prepend cannot reach — using single hop",
+                    p.host, p.port
+                );
+            } else {
+                match crate::chain::start_or_reuse(&up, p).await {
+                    Ok(port) => {
+                        eprintln!(
+                            "[launcher] chained: settings network {}:{} -> {} -> target (loopback :{port})",
+                            up.host, up.port, p.host
+                        );
+                        chain_applied = true;
+                        chain_port = Some(port);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[launcher] chain forwarder failed ({e}); falling back to single hop {}",
+                            p.host
+                        );
+                    }
                 }
             }
         }
@@ -270,8 +299,17 @@ async fn launch_profile_synced_inner(
     std::fs::write(&fp_file, &json).context("write fingerprint.json")?;
 
     // Pre-warm Widevine CDM to avoid first-DRM-page component-updater stall.
+    // The cache is seeded out-of-band (copied from a real Chrome), so a missing
+    // dir is a deployment state, not a per-launch event — print it once per run
+    // instead of once per profile (614 identical lines had piled up in one log).
     if let Err(e) = install_widevine(&udd) {
-        eprintln!("[launcher] widevine pre-warm skipped: {e}");
+        static WIDEVINE_NOTICE: std::sync::Once = std::sync::Once::new();
+        WIDEVINE_NOTICE.call_once(|| {
+            eprintln!(
+                "[launcher] widevine pre-warm unavailable ({e}) — DRM pages will use the \
+                 component updater instead; further launches stay quiet"
+            );
+        });
     }
 
     let mut cmd = tokio::process::Command::new(&bin);
@@ -463,7 +501,10 @@ async fn launch_profile_synced_inner(
             .or_else(|| {
                 bound_proxy
                     .as_ref()
-                    .and_then(|p| proxy::latest_test(&p.id))
+                    // Usable snapshot, not merely the newest one: a failed probe
+                    // ends up in history with an empty ip and would give the
+                    // WebRTC spoof nothing at all.
+                    .and_then(|p| proxy::latest_geo_test(&p.id))
                     .and_then(|snap| {
                         if snap.ip.is_empty() { None } else { Some(snap.ip.clone()) }
                     })
@@ -601,73 +642,52 @@ async fn launch_profile_synced_inner(
 
     profile::touch_launched(profile_id, None)?;
 
+    // Snapshot what the post-CDP wiring needs *before* the match: a late backfill
+    // runs inside a 'static task, so it cannot borrow `raw`/`stored`.
+    let ua_override = crate::fetch_intercept::build_ua_override(&raw);
+    let save_data = stored.meta.save_data.clone();
+
     let cdp = if enable_cdp {
-        match read_devtools_endpoint(&udd).await {
+        match read_devtools_endpoint(&udd, profile_id, CDP_WAIT_TIMEOUT).await {
             Some(c) => {
-                eprintln!("[launcher] CDP ready for {profile_id}: {}", c.web_socket_debugger_url);
-                // Engine launch success telemetry (C4), paired with engine_exit.
-                crate::log::engine_launched(&profile_id);
-                Tracker::shared().set_cdp(profile_id, c.clone());
-                // Replay engine-level init scripts the agent installed for this
-                // profile: they live in backend memory, so every fresh launch must
-                // re-install them (best-effort; the page target may need a moment).
-                let replay_profile = profile_id.to_string();
-                let replay_save_data = stored.meta.save_data.clone();
-                // Automation may open registration tabs as soon as /start
-                // returns. Install auto-attach before returning, otherwise
-                // their first static requests escape both cache and stats.
-                if let Some(m) = replay_save_data.as_deref() {
-                    let _ = crate::fetch_intercept::set_save_data(&replay_profile, m);
-                } else {
-                    let _ = crate::fetch_intercept::set_save_data(&replay_profile, "off");
-                }
-                // Push the resolved UA/UA-CH snapshot (the very JSON written to
-                // fingerprint.json above) into the interception worker, which
-                // replays it onto every page session. The engine applies the
-                // same file on its own; this is the belt to that suspender —
-                // if the engine forgets the network layer, HTTP still matches.
-                crate::fetch_intercept::set_ua_override(
-                    &replay_profile,
-                    crate::fetch_intercept::build_ua_override(&raw),
-                );
-                crate::fetch_intercept::maybe_spawn_worker(&replay_profile);
-                if let Err(e) = crate::fetch_intercept::wait_worker_ready(
-                    &replay_profile,
-                    std::time::Duration::from_secs(5),
-                ).await {
-                    eprintln!("[launcher] cache worker not ready for {replay_profile}: {e}");
-                }
-                // Lightweight traffic observer (started by `set_cdp` above). Same
-                // race as the cache worker: the automation navigates as soon as
-                // /start returns, so wait for its auto-attach or the registration
-                // page's first requests escape the statistics. No-op when the
-                // observer is switched off for this launcher run.
-                if let Err(e) = crate::traffic_stats::wait_worker_ready(
-                    &replay_profile,
-                    std::time::Duration::from_secs(5),
-                ).await {
-                    eprintln!("[launcher] traffic observer not ready for {replay_profile}: {e}");
-                }
-                tokio::spawn(async move {
-                    // Protocol-level Fetch interception worker (方案B): rules live
-                    // in backend memory, so re-spawn on every fresh launch.
-                    crate::packet_capture::maybe_spawn_worker(&replay_profile);
-                    for _ in 0..10 {
-                        match crate::cdp_min::replay_init_scripts(&replay_profile).await {
-                            Ok(n) => {
-                                if n > 0 {
-                                    eprintln!("[launcher] replayed {n} engine-init script(s) for {replay_profile}");
-                                }
-                                return;
-                            }
-                            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(300)).await,
-                        }
-                    }
-                });
+                wire_cdp(profile_id, c.clone(), save_data, ua_override).await;
                 Some(c)
             }
             None => {
-                eprintln!("[launcher] CDP: DevToolsActivePort not found within timeout");
+                // The engine is up but slow. Answering 200 with `cdp: null` used
+                // to be terminal — nothing ever filled the field in, so the
+                // client had no way back through the API. Arm a background
+                // backfill first: if the file shows up, `/running` gains `cdp`
+                // on its own and `cdp_min` works again.
+                eprintln!(
+                    "[launcher] CDP: DevToolsActivePort not found within timeout ({}s) — \
+                     backfilling for {}s; /running fills in `cdp` when it appears",
+                    CDP_WAIT_TIMEOUT.as_secs(),
+                    CDP_BACKFILL_TIMEOUT.as_secs(),
+                );
+                let backfill_profile = profile_id.to_string();
+                let backfill_udd = udd.clone();
+                crate::spawn::detach(async move {
+                    match read_devtools_endpoint(
+                        &backfill_udd,
+                        &backfill_profile,
+                        CDP_BACKFILL_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Some(c) => {
+                            eprintln!(
+                                "[launcher] CDP backfilled for {backfill_profile}: \
+                                 DevToolsActivePort appeared late"
+                            );
+                            wire_cdp(&backfill_profile, c, save_data, ua_override).await;
+                        }
+                        None => eprintln!(
+                            "[launcher] CDP backfill gave up for {backfill_profile}: \
+                             DevToolsActivePort never appeared"
+                        ),
+                    }
+                });
                 None
             }
         }
@@ -1015,10 +1035,39 @@ function continueBrowsing() {
 </html>
 "#;
 
-/// Poll `<udd>/DevToolsActivePort` for ~6s; line 1 = port, line 2 = ws path.
-async fn read_devtools_endpoint(udd: &Path) -> Option<process::CdpInfo> {
+/// How long `/start` blocks waiting for `DevToolsActivePort` before answering
+/// without CDP.
+///
+/// The engine normally writes the file in 1–3s. A loaded host — dozens of
+/// profiles launched back-to-back, each with fingerprint injection, HAR capture
+/// and disk cache — measured 30s+ before the file appeared (2026-10-27, PID
+/// 65076 wrote it 24s after `/start`). The old hard-coded 60×100ms = 6s window
+/// turned "slow" into "permanently broken": `/start` answered 200 with
+/// `cdp: null`, nothing ever backfilled it, and every later call came back 500
+/// "already running", so the batch died with no way back through the API.
+const CDP_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Once `/start` has already answered, keep watching this much longer in the
+/// background; if the file finally shows up, backfill the tracker so `/running`
+/// and `cdp_min` recover on their own.
+const CDP_BACKFILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Poll `<udd>/DevToolsActivePort`; line 1 = port, line 2 = ws path.
+///
+/// Bails out early when the engine is no longer tracked (it crashed, or the
+/// user closed the window): sitting on the full budget for a dead process would
+/// only delay the next profile in a batch. Progress is logged every 10s so a
+/// slow launch leaves a breadcrumb in `launcher-stderr.log` instead of a single
+/// "not found within timeout" line and no clue how long it actually waited.
+async fn read_devtools_endpoint(
+    udd: &Path,
+    profile_id: &str,
+    budget: std::time::Duration,
+) -> Option<process::CdpInfo> {
     let file = udd.join("DevToolsActivePort");
-    for _ in 0..60 {
+    let started = std::time::Instant::now();
+    let mut next_alive_check = std::time::Duration::from_secs(1);
+    let mut next_log = std::time::Duration::from_secs(10);
+    while started.elapsed() < budget {
         if let Ok(txt) = std::fs::read_to_string(&file) {
             let mut lines = txt.lines();
             if let (Some(port_s), Some(path)) = (lines.next(), lines.next()) {
@@ -1034,9 +1083,97 @@ async fn read_devtools_endpoint(udd: &Path) -> Option<process::CdpInfo> {
                 }
             }
         }
+        let waited = started.elapsed();
+        if waited >= next_alive_check {
+            next_alive_check = waited + std::time::Duration::from_secs(1);
+            if !crate::is_profile_running(profile_id) {
+                eprintln!(
+                    "[launcher] CDP: engine for {profile_id} is gone after {}ms; stop waiting",
+                    waited.as_millis()
+                );
+                return None;
+            }
+        }
+        if waited >= next_log {
+            next_log = waited + std::time::Duration::from_secs(10);
+            eprintln!(
+                "[launcher] CDP: still waiting for DevToolsActivePort of {profile_id} ({}s)",
+                waited.as_secs()
+            );
+        }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     None
+}
+
+/// Everything that has to happen the moment a CDP endpoint exists: record it on
+/// the tracker, replay engine init scripts, and make sure the cache / observer /
+/// packet workers are attached *before* automation opens its first tab (a tab
+/// that opens earlier escapes cache and statistics).
+///
+/// Extracted so the late-backfill path runs the exact same sequence instead of a
+/// partial copy that silently loses the interception workers.
+async fn wire_cdp(
+    profile_id: &str,
+    cdp: process::CdpInfo,
+    save_data: Option<String>,
+    ua_override: Option<serde_json::Value>,
+) {
+    eprintln!("[launcher] CDP ready for {profile_id}: {}", cdp.web_socket_debugger_url);
+    // Engine launch success telemetry (C4), paired with engine_exit.
+    crate::log::engine_launched(profile_id);
+    Tracker::shared().set_cdp(profile_id, cdp);
+    match save_data.as_deref() {
+        Some(m) => {
+            let _ = crate::fetch_intercept::set_save_data(profile_id, m);
+        }
+        None => {
+            let _ = crate::fetch_intercept::set_save_data(profile_id, "off");
+        }
+    }
+    // Push the resolved UA/UA-CH snapshot (the very JSON written to
+    // fingerprint.json) into the interception worker, which replays it onto
+    // every page session. The engine applies the same file on its own; this is
+    // the belt to that suspender — if the engine forgets the network layer,
+    // HTTP still matches.
+    crate::fetch_intercept::set_ua_override(profile_id, ua_override);
+    crate::fetch_intercept::maybe_spawn_worker(profile_id);
+    if let Err(e) = crate::fetch_intercept::wait_worker_ready(
+        profile_id,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    {
+        eprintln!("[launcher] cache worker not ready for {profile_id}: {e}");
+    }
+    // Lightweight traffic observer (started by `set_cdp` above). Same race as
+    // the cache worker: automation navigates as soon as /start returns, so wait
+    // for its auto-attach or the first requests escape the statistics.
+    if let Err(e) = crate::traffic_stats::wait_worker_ready(
+        profile_id,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    {
+        eprintln!("[launcher] traffic observer not ready for {profile_id}: {e}");
+    }
+    let replay_profile = profile_id.to_string();
+    crate::spawn::detach(async move {
+        // Protocol-level Fetch interception worker (方案B): rules live in
+        // backend memory, so re-spawn on every fresh launch.
+        crate::packet_capture::maybe_spawn_worker(&replay_profile);
+        for _ in 0..10 {
+            match crate::cdp_min::replay_init_scripts(&replay_profile).await {
+                Ok(n) => {
+                    if n > 0 {
+                        eprintln!("[launcher] replayed {n} engine-init script(s) for {replay_profile}");
+                    }
+                    return;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(300)).await,
+            }
+        }
+    });
 }
 
 /// Resolve "auto" sentinels in profile JSON from an already-resolved exit geo
@@ -1224,12 +1361,17 @@ async fn resolve_exit_geo(
         return Some(g);
     }
 
-    // Offline fallback sources: the bound proxy's last test snapshot, then its
-    // country tag. These need no network, so a slow/blocked proxy no longer
-    // stalls the whole window.
+    // Offline fallback sources: the bound proxy's last *usable* test snapshot,
+    // then its country tag. These need no network, so a slow/blocked proxy no
+    // longer stalls the whole window.
+    //
+    // `latest_geo_test` (not `latest_test`): the newest history entry is often a
+    // failed probe with an empty country/timezone. Taking it would make the
+    // launcher think a fallback exists, then give up and fall back to the host's
+    // real timezone — see `resolve_auto_fields`.
     let snapshot = bound_proxy
         .and_then(|p| if p.id.is_empty() { None } else { Some(p.id.clone()) })
-        .and_then(|id| proxy::latest_test(&id));
+        .and_then(|id| proxy::latest_geo_test(&id));
     let country_tag = bound_proxy.map(|p| p.country.clone()).filter(|c| !c.is_empty());
 
     if snapshot.as_ref().is_some() || country_tag.is_some() {

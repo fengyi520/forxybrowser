@@ -19,7 +19,7 @@ import {
 import { replayImportFromPacket } from "../../entities/replays";
 import { connectPacketStream, STREAM_KEEP, type PacketStreamStatus } from "../../entities/packets/model/stream";
 import type { PacketCaptureStatus, PacketQuery, PacketRecord, PacketSummary } from "../../entities/packets";
-import { mergeOlder } from "../../entities/packets/model/merge";
+import { mergeFresh, mergeOlder } from "../../entities/packets/model/merge";
 import {
   trafficStatsClear,
   trafficStatsStart,
@@ -35,6 +35,7 @@ import { PacketDetailPanel, type DetailTab } from "./PacketDetailPanel";
 import { PacketAiPanel } from "./PacketAiPanel";
 import { PacketComposer } from "./PacketComposer";
 import { PacketDiffDialog } from "./PacketDiffDialog";
+import { PacketFindingsDialog } from "./PacketFindingsDialog";
 import { ArchiveDialog } from "./PacketConsoleDialogs";
 import { PacketBreakpointsScreen } from "./PacketBreakpointsScreen";
 import { PacketExportScreen } from "./PacketExportScreen";
@@ -51,7 +52,7 @@ import {
   type StatusKind,
 } from "./PacketsToolbar";
 import { fmtBytes, fmtMs } from "./format";
-import { parseSearch, queryToSearch } from "./search";
+import { parseSearch, queryToSearch, removeSearchChip, removeSearchField, searchFields } from "./search";
 import { SavedViewsBar } from "./SavedViewsBar";
 
 const BUFFER_OPTIONS = [
@@ -66,6 +67,9 @@ const BUFFER_OPTIONS = [
 /// 不是"把 limit 越调越大再重传前面所有页"。
 const PAGE_SIZE = 300;
 
+/// 一次轮询最多逐条追问多少条「进行中」记录的状态（见 `pollList`）。
+const POLL_RESOLVE_MAX = 20;
+
 /// Chip → server-side status syntax (see Rust status_matches).
 const KIND_STATUS: Record<StatusKind, string | undefined> = {
   all: undefined,
@@ -74,21 +78,7 @@ const KIND_STATUS: Record<StatusKind, string | undefined> = {
   error: "error",
 };
 
-/// 反向映射：status 查询值 → StatusKind。
-///
-/// 保存视图存的是解析后的 query（status 是 "<300" / "3xx" / "error" 这种
-/// 文本），还原成下拉框选项时要用它。认不出来的值（视图里手写的 "404"）
-/// 一律落到 "all" —— 条件本身已经写回搜索框了，不会丢。
-const STATUS_KIND: Record<string, StatusKind> = {
-  "<300": "success",
-  "3xx": "redirect",
-  error: "error",
-};
-
-function statusKindFromText(status: string | undefined): StatusKind {
-  if (!status) return "all";
-  return STATUS_KIND[status] ?? "all";
-}
+const STATUS_KIND_LABEL: Record<StatusKind, string> = { all: "全部", success: "成功", redirect: "重定向", error: "错误" };
 
 /// 全量聚合的刷新节奏。列表有实时流推送，聚合没有 —— 缓冲区可能很大，逐秒
 /// 全扫不值当；5 秒足够让「全量统计」跟上，也不会把 UI 拖住。
@@ -113,10 +103,17 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   const [profileId, setProfileId] = useState("");
   const [status, setStatus] = useState<PacketCaptureStatus | null>(null);
   const [packets, setPackets] = useState<PacketSummary[]>([]);
+  /// 当前已加载的行，给不依赖它的回调（定时轮询）读 —— 不必把 `packets` 放进依赖。
+  const listRef = useRef(packets);
+  listRef.current = packets;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
   const [query, setQuery] = useState("");
+  const [searching, setSearching] = useState(false);
+  const listRequestRef = useRef(0);
+  const detailRequestRef = useRef(0);
+  const selectionRef = useRef({ profileId, queryKey: "" });
   const [methodFilter, setMethodFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
   const [statusKind, setStatusKind] = useState<StatusKind>("all");
@@ -129,9 +126,14 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   const [detailTab, setDetailTab] = useState<DetailTab>("overview");
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const autoRefreshRef = useRef(autoRefresh);
+  autoRefreshRef.current = autoRefresh;
   const [showSettings, setShowSettings] = useState(false);
   const [composing, setComposing] = useState(false);
   const [showArchive, setShowArchive] = useState(false);
+  /// 扫异常弹窗。它是「雷达」不是「断言」：随手扫一遍现有的缓冲，不建用例、
+  /// 不改任何采集状态 —— 所以不需要进来就预扫全量，弹窗自己打开即扫一次。
+  const [showFindings, setShowFindings] = useState(false);
   /// 断点与导出各占一整屏（`console` = 原来的列表 + 详情）。它们要做的事
   /// 塞不进弹窗：断点要同时管规则表 + 待决队列 + 试匹配，导出要摆三种范围
   /// 和四个开关 —— 硬塞的结果就是以前那个「一个开关 + 一个 URL 框」的版本。
@@ -178,8 +180,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   // live WS appends: a pushed packet cannot be re-checked against server-side
   // full-text, so appending it would make the filtered list wrong.
   const parsed = useMemo(() => parseSearch(query), [query]);
-  const parsedRef = useRef(parsed);
-  parsedRef.current = parsed;
+  const filteringRef = useRef(false);
 
   /// 「实时追加已暂停」是两层的：搜索框里的结构化条件，和下面三个下拉/胶囊。
   const filtering = parsed.active || statusKind !== "all" || !!methodFilter || !!typeFilter;
@@ -196,6 +197,15 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     return q;
   }, [parsed, statusKind, methodFilter, typeFilter]);
   activeQueryRef.current = activeQuery;
+  filteringRef.current = filtering;
+  const queryKey = JSON.stringify(activeQuery);
+  selectionRef.current = { profileId, queryKey };
+  const filterChips = [
+    ...parsed.chips,
+    ...(statusKind !== "all" ? [{ key: "select:status", label: `状态 ${STATUS_KIND_LABEL[statusKind]}` }] : []),
+    ...(methodFilter ? [{ key: "select:method", label: `方法 ${methodFilter}` }] : []),
+    ...(typeFilter ? [{ key: "select:type", label: `类型 ${typeFilter}` }] : []),
+  ];
 
   const refreshStatus = useCallback(async (pid: string) => {
     try {
@@ -205,6 +215,18 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       return s;
     } catch (e) {
       setError(String(e));
+      return null;
+    }
+  }, []);
+
+  /// 后台问一次采集器状态：不碰错误横幅。定时轮询用这个 —— 用户操作报出来的
+  /// 错误不该在 3 秒后被一次成功的状态查询悄悄擦掉。
+  const quietStatus = useCallback(async (pid: string) => {
+    try {
+      const s = await packetStatus(pid);
+      setStatus(s);
+      return s;
+    } catch {
       return null;
     }
   }, []);
@@ -239,11 +261,16 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     }
   }, []);
 
-  const refreshList = useCallback(async (pid: string, extra?: PacketQuery) => {
+  const refreshList = useCallback(async (pid: string, extra: PacketQuery = {}) => {
+    const requestId = ++listRequestRef.current;
+    const requestKey = JSON.stringify(extra);
+    const current = () => requestId === listRequestRef.current && selectionRef.current.profileId === pid && selectionRef.current.queryKey === requestKey;
+    setSearching(true);
     try {
       // 第一页：不带游标。任何筛选/环境变化都从第一页重新开始 —— 游标是
       // "上一页最旧那条的 seq"，换了筛选条件之后它不再属于同一个结果集。
       const r = await packetList(pid, { ...extra, limit: PAGE_SIZE });
+      if (!current()) return null;
       setPackets(r.packets);
       setHasOlder(!!r.has_more);
       setOlderCursor(r.has_more ? (r.next_cursor ?? null) : null);
@@ -251,21 +278,62 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       setError("");
       return r;
     } catch (e) {
-      setError(String(e));
+      if (current()) setError(String(e));
       return null;
+    } finally {
+      if (requestId === listRequestRef.current) setSearching(false);
     }
   }, []);
+
+  /// 定时刷新（没有实时流时的 3 秒轮询）。和 `refreshList` 的区别：不整表重取，
+  /// 只把第一页写回已加载的行 —— 「加载更早」翻出来的几页、滚动位置都不动，
+  /// 也不闪「搜索中」。以前的定时刷新是整表换成第一页，每 3 秒翻页结果就丢一次。
+  const pollList = useCallback(
+    async (pid: string) => {
+      const requestId = listRequestRef.current;
+      const requestKey = JSON.stringify(activeQueryRef.current);
+      const current = () =>
+        requestId === listRequestRef.current &&
+        selectionRef.current.profileId === pid &&
+        selectionRef.current.queryKey === requestKey;
+      try {
+        const r = await packetList(pid, { ...activeQueryRef.current, limit: PAGE_SIZE });
+        if (!current()) return;
+        const out = mergeFresh(listRef.current, r.packets, !!r.has_more);
+        // 中间缺了一大段（3 秒内来了超过一页）：拼不出来，老实整表重取。
+        if (out.discontinuous) {
+          await refreshList(pid, activeQueryRef.current);
+          return;
+        }
+        setPackets(out.rows);
+        if (out.unresolved.length > 0) {
+          // 后面来了太多新记录，把它挤出了第一页：逐条问一次才知道结束了没有。
+          const patched = await Promise.all(
+            out.unresolved.slice(0, POLL_RESOLVE_MAX).map((p) => packetGet(pid, p.id).catch(() => null)),
+          );
+          if (!current()) return;
+          const byId = new Map(patched.filter((rec): rec is PacketRecord => rec != null).map((rec) => [rec.id, rec]));
+          setPackets((prev) => prev.map((row) => byId.get(row.id) ?? row));
+        }
+      } catch {
+        // 轮询失败不打扰：错误横幅留给用户主动触发的操作，下一轮再说。
+      }
+    },
+    [refreshList],
+  );
 
   /// 全量聚合。`by` 只影响分桶，`totals` 与维度无关 —— 会话条和抽屉吃同一份。
   const loadAgg = useCallback(async (pid: string, by: PacketAggregateBy) => {
     setAggBusy(true);
     try {
       const r = await packetAggregate(pid, by);
+      // 取的过程中切了环境：这份是上一个环境的，别盖到当前环境头上。
+      if (selectionRef.current.profileId !== pid) return null;
       setAgg(r);
       setAggError("");
       return r;
     } catch (e) {
-      setAggError(String(e));
+      if (selectionRef.current.profileId === pid) setAggError(String(e));
       return null;
     } finally {
       setAggBusy(false);
@@ -286,12 +354,16 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
   const loadOlder = useCallback(async () => {
     if (!profileId || olderCursor == null || loadingOlder) return;
     setLoadingOlder(true);
+    const queryKey = JSON.stringify(activeQueryRef.current);
+    const requestId = listRequestRef.current;
+    const current = () => selectionRef.current.profileId === profileId && selectionRef.current.queryKey === queryKey && requestId === listRequestRef.current;
     try {
       const r = await packetList(profileId, {
         ...activeQueryRef.current,
         limit: PAGE_SIZE,
         before_seq: olderCursor,
       });
+      if (!current()) return;
       // 追加到列表尾部（列表是新→旧）。仍然按 id 去重：实时流可能刚好把一条
       // 边界记录推进来。
       setPackets((prev) => mergeOlder(prev, r.packets, true));
@@ -300,7 +372,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       setOlderStale(!!r.stale);
       setError("");
     } catch (e) {
-      setError(String(e));
+      if (current()) setError(String(e));
     } finally {
       setLoadingOlder(false);
     }
@@ -308,12 +380,12 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
 
   const refreshAll = useCallback(
     async (pid: string) => {
-      const s = await refreshStatus(pid);
-      if (s?.config.enabled) await refreshList(pid, activeQueryRef.current);
+      const s = await quietStatus(pid);
+      if (s?.config.enabled) await pollList(pid);
       await loadAgg(pid, aggBy);
       void refreshHolds(pid);
     },
-    [refreshStatus, refreshList, loadAgg, aggBy, refreshHolds],
+    [quietStatus, pollList, loadAgg, aggBy, refreshHolds],
   );
 
   // initial profile list + capture targets. Capture targets add API-created
@@ -373,15 +445,32 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     };
   }, [trafficStatsOpen, profileId, refreshTrafficStats, refreshTrafficTargets]);
 
-  // 环境变化：列表 + 全量聚合都重新取一次。
+  // 环境变化：全量聚合重新取一次。
+  const aggProfileRef = useRef("");
   useEffect(() => {
     if (!profileId) {
       setAgg(null);
       setHoldCount(0);
       return;
     }
+    // 换环境先把上一个环境的数字清掉：新的一份没到（或者取失败）时，界面上
+    // 不该继续显示别人的统计。
+    if (aggProfileRef.current !== profileId) {
+      aggProfileRef.current = profileId;
+      setAgg(null);
+      setAggError("");
+    }
     void loadAgg(profileId, aggBy);
   }, [profileId, aggBy, loadAgg]);
+
+  // 采集器自己的状态（worker 活没活、缓冲里多少条、逐出了几条）只能主动问：
+  // 实时流只推记录。以前实时模式下这份状态永远停在流连上的那一刻 —— worker
+  // 中途挂了，界面还显示「采集中」。
+  useEffect(() => {
+    if (!autoRefresh || !profileId || streamStatus !== "live") return;
+    const t = window.setInterval(() => void quietStatus(profileId), 3000);
+    return () => window.clearInterval(t);
+  }, [autoRefresh, profileId, streamStatus, quietStatus]);
 
   // auto-refresh interval
   useEffect(() => {
@@ -392,7 +481,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     // While the websocket feed is live it already pushes every packet, so the
     // polling interval backs off; it comes back automatically if the stream
     // drops (launcher restart, API disabled, ...).
-    if (!autoRefresh || !profileId || streamStatus === "live") return;
+    if (!autoRefresh || !profileId || streamStatus === "live" || filtering) return;
     timerRef.current = window.setInterval(() => {
       void refreshAll(profileId);
     }, 3000);
@@ -400,7 +489,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       if (timerRef.current != null) window.clearInterval(timerRef.current);
       timerRef.current = null;
     };
-  }, [autoRefresh, profileId, refreshAll, streamStatus]);
+  }, [autoRefresh, profileId, refreshAll, streamStatus, filtering]);
 
   // 全量聚合自己的节奏（列表有实时流，聚合没有）。只在采集中跑：停采之后
   // 缓冲区不会变，再扫就是纯浪费。
@@ -434,14 +523,26 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
             if (cancelled) return;
             // A filtered view must not mix in packets that never went through
             // the server-side query — pause appends while filters are active.
-            if (parsedRef.current.active) return;
-            setPackets((prev) =>
-              // STREAM_KEEP 是"实时列表在内存里留多少条"的上限，翻出来的更早的
-              // 记录共用这个额度：到顶之后最旧的（也就是翻出来的那批）会被挤掉。
-              // 这是既有的内存边界，P1-γ 没有改它 —— 后端缓冲上限才是真正的
-              // 保留策略（「缓冲上限」选项）。
-              prev.some((x) => x.id === p.id) ? prev : [p, ...prev].slice(0, STREAM_KEEP),
-            );
+            if (filteringRef.current || !autoRefreshRef.current) return;
+            setPackets((prev) => {
+              const i = prev.findIndex((x) => x.id === p.id);
+              // 同一条记录的更新：请求发出时先落一条「进行中」，结束后同 id 原地
+              // 更新。位置不变 —— 列表按发出时间排，收尾不该让这一行跳到最上面。
+              if (i >= 0) return prev.map((x, idx) => (idx === i ? p : x));
+              return (
+                // STREAM_KEEP 是"实时列表在内存里留多少条"的上限，翻出来的更早的
+                // 记录共用这个额度：到顶之后最旧的（也就是翻出来的那批）会被挤掉。
+                // 这是既有的内存边界，P1-γ 没有改它 —— 后端缓冲上限才是真正的
+                // 保留策略（「缓冲上限」选项）。
+                [p, ...prev].slice(0, STREAM_KEEP)
+              );
+            });
+          },
+          onLag: () => {
+            if (cancelled) return;
+            // 服务端推送丢了消息（消费者跟不上）：列表可能缺条，整表重取对齐。
+            // 以前这个回调没人接，缺了就缺了。
+            void refreshList(profileId, activeQueryRef.current);
           },
           onStatus: (s) => {
             if (!cancelled) setStreamStatus(s);
@@ -460,12 +561,18 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       handle?.close();
       setStreamStatus("off");
     };
-  }, [profileId]);
+  }, [profileId, refreshList]);
 
   // Re-run the server-side query (debounced) whenever search or filters change.
   // 存在筛选条件时实时流不再追加（见上面的 onPacket），列表完全由这里驱动。
   useEffect(() => {
-    if (!profileId) return;
+    ++listRequestRef.current;
+    setPackets([]);
+    setHasOlder(false);
+    setOlderCursor(null);
+    setOlderStale(false);
+    if (!profileId) { setSearching(false); return; }
+    setSearching(true);
     const t = window.setTimeout(() => {
       void refreshList(profileId, activeQuery);
     }, 250);
@@ -538,8 +645,16 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     setBusy(true);
     try {
       await packetClear(profileId);
+      // 清空之前发出的列表 / 详情请求作废：它们回来时缓冲区已经空了。
+      ++listRequestRef.current;
+      ++detailRequestRef.current;
+      setSearching(false);
       setPackets([]);
       setSelected(null);
+      // 分页状态一起归零：缓冲区空了，旧的游标指向的 seq 已经不存在。
+      setHasOlder(false);
+      setOlderCursor(null);
+      setOlderStale(false);
       setError("");
       void loadAgg(profileId, aggBy);
     } catch (e) {
@@ -609,19 +724,33 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     void runTrafficAction(() => trafficStatsClear(profileId));
 
   const openDetail = useCallback(
-    async (id: string) => {
+    async (id: string, keepTab = false) => {
       if (!profileId) return;
-      setDetailTab("overview");
+      const requestId = ++detailRequestRef.current;
+      if (!keepTab) setDetailTab("request");
+      // 不先把选中的记录清空：点下一条时面板里是旧内容直接换成新内容，而不是先
+      // 闪一下空白。取失败时旧内容留着，错误显示在横幅上。
       try {
         const rec = await packetGet(profileId, id);
+        if (requestId !== detailRequestRef.current || selectionRef.current.profileId !== profileId) return;
         setSelected(rec);
         setError("");
       } catch (e) {
-        setError(String(e));
+        if (requestId === detailRequestRef.current && selectionRef.current.profileId === profileId) setError(String(e));
       }
     },
     [profileId],
   );
+
+  // 选中的那条还是「进行中」：它一结束（同 id 的更新推上来）就把详情重取一遍，
+  // 否则面板永远停在「还没有响应」。停在用户当前看着的标签页上。
+  const selectedId = selected?.id ?? null;
+  const detailIsPending = !!selected?.pending;
+  const rowIsPending = selectedId != null && !!packets.find((p) => p.id === selectedId)?.pending;
+  useEffect(() => {
+    if (!detailIsPending || rowIsPending || !selectedId) return;
+    void openDetail(selectedId, true);
+  }, [detailIsPending, rowIsPending, selectedId, openDetail]);
 
   /// 详情面板里的上/下一条。只在当前**已加载**的这几页里走：跨页取会发一次
   /// 网络查询，按着方向键连点时看起来像卡死。列表是新→旧，所以 index-1 是
@@ -704,6 +833,29 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     setDetailTab("ai");
   };
 
+  /// 下拉和搜索框写同一个条件时，后操作的赢：下拉选了值 → 搜索框里同字段的
+  /// 条件摘掉；搜索框里写了某字段 → 对应的下拉复位。以前是下拉悄悄覆盖搜索框，
+  /// 两个胶囊并排显示、实际只有一个生效。
+  const onSearch = (text: string) => {
+    setQuery(text);
+    const fields = searchFields(text);
+    if (fields.has("status")) setStatusKind("all");
+    if (fields.has("method")) setMethodFilter("");
+    if (fields.has("type")) setTypeFilter("");
+  };
+  const onStatusKind = (kind: StatusKind) => {
+    setStatusKind(kind);
+    if (kind !== "all") setQuery((q) => removeSearchField(q, "status"));
+  };
+  const onMethod = (method: string) => {
+    setMethodFilter(method);
+    if (method) setQuery((q) => removeSearchField(q, "method"));
+  };
+  const onType = (type: string) => {
+    setTypeFilter(type);
+    if (type) setQuery((q) => removeSearchField(q, "type"));
+  };
+
   /// 统计抽屉里点某个桶 → 变成筛选条件。host/method/status 走搜索语法（服务端
   /// 求值），type 走类型下拉（搜索语法里的 `type:` 其实映射到 mime，别混）。
   const applyBucket = (dim: PacketAggregateBy, key: string) => {
@@ -714,9 +866,9 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     }
     const token = dim === "host" ? `domain:${key}` : dim === "method" ? `method:${key}` : `status:${key}`;
     if (dim === "type") {
-      setTypeFilter(key);
+      onType(key);
     } else if (!query.split(/\s+/).includes(token)) {
-      setQuery((q) => (q.trim() ? `${q.trim()} ${token}` : token));
+      onSearch(query.trim() ? `${query.trim()} ${token}` : token);
     }
     setStatsOpen(false);
     if (dim === "type") {
@@ -729,6 +881,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
     setStatusKind("all");
     setMethodFilter("");
     setTypeFilter("");
+    setAutoRefresh(true);
     toast.ok("已清空筛选，恢复实时追加");
   };
 
@@ -818,8 +971,11 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
         profiles={profiles}
         profileId={profileId}
         onProfile={(v) => {
+          ++detailRequestRef.current;
           setProfileId(v);
           setSelected(null);
+          setComposing(false);
+          setDiffPeer(null);
           void refreshAll(v);
         }}
         captureOn={captureOn}
@@ -847,22 +1003,27 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
       <FilterBar
         disabled={!profileId}
         query={query}
-        onQuery={setQuery}
+        onQuery={onSearch}
+        searching={searching}
+        warnings={parsed.warnings}
+        hasFilters={filtering}
+        onClearFilters={resumeLive}
         statusKind={statusKind}
-        onStatusKind={setStatusKind}
+        onStatusKind={onStatusKind}
         methodFilter={methodFilter}
-        onMethod={setMethodFilter}
+        onMethod={onMethod}
         typeFilter={typeFilter}
-        onType={setTypeFilter}
+        onType={onType}
         viewMode={viewMode}
         onViewMode={setViewMode}
         showWaterfall={showWaterfall}
         onToggleWaterfall={() => setShowWaterfall((v) => !v)}
-        onRefresh={() => profileId && void refreshAll(profileId)}
+        onRefresh={() => profileId && void refreshList(profileId, activeQueryRef.current)}
         onImportArchive={() => setShowArchive(true)}
         holdCount={holdCount}
         onBreakpoints={() => setScreen("breakpoints")}
         onExport={() => setScreen("export")}
+        onScanFindings={() => setShowFindings(true)}
       />
 
       {/* 保存的筛选视图：一组可复用的搜索条件 */}
@@ -871,13 +1032,11 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
         <SavedViewsBar
           query={activeQuery}
           onApply={(q) => {
-            // 视图存的是解析后的 query，还原成搜索框文本 + 三个下拉，
-            // 这样筛选状态栏（chips）也会跟着更新。
+            // 所有保存条件统一还原到搜索框，避免下拉里重复的条件无法清除。
             setQuery(queryToSearch(q));
-            const s = q.status ? statusKindFromText(q.status) : "all";
-            setStatusKind(s);
-            setMethodFilter(q.method ?? "");
-            setTypeFilter(q.type ?? "");
+            setStatusKind("all");
+            setMethodFilter("");
+            setTypeFilter("");
           }}
         />
       </div>
@@ -897,10 +1056,17 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
 
       {filtering && (
         <FilterPausedBar
-          chips={parsed.chips}
+          chips={filterChips}
           hitCount={filtered.length}
           totalCount={agg?.totals.count ?? null}
           onResume={resumeLive}
+          onRefresh={() => profileId && void refreshList(profileId, activeQueryRef.current)}
+          onRemove={(key) => {
+            if (key === "select:status") setStatusKind("all");
+            else if (key === "select:method") setMethodFilter("");
+            else if (key === "select:type") setTypeFilter("");
+            else { const chip = parsed.chips.find((item) => item.key === key); if (chip) setQuery(removeSearchChip(query, chip)); }
+          }}
         />
       )}
 
@@ -921,8 +1087,10 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
                     disabled={!profileId || busy}
                     onStart={() => void patch({ enabled: true })}
                     hint={
-                      filtering
-                        ? "当前筛选条件下没有命中任何请求。放宽条件或点上方「恢复实时」清空筛选。"
+                      searching
+                        ? "正在搜索抓包记录…"
+                        : filtering
+                        ? "当前筛选条件下没有命中任何请求。可移除条件、刷新筛选结果或清空筛选。"
                         : captureOn
                           ? "还没有抓包记录。确保环境已启动并访问过网页；新请求会自动出现（可关闭自动刷新）。"
                           : "抓包开关已关闭，打开后才会开始采集。"
@@ -1117,6 +1285,11 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
         />
       )}
 
+      {/* ---- 扫异常（雷达，不写断言） ---- */}
+      {showFindings && profileId && (
+        <PacketFindingsDialog profileId={profileId} onClose={() => setShowFindings(false)} />
+      )}
+
       {/* ---- import-archive ---- */}
       {showArchive && profileId && (
         <ArchiveDialog
@@ -1199,7 +1372,7 @@ export function PacketsWindow({ embedded = false }: { embedded?: boolean } = {})
                 size="small"
                 leftIcon={<DeleteIcon className="size-3.5" />}
                 onClick={() => void clear()}
-                disabled={packets.length === 0}
+                disabled={(status?.count ?? 0) === 0 && packets.length === 0}
               >
                 清空
               </Button>

@@ -97,8 +97,9 @@ export function headersText(h: Record<string, string> | null | undefined): strin
 
 /// Try to pretty-print a JSON body; fall back to the raw text.
 export function prettyBody(text: string, mime: string | null): string {
-  const looksJson =
-    (mime ?? "").includes("json") || /^\s*[[{]/.test(text.slice(0, 1));
+  // 以前只取第一个字符来判：正文以空格 / 换行开头（很常见）就认不出是 JSON，
+  // 只有 MIME 里带 "json" 才会格式化。
+  const looksJson = (mime ?? "").includes("json") || /^\s*[[{]/.test(text);
   if (!looksJson) return text;
   try {
     return JSON.stringify(JSON.parse(text), null, 2);
@@ -125,4 +126,62 @@ export function hostOf(url: string): string {
   } catch {
     return url;
   }
+}
+
+/// 网络失败原因分类（与 Rust `packet_capture::error_kind` 的返回值一一对应）。
+///
+/// 后端只落一个稳定的机器可读 kind，展示层在这里翻译 —— 避免同一句中文在
+/// 前后端各写一份、然后慢慢漂移。
+export const ERROR_KIND_LABEL: Record<string, string> = {
+  dns: "域名解析失败",
+  tls: "TLS / 证书错误",
+  timeout: "请求超时",
+  blocked: "被本地规则拦截",
+  refused: "目标拒绝连接",
+  reset: "连接被重置",
+  connection: "连接失败",
+  protocol: "协议错误",
+  unknown: "未知失败",
+};
+
+/// 列表状态列的短标记。失败请求没有 status（显示 "—"），不给个名字就完全
+/// 看不出「被自己规则拦的」和「DNS 真挂了」的区别 —— 而这是排障第一个要问的。
+export const ERROR_KIND_SHORT: Record<string, string> = {
+  dns: "DNS",
+  tls: "TLS",
+  timeout: "超时",
+  blocked: "拦截",
+  refused: "拒绝",
+  reset: "重置",
+  connection: "连接",
+  protocol: "协议",
+  unknown: "失败",
+};
+
+/// 一句话排查方向，挂到 tooltip 上。
+export const ERROR_KIND_HINT: Record<string, string> = {
+  dns: "检查 DNS / hosts / 代理",
+  tls: "证书链、SNI 或中间人代理问题",
+  timeout: "目标不响应，或代理链路过慢",
+  blocked: "被本地 net-rules / 扩展 / CSP 拦下，不是网络故障",
+  refused: "目标端口没人监听，或代理拒绝转发",
+  reset: "连接被对端或中间设备掐断",
+  connection: "不可达 / 代理异常 / 网络切换",
+  protocol: "HTTP/2、SPDY 等协议层错误",
+  unknown: "未归类的加载失败",
+};
+
+export function errorKindLabel(kind: string | null | undefined): string {
+  if (!kind) return "";
+  return ERROR_KIND_LABEL[kind] ?? ERROR_KIND_LABEL.unknown;
+}
+
+export function errorKindShort(kind: string | null | undefined): string {
+  if (!kind) return "";
+  return ERROR_KIND_SHORT[kind] ?? ERROR_KIND_SHORT.unknown;
+}
+
+export function errorKindHint(kind: string | null | undefined): string {
+  if (!kind) return "";
+  return ERROR_KIND_HINT[kind] ?? ERROR_KIND_HINT.unknown;
 }

@@ -297,9 +297,29 @@ fn sanitize_headers(headers: BTreeMap<String, String>) -> BTreeMap<String, Strin
         .into_iter()
         .filter(|(k, _)| {
             let lk = k.to_ascii_lowercase();
-            !STRIP.contains(&lk.as_str())
+            // HTTP/2 的伪头（`:authority` / `:method` / `:path` / `:scheme`）会出现在
+            // 抓包记录的完整发送头里。fetch 不认这种头名，带上去整次重放直接报
+            // 「invalid header name」。
+            !STRIP.contains(&lk.as_str()) && !lk.starts_with(':')
         })
         .collect()
+}
+
+/// 抓包记录里被脱敏的头（值是 `********`）不带出去。原样重发等于带一个假
+/// token：不如不带 —— 页面会话自己的 cookie 还在，很多接口反而能过。
+/// 返回被丢掉的头名，调用方放进结果里让用户知道。
+fn drop_masked_headers(
+    mut headers: BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let masked: Vec<String> = headers
+        .iter()
+        .filter(|(_, v)| !v.is_empty() && v.chars().all(|c| c == '*'))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in &masked {
+        headers.remove(k);
+    }
+    (headers, masked)
 }
 
 // ---- create template from a captured packet ----
@@ -363,29 +383,66 @@ fn header_map_to_js(headers: &BTreeMap<String, String>) -> Value {
 }
 
 /// Statuses that imply the login state went stale (cookie 保鲜 hint).
+/// 3xx 不算：重放是 `redirect: "follow"`，跟到底之后状态码不会是 3xx；真跟到了
+/// 登录页也是 200，交给模板自己的断言去判。以前把 3xx 也标成「要重新登录」。
 fn is_auth_status(status: u64) -> bool {
-    matches!(status, 401 | 403 | 419 | 440) || (300..400).contains(&status)
+    matches!(status, 401 | 403 | 419 | 440)
 }
+
+/// 对象表达式写法的包装：源码整体当一个表达式。
+///
+/// 用户源码**单独占一行、后面跟换行**：界面给的示例是
+/// `return { ts: Date.now() }  // {{ts}} 填入 URL/Header/Body`，行尾那个 `//` 会把同一行
+/// 后面的收尾代码一起注释掉 —— 以前源码是内联进去的，照示例写就是语法错误，两种
+/// 包装都过不了，整次重放直接失败。
+const EVAL_EXPR_WRAP: &str = r#"(async () => {
+  try {
+    const __got = await (async () => (
+__SRC__
+))();
+    return (__got && typeof __got === "object") ? __got : { value: __got };
+  } catch (e) {
+    return { __error: String((e && e.message) || e) };
+  }
+})()"#;
+
+/// 函数体写法的包装：源码整体当 async 函数体，可以是多条语句 + `return`。
+const EVAL_BODY_WRAP: &str = r#"(async () => {
+  try {
+    const __got = await (async () => {
+__SRC__
+})();
+    return (__got && typeof __got === "object") ? __got : { value: __got };
+  } catch (e) {
+    return { __error: String((e && e.message) || e) };
+  }
+})()"#;
 
 /// Evaluate optional user JS (params_js / captcha_js) in the page session.
 /// Returns the object it produced (or {} when the field is empty).
 async fn eval_variables(profile_id: &str, source: &str) -> Result<Value> {
-    if source.trim().is_empty() {
+    let source = source.trim();
+    if source.is_empty() {
         return Ok(json!({}));
     }
-    let expr = format!(
-        r#"(async () => {{
-  try {{
-    const __inner = () => ({});
-    const __got = await __inner();
-    return (__got && typeof __got === "object") ? __got : {{ value: __got }};
-  }} catch (e) {{
-    return {{ __error: String((e && e.message) || e) }};
-  }}
-}})()"#,
-        source
-    );
-    cdp_min::evaluate(profile_id, &expr).await
+    // 两种写法都认：一个对象表达式（`{ ts: Date.now() }`），或者函数体
+    // （`const ts = Date.now(); return { ts };` —— 界面占位符给的就是这种）。
+    // 以前只按表达式包一层，写成函数体的直接语法错误，整次重放失败。
+    //
+    // 先试表达式：对象表达式当函数体在语法上是合法的（被当成语句块 + 标签），
+    // 顺序反过来会把 `{ a: 1 }` 悄悄算成空。表达式写法过不了语法再按函数体试；
+    // 运行期错误两种写法一样，返回的仍是报错。
+    //
+    // 必须用 `evaluate_strict`：普通的 `evaluate` 把页面里的异常当成 `Ok(null)`，
+    // 语法错误也走到第一个分支，变量是空的、也不报错 —— 函数体写法等于从来没生效过
+    // （真机实测 2026-12-05）。
+    match cdp_min::evaluate_strict(profile_id, &EVAL_EXPR_WRAP.replace("__SRC__", source)).await {
+        Ok(v) => Ok(v),
+        Err(e) if e.to_string().contains("SyntaxError") => {
+            cdp_min::evaluate_strict(profile_id, &EVAL_BODY_WRAP.replace("__SRC__", source)).await
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn vars_from_json(v: Value) -> BTreeMap<String, Value> {
@@ -394,8 +451,14 @@ fn vars_from_json(v: Value) -> BTreeMap<String, Value> {
         .unwrap_or_default()
 }
 
-/// Build the page-context fetch IIFE. `vars` are inlined into the page and
-/// `{{name}}` placeholders in url / headers / body are resolved there.
+#[derive(Clone, Copy)]
+enum FetchMode {
+    Template,
+    Inline,
+}
+
+/// Build the page-context fetch IIFE. Templates always resolve `{{name}}`
+/// placeholders; inline requests preserve literal text unless vars are supplied.
 fn build_fetch_js(
     url: &str,
     method: &str,
@@ -403,6 +466,7 @@ fn build_fetch_js(
     body: Option<&str>,
     vars: &BTreeMap<String, Value>,
     timeout_ms: u64,
+    mode: FetchMode,
 ) -> Result<String> {
     if url.trim().is_empty() {
         return Err(anyhow!("template has no URL"));
@@ -415,6 +479,16 @@ fn build_fetch_js(
         vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
     ))?;
 
+    let apply_js = if matches!(mode, FetchMode::Template) || !vars.is_empty() {
+        r#"const missing = new Set();
+  const apply = (s) => String(s).replace(/\{\{(\w+)\}\}/g, (_, k) => {
+    const v = vars[k];
+    if (v === undefined) { missing.add(k); return ""; }
+    return (typeof v === "object") ? JSON.stringify(v) : String(v);
+  });"#
+    } else {
+        "const missing = new Set();\n  const apply = (s) => String(s);"
+    };
     let timeout_lit = timeout_ms.to_string();
     let body_arg = match body_lit {
         Some(b) => format!("body: apply({b}),"),
@@ -424,11 +498,7 @@ fn build_fetch_js(
     Ok(format!(
         r#"(async () => {{
   const vars = {vars_lit};
-  const apply = (s) => String(s).replace(/\{{{{(\w+)\}}}}/g, (_, k) => {{
-    const v = vars[k];
-    if (v === undefined) return "";
-    return (typeof v === "object") ? JSON.stringify(v) : String(v);
-  }});
+  {apply_js}
   const headers = {headers_lit};
   const out = {{}};
   for (const k of Object.keys(headers)) out[k] = apply(headers[k]);
@@ -456,6 +526,9 @@ fn build_fetch_js(
       bodyTruncated: raw.length > MAX,
       finalUrl: resp.url,
       usedVars: vars,
+      // 占位符写了、变量表里却没有的：仍然按空值发出（可选参数靠这个），但把名字
+      // 带回来 —— 以前是悄悄发空的，接口报「签名错误」时根本想不到是这里。
+      missingVars: [...missing],
     }};
   }} catch (e) {{
     return {{ error: String((e && e.message) || e) }};
@@ -467,10 +540,14 @@ fn build_fetch_js(
 }
 
 fn assert_ok(tpl: &ReplayTemplate, status: u64, body: &str) -> bool {
-    if !tpl.expect_status.is_empty() {
-        return tpl.expect_status.contains(&(status as u16));
-    }
-    if status >= 400 {
+    // 状态和「响应包含」两个断言都要过。以前填了期望状态码就直接 return，
+    // 「响应包含」那条形同虚设 —— 状态码对了就算通过。
+    let status_ok = if !tpl.expect_status.is_empty() {
+        tpl.expect_status.contains(&(status as u16))
+    } else {
+        status < 400
+    };
+    if !status_ok {
         return false;
     }
     if !tpl.expect_contains.is_empty() {
@@ -509,6 +586,7 @@ async fn run_template(
         headers.insert(k.clone(), v.clone());
     }
     headers = sanitize_headers(headers);
+    let (headers, masked_headers) = drop_masked_headers(headers);
     let body = overrides.body.clone().unwrap_or_else(|| tpl.body.clone());
     let method = if tpl.method.trim().is_empty() { "GET".to_string() } else { tpl.method.to_uppercase() };
     let timeout_ms = overrides.timeout_ms.unwrap_or(tpl.timeout_ms).max(1_000);
@@ -556,7 +634,15 @@ async fn run_template(
         }
     }
 
-    let js = build_fetch_js(&tpl.url, &method, &headers, has_body.then_some(body.as_str()), &vars, timeout_ms)?;
+    let js = build_fetch_js(
+        &tpl.url,
+        &method,
+        &headers,
+        has_body.then_some(body.as_str()),
+        &vars,
+        timeout_ms,
+        FetchMode::Template,
+    )?;
 
     let mut last: Value = json!({});
     let max_attempts = tpl.retry.saturating_add(1).max(1);
@@ -564,7 +650,10 @@ async fn run_template(
     loop {
         attempts += 1;
         let started = std::time::Instant::now();
-        let out = cdp_min::evaluate(profile_id, &js).await?;
+        // 页面里的 fetch 最多跑 `timeout_ms`，这边的 CDP 调用要比它多等一会儿 ——
+        // 连接级默认 30s 会把用户设成 60s / 120s 的请求提前判死。
+        let call_budget = std::time::Duration::from_millis(timeout_ms) + std::time::Duration::from_secs(10);
+        let out = cdp_min::evaluate_with_timeout(profile_id, &js, call_budget).await?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let mut res = out;
         if let Some(obj) = res.as_object_mut() {
@@ -575,6 +664,31 @@ async fn run_template(
             let status = obj.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
             if is_auth_status(status) {
                 obj.insert("auth_required".to_string(), json!(true));
+            }
+            if !masked_headers.is_empty() {
+                obj.insert(
+                    "dropped_headers".to_string(),
+                    json!({
+                        "names": masked_headers,
+                        "reason": "抓包记录里这些头的值已脱敏（********），没有发出；需要的话在模板里补上真实值或 {{变量}}",
+                    }),
+                );
+            }
+            // 占位符没取到变量：仍然发出去了（按空值），但要让人看见 —— 带签名的
+            // 接口报「签名错误 / 未登录」时，原因经常是这里。
+            let missing: Vec<String> = obj
+                .get("missingVars")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            if !missing.is_empty() {
+                obj.insert(
+                    "missing_vars_hint".to_string(),
+                    json!(format!(
+                        "这些占位符没有对应的变量，已按空值发送：{}（在变量表或 params_js 里补上，或删掉占位符）",
+                        missing.join(", ")
+                    )),
+                );
             }
             if obj.get("error").is_none() || obj.get("ok").is_some() {
                 let body_str = obj.get("body").and_then(|v| v.as_str()).unwrap_or("");
@@ -702,12 +816,22 @@ pub async fn replay_inline(
         ));
     }
     let method = method.to_uppercase();
-    let headers = sanitize_headers(headers);
+    let (headers, masked_headers) = drop_masked_headers(sanitize_headers(headers));
     let body_owned = body.unwrap_or_default();
     let has_body = !matches!(method.as_str(), "GET" | "HEAD") && !body_owned.is_empty();
-    let js = build_fetch_js(url, &method, &headers, has_body.then_some(body_owned.as_str()), &vars, timeout_ms.max(1_000))?;
+    let timeout_ms = timeout_ms.max(1_000);
+    let js = build_fetch_js(
+        url,
+        &method,
+        &headers,
+        has_body.then_some(body_owned.as_str()),
+        &vars,
+        timeout_ms,
+        FetchMode::Inline,
+    )?;
     let started = std::time::Instant::now();
-    let out = cdp_min::evaluate(profile_id, &js).await?;
+    let call_budget = std::time::Duration::from_millis(timeout_ms) + std::time::Duration::from_secs(10);
+    let out = cdp_min::evaluate_with_timeout(profile_id, &js, call_budget).await?;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let mut result = out;
     if let Some(obj) = result.as_object_mut() {
@@ -717,8 +841,73 @@ pub async fn replay_inline(
         if is_auth_status(status) {
             obj.insert("auth_required".to_string(), json!(true));
         }
+        if !masked_headers.is_empty() {
+            obj.insert(
+                "dropped_headers".to_string(),
+                json!({ "names": masked_headers, "reason": "值已脱敏（********），没有发出" }),
+            );
+        }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placeholder_script(mode: FetchMode, vars: &BTreeMap<String, Value>) -> String {
+        let headers = BTreeMap::from([("X-Literal".to_string(), "{{name}} {{missing}}".to_string())]);
+        build_fetch_js(
+            "https://example.invalid/{{name}}?literal={{missing}}",
+            "POST",
+            &headers,
+            Some(" \n{\"value\":\"{{name}}\",\"literal\":\"{{missing}}\"}\t "),
+            vars,
+            30_000,
+            mode,
+        )
+        .unwrap()
+    }
+
+    fn assert_placeholder_resolution(js: &str) {
+        assert!(js.contains(r#"const apply = (s) => String(s).replace(/\{\{(\w+)\}\}/g"#));
+        // 缺失的变量仍然按空值发出（可选参数靠这个），但名字记进 `missing`
+        // 随结果带回；对象值照旧序列化成 JSON。
+        assert!(js.contains(r#"if (v === undefined) { missing.add(k); return ""; }"#));
+        assert!(js.contains("const missing = new Set();"));
+        assert!(js.contains("missingVars: [...missing],"));
+        assert!(js.contains(r#"(typeof v === "object") ? JSON.stringify(v) : String(v)"#));
+    }
+
+    #[test]
+    fn inline_without_vars_preserves_literal_placeholders_in_all_fields() {
+        let js = placeholder_script(FetchMode::Inline, &BTreeMap::new());
+        assert!(js.contains("const apply = (s) => String(s);"));
+        assert!(!js.contains(".replace("));
+        assert!(js.contains(r#"fetch(apply("https://example.invalid/{{name}}?literal={{missing}}")"#));
+        assert!(js.contains(r#"const headers = {"X-Literal":"{{name}} {{missing}}"};"#));
+        assert!(js.contains("out[k] = apply(headers[k]);"));
+        assert!(js.contains(r#"body: apply(" \n{\"value\":\"{{name}}\",\"literal\":\"{{missing}}\"}\t "),"#));
+    }
+
+    #[test]
+    fn template_without_vars_still_resolves_placeholders() {
+        let js = placeholder_script(FetchMode::Template, &BTreeMap::new());
+        assert_placeholder_resolution(&js);
+        assert!(js.contains("const vars = {};"));
+    }
+
+    #[test]
+    fn inline_with_vars_keeps_template_resolution_semantics() {
+        let vars = BTreeMap::from([
+            ("name".to_string(), json!("replacement")),
+            ("object".to_string(), json!({"value": 1})),
+        ]);
+        let inline = placeholder_script(FetchMode::Inline, &vars);
+        assert_placeholder_resolution(&inline);
+        assert!(inline.contains(r#"const vars = {"name":"replacement","object":{"value":1}};"#));
+        assert_eq!(inline, placeholder_script(FetchMode::Template, &vars));
+    }
 }
 
 // ---- export to developer code (投喂开发者) ----
@@ -735,21 +924,52 @@ pub fn export_code(template_id: &str, lang: &str) -> Result<String> {
     }
 }
 
+/// POSIX shell 的单引号字面量：`'` → `'\''`。
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Python 字面量：JSON 字符串转义出来的就是合法的 Python 字符串（换行 / 引号 /
+/// 反斜杠都处理了）。以前只转义双引号，体里带换行或反斜杠就是语法错误。
+fn py_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
 fn render_curl(tpl: &ReplayTemplate, body: Option<&str>, has_body: bool) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("curl -X {} '{}'\n", tpl.method, tpl.url));
+    // 一条命令拆多行写，行尾必须用 `\` 续行 —— 以前各写各的、没有续行符，整段粘进
+    // 终端后第一行就单独发出去了（不带请求头 / 请求体），第二行起全是
+    // `-H: command not found`。
+    let mut parts: Vec<String> = vec![format!("curl -X {} {}", tpl.method, sh_quote(&tpl.url))];
+    let mut has_content_type = false;
     for (k, v) in &tpl.headers {
-        out.push_str(&format!("  -H '{}: {}'\n", k, v));
+        has_content_type |= k.eq_ignore_ascii_case("content-type");
+        parts.push(format!("-H {}", sh_quote(&format!("{k}: {v}"))));
     }
-    out.push_str("  -H 'Content-Type: application/json'  # 按需调整\n");
-    out.push_str("  --compressed\n");
+    parts.push("--compressed".to_string());
+    let mut guessed_content_type = false;
     if has_body {
         if let Some(b) = body {
-            out.push_str(&format!("  --data-raw '{}'\n", b));
+            // 以前无条件补一行 `Content-Type: application/json`：模板自己带了
+            // content-type 就成了重复头，表单体还会被服务端按 JSON 拒掉。
+            if !has_content_type {
+                let ct = if b.trim_start().starts_with('{') || b.trim_start().starts_with('[') {
+                    "application/json"
+                } else {
+                    "application/octet-stream"
+                };
+                parts.push(format!("-H {}", sh_quote(&format!("Content-Type: {ct}"))));
+                guessed_content_type = true;
+            }
+            parts.push(format!("--data-raw {}", sh_quote(b)));
         }
     }
+    let mut out = parts.join(" \\\n  ");
+    out.push('\n');
+    if guessed_content_type {
+        out.push_str("# Content-Type 是按请求体猜的（模板没写），按需调整。\n");
+    }
     out.push_str(&format!(
-        "# 提示: 在指纹浏览器环境内重放会自动带该环境的指纹/代理/登录态 cookie。\n# 动态占位符: 按模板 params_js 计算后替换 {{var}}。\n"
+        "# bash / zsh 可以整段粘贴执行（行尾的 \\ 是续行符）；PowerShell 不认这种续行，先拼成一行再跑。\n# 提示: 在指纹浏览器环境内重放会自动带该环境的指纹/代理/登录态 cookie。\n# 动态占位符: 按模板 params_js 计算后替换 {{var}}。\n"
     ));
     out
 }
@@ -757,14 +977,11 @@ fn render_curl(tpl: &ReplayTemplate, body: Option<&str>, has_body: bool) -> Stri
 fn render_python(tpl: &ReplayTemplate, body: Option<&str>, has_body: bool) -> String {
     let mut out = String::new();
     out.push_str("import requests\n\n");
-    out.push_str(&format!(
-        "url = \"{}\"\n",
-        tpl.url
-    ));
+    out.push_str(&format!("url = {}\n", py_str(&tpl.url)));
     if !tpl.headers.is_empty() {
         out.push_str("headers = {\n");
         for (k, v) in &tpl.headers {
-            out.push_str(&format!("    \"{}\": \"{}\",\n", k, v.replace('"', "\\\"")));
+            out.push_str(&format!("    {}: {},\n", py_str(k), py_str(v)));
         }
         out.push_str("}\n");
     } else {
@@ -772,21 +989,19 @@ fn render_python(tpl: &ReplayTemplate, body: Option<&str>, has_body: bool) -> St
     }
     if let Some(b) = body {
         if has_body {
-            out.push_str(&format!(
-                "payload = \"{}\"\n\n",
-                b.replace('"', "\\\"")
-            ));
+            out.push_str(&format!("payload = {}\n\n", py_str(b)));
         }
     }
     out.push_str(&format!(
-        "resp = requests.{}(\"{}\", headers=headers",
-        tpl.method.to_lowercase(),
-        tpl.url
+        "resp = requests.{}(url, headers=headers",
+        tpl.method.to_lowercase()
     ));
     if has_body {
         out.push_str(", data=payload");
     }
-    out.push_str(", timeout=30");
+    // 跟模板上的超时保持一致（秒）。
+    let timeout_secs = (tpl.timeout_ms.max(1_000) as f64 / 1000.0).max(1.0);
+    out.push_str(&format!(", timeout={timeout_secs}"));
     out.push_str(")\n");
     out.push_str("print(resp.status_code, resp.text[:2000])\n");
     out.push_str(
