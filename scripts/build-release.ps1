@@ -86,9 +86,55 @@ if (-not $hasEntry) {
 
 $setup = Get-ChildItem "E:\forxybrowser\src-tauri\target\release\bundle\nsis" -Filter "*.exe" -ErrorAction SilentlyContinue |
   Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if ($setup) {
-  Write-Output "[self-check] installer=$($setup.Name) $([math]::Round($setup.Length / 1MB, 2)) MB"
+if (-not $setup) {
+  Write-Output "[self-check] FAIL: nsis 目录下没有安装包"
+  Pop-Location
+  exit 1
 }
+Write-Output "[self-check] installer=$($setup.Name) $([math]::Round($setup.Length / 1MB, 2)) MB"
+
+# ---- 更新产物自检：安装包、.sig、latest.json 必须是同一版、对得上 ----
+#
+# 应用内一键更新读 Release 里的 latest.json：按它给的地址下载安装包，再用里面的签名校验。
+# 三个文件有一个对不上（漏传、版本错位、签名不是这个包的），用户要到点「立即更新」
+# 那一刻才看到失败 —— 所以出包时就对着文件核一遍。
+$sigPath = "$($setup.FullName).sig"
+$manifestPath = Join-Path $setup.DirectoryName "latest.json"
+if (-not (Test-Path $sigPath) -or ((Get-Item $sigPath).Length -eq 0)) {
+  Write-Output "[self-check] FAIL: 缺少签名文件 $sigPath（createUpdaterArtifacts 没生效，或没有签名私钥）"
+  Pop-Location
+  exit 1
+}
+try {
+  $manifest = [System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+} catch {
+  Write-Output "[self-check] FAIL: latest.json 读不出来: $($_.Exception.Message)"
+  Pop-Location
+  exit 1
+}
+$platform = $manifest.platforms.'windows-x86_64'
+$sigText = ([System.IO.File]::ReadAllText($sigPath)).Trim()
+if ($setup.Name -notmatch '_(\d+\.\d+\.\d+)_') {
+  Write-Output "[self-check] FAIL: 认不出安装包文件名里的版本: $($setup.Name)"
+  Pop-Location
+  exit 1
+}
+# 安装包文件名里的版本（forxybrowser_2.0.23_x64-setup.exe）是 latest.json 该写的版本；
+# Cargo.toml 的版本是已装应用自报的版本，latest.json 不比它高就不会提示更新。
+$fileVersion = $Matches[1]
+$cargoVersion = (Select-String -Path "E:\forxybrowser\src-tauri\Cargo.toml" -Pattern '^version = "(.+)"$' | Select-Object -First 1).Matches.Groups[1].Value
+$problems = @()
+if ($manifest.version -ne $fileVersion) { $problems += "latest.json 的版本是 '$($manifest.version)'，安装包是 $fileVersion" }
+if ($platform.signature -ne $sigText) { $problems += "latest.json 里的签名与 .sig 文件不一致" }
+if (-not ($platform.url -like "*$($setup.Name)")) { $problems += "latest.json 的下载地址不是这个安装包: $($platform.url)" }
+if ($manifest.version -ne $cargoVersion) { $problems += "Cargo.toml 的版本是 '$cargoVersion'，与安装包 $fileVersion 不一致（已装应用按它判断有没有更新）" }
+if ($problems.Count -gt 0) {
+  Write-Output "[self-check] FAIL: 更新产物对不上"
+  $problems | ForEach-Object { Write-Output "  - $_" }
+  Pop-Location
+  exit 1
+}
+Write-Output "[self-check] updater: v$fileVersion，$($setup.Name).sig + latest.json 对得上"
 
 Write-Output "[self-check] OK"
 Pop-Location

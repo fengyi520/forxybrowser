@@ -109,6 +109,29 @@ try {
     log("[1/3][2/3] --skip-frontend：沿用现有 dist");
   }
 
+  // ---- 更新签名 ----
+  // tauri.conf.json 开了 bundle.createUpdaterArtifacts：出包时会为安装包再生成一份 .sig，
+  // 应用内一键更新靠它校验下载下来的包。签名要私钥，私钥放仓库外：
+  //   %USERPROFILE%\.tauri\forxybrowser.key（无口令；丢了就再也不能给已装应用推更新，
+  //   务必另外备份）。
+  // 环境变量 TAURI_SIGNING_PRIVATE_KEY（路径或内容）/ _PASSWORD 已设置时优先，否则读上面
+  // 这个文件。没有私钥就直接中止：不带 .sig 的包发出去，装了的用户点「立即更新」只会失败。
+  const SIGNING_KEY = path.join(process.env.USERPROFILE || "", ".tauri", "forxybrowser.key");
+  if (!env.TAURI_SIGNING_PRIVATE_KEY && fs.existsSync(SIGNING_KEY)) {
+    env.TAURI_SIGNING_PRIVATE_KEY = SIGNING_KEY;
+  }
+  if (env.TAURI_SIGNING_PRIVATE_KEY && env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD === undefined) {
+    // 空口令也要显式给：环境变量不存在时 tauri CLI 会停下来等输入。
+    env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "";
+  }
+  if (!env.TAURI_SIGNING_PRIVATE_KEY) {
+    log(`[signing] FATAL 找不到更新签名私钥：${SIGNING_KEY}，或者设置环境变量 TAURI_SIGNING_PRIVATE_KEY`);
+    fs.writeFileSync(DONE, "no-signing-key");
+    process.exit(1);
+  }
+  // 环境变量里给的可能是私钥内容本身 —— 只说来源，不把值写进日志。
+  log(`[signing] private key: ${env.TAURI_SIGNING_PRIVATE_KEY === SIGNING_KEY ? SIGNING_KEY : "(from environment)"}`);
+
   log("[3/3] tauri build 开始 " + new Date().toISOString());
   const cfgOverride = JSON.stringify({ build: { beforeBuildCommand: "" } });
   const r = spawnSync(NODE, [tauriJs, "build", "--config", cfgOverride], {
@@ -120,6 +143,55 @@ try {
   log(`[3/3] tauri exit=${r.status} signal=${r.signal} err=${r.error ? r.error.message : ""}`);
   if (r.stdout) log(r.stdout);
   if (r.stderr) log(r.stderr);
+
+  // latest.json：应用内更新读的清单（地址在 tauri.conf.json 的 plugins.updater.endpoints）。
+  // 发版时它要和安装包、.sig 一起传到同一个 Release —— 三个文件缺一个，用户那边就是
+  // 「更新失败」。签名是 .sig 的全文，更新器拿它校验下载下来的安装包。
+  const writeUpdateManifest = () => {
+    try {
+      const conf = JSON.parse(fs.readFileSync(path.join(ROOT, "src-tauri", "tauri.conf.json"), "utf8"));
+      const nsisDir = path.join(ROOT, "src-tauri", "target", "release", "bundle", "nsis");
+      const setupName = `${String(conf.productName).toLowerCase()}_${conf.version}_x64-setup.exe`;
+      const sigPath = path.join(nsisDir, `${setupName}.sig`);
+      if (!fs.existsSync(sigPath)) {
+        return `缺少 ${setupName}.sig：bundle.createUpdaterArtifacts 没生效，或者 tauri build 没拿到签名私钥`;
+      }
+      // 下载地址必须和清单在同一个仓库：从 endpoint 里取 owner/repo，不另外写死一份。
+      const endpoint = String((((conf.plugins || {}).updater || {}).endpoints || [])[0]);
+      const repo = /github\.com\/([^/]+\/[^/]+)\/releases\//.exec(endpoint);
+      if (!repo) {
+        return `从 plugins.updater.endpoints 里认不出仓库：${endpoint}`;
+      }
+      const manifest = {
+        version: conf.version,
+        notes: "",
+        pub_date: new Date().toISOString(),
+        platforms: {
+          "windows-x86_64": {
+            // 去掉首尾空白：更新器先把这段当 base64 解码。
+            signature: fs.readFileSync(sigPath, "utf8").trim(),
+            url: `https://github.com/${repo[1]}/releases/download/v${conf.version}/${setupName}`,
+          },
+        },
+      };
+      const out = path.join(nsisDir, "latest.json");
+      fs.writeFileSync(out, JSON.stringify(manifest, null, 2) + "\n");
+      log(`[latest.json] ${out}`);
+      log(`[latest.json] version=${manifest.version} url=${manifest.platforms["windows-x86_64"].url}`);
+      return null;
+    } catch (e) {
+      return e && e.stack ? e.stack : String(e);
+    }
+  };
+  if (r.status === 0) {
+    // 必须写在 _build.done 之前：调用方一看到 .done 就开始自检，latest.json 得已经在盘上。
+    const failure = writeUpdateManifest();
+    if (failure) {
+      log(`[latest.json] FATAL ${failure}`);
+      fs.writeFileSync(DONE, "no-manifest");
+      process.exit(1);
+    }
+  }
   fs.writeFileSync(DONE, r.status == null ? "killed" : String(r.status));
 } catch (e) {
   log("FATAL " + (e && e.stack ? e.stack : String(e)));
