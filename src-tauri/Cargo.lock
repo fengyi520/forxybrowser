@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "forxybrowser"
-version = "2.0.16"
+version = "2.0.22"
 dependencies = [
  "aes",
  "aes-gcm",

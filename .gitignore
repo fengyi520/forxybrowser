@@ -18,6 +18,9 @@ tsc-out.txt
 # 各类验证/构建的临时日志（_check*.log / _test*.log / _vite.log / _vitest*.log
 # / _tsc*.log / _b.*.log / _build_2.0.*.log）—— 都是一次性跑批产物
 _*.log
+# 打包驱动写的完成标记（scripts/build-tauri.cjs）与重定向出来的 stderr
+_*.done
+_*.err
 _tmp/
 # 归档过的日志（手工改名成 *.archived 后的残留）
 *.archived
@@ -50,6 +53,7 @@ _wdtest/
 
 # 引擎本地缓存（离线/预置引擎包，不入库）
 engine-cache/
+/_kernel*/
 
 # Python 缓存
 __pycache__/
