@@ -416,6 +416,7 @@ const BODY_SCOPE_PREFIXES: &[&str] = &[
     "/ui-replays/",
     "/profiles/export",
     "/backup/sync-dir/export",
+    "/captcha/local/",
 ];
 
 /// Buffer a JSON request body (2 MB cap), reject it when a top-level
@@ -1771,8 +1772,10 @@ async fn list_fingerprints() -> ApiResult {
 struct AddProxyReq {
     /// "scheme://user:pass@host:port" or "host:port:user:pass"; wins over fields.
     proxy: Option<String>,
-    /// socks5 | http | https (default socks5).
+    /// socks5 | http | https | ss (default socks5).
     kind: Option<String>,
+    /// Shadowsocks cipher/method; required when `kind` is "ss".
+    cipher: Option<String>,
     host: Option<String>,
     port: Option<u16>,
     username: Option<String>,
@@ -1798,6 +1801,16 @@ async fn add_proxy(Json(body): Json<AddProxyReq>) -> ApiResult {
         let kind = match body.kind.as_deref() {
             Some("http") => crate::proxy::ProxyKind::Http,
             Some("https") => crate::proxy::ProxyKind::Https,
+            Some("ss") => {
+                let cipher = body.cipher.clone().unwrap_or_default();
+                if crate::ss::Cipher::from_method(&cipher).is_none() {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        format!("kind=ss needs a supported cipher (aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305); got `{cipher}`"),
+                    ));
+                }
+                crate::proxy::ProxyKind::Ss
+            }
             _ => crate::proxy::ProxyKind::Socks5,
         };
         crate::proxy::ProxyEntry {
@@ -1810,6 +1823,7 @@ async fn add_proxy(Json(body): Json<AddProxyReq>) -> ApiResult {
             password: body.password.clone().unwrap_or_default(),
             country: String::new(),
             notes: String::new(),
+            cipher: body.cipher.clone().unwrap_or_default(),
             use_upstream: false,
             source_id: String::new(),
         }
@@ -4285,6 +4299,37 @@ async fn captcha_test_ep(
     Ok(Json(json!(out)))
 }
 
+// ---- Local captcha checkbox helper (本地勾选助手) ----
+// Scope: checkbox-style challenges only. Never claims a solved puzzle.
+
+/// POST /captcha/local/click — locate + optionally click a checkbox challenge.
+async fn captcha_local_click_ep(
+    Json(body): Json<crate::captcha_local::LocalClickRequest>,
+) -> ApiResult {
+    let out = crate::captcha_local::click(body)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
+/// POST /captcha/local/template — crop a region of the current viewport into
+/// an operator-supplied template PNG for later matching.
+async fn captcha_local_template_create_ep(
+    Json(body): Json<crate::captcha_local::TemplateCreateRequest>,
+) -> ApiResult {
+    let out = crate::captcha_local::create_template(body)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
+/// GET /captcha/local/templates — list operator-supplied template PNGs.
+async fn captcha_local_templates_ep() -> ApiResult {
+    let out = crate::captcha_local::list_templates()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(out)))
+}
+
 // ---- server ----
 
 fn api_router() -> Router {
@@ -4493,6 +4538,11 @@ fn api_router() -> Router {
         .route("/captcha/prefs", get(captcha_prefs_get_ep).put(captcha_prefs_set_ep))
         .route("/captcha/solve", post(captcha_solve_ep))
         .route("/captcha/test/:provider", post(captcha_test_ep))
+        .route("/captcha/local/click", post(captcha_local_click_ep))
+        .route(
+            "/captcha/local/template",
+            post(captcha_local_template_create_ep).get(captcha_local_templates_ep),
+        )
         .nest("/v1", crate::openai_api::router())
         // auth (identity) runs first, then authorize (scoped API-key rules).
         .route_layer(middleware::from_fn(authorize))

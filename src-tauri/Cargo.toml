@@ -1,6 +1,6 @@
 [package]
 name = "forxybrowser"
-version = "2.0.24"
+version = "2.0.25"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -44,6 +44,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "json", "stream"] }
 base64 = "0.22"
+# Local captcha checkbox helper: decode CDP screenshots and match an
+# operator-supplied template. Pinned to PNG only, no default codecs.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # P3 body decoder registry: MessagePack → serde_json::Value (packet_decode.rs).
 # rmpv（依赖 rmp）提供带类型的 Value 与全量消费的 read_value。
 rmpv = "1"
@@ -60,6 +63,11 @@ tar = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
+# Native Shadowsocks AEAD client (ss.rs): aes-256-gcm is reused from the
+# Windows cookie path; chacha20-ietf-poly1305 and rand (salt) are added here.
+aes-gcm = "0.10"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+rand = "0.8"
 pbkdf2 = "0.12"
 hmac = "0.12"
 sha1 = "0.10"

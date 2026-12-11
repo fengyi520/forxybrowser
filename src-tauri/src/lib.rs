@@ -14,6 +14,7 @@ pub mod backup;
 mod api;
 mod bookmarks;
 mod chain;
+pub mod ss;
 /// Minimal browser-level CDP client with a per-profile connection pool.
 /// `pub` so the integration tests can drive it against a loopback CDP server
 /// (`set_cdp_endpoint_for_test`) — `#[cfg(test)]` items are invisible there.
@@ -21,6 +22,9 @@ pub mod cdp_min;
 /// 可复用的 CDP 连接层（长连接 + 可从任意处调用的句柄）。
 pub mod cdp_conn;
 mod captcha;
+/// Local checkbox-style captcha helper (shadow-DOM/iframe geometry + template
+/// matching + trusted CDP clicks). Clean-room, no third-party template bytes.
+pub mod captcha_local;
 pub mod coherence;
 mod cookie_formats;
 /// pub：集成测试（tests/packet_cookies.rs）要构造 `Cookie` 验证「按抓包域名
@@ -4075,6 +4079,27 @@ async fn captcha_test(
     captcha::test(&provider_id, &task).await.map_err(|e| e.to_string())
 }
 
+// ---- Local captcha checkbox helper (本地勾选助手) ----
+
+#[tauri::command]
+async fn captcha_local_click(
+    req: captcha_local::LocalClickRequest,
+) -> Result<captcha_local::LocalClickOutcome, String> {
+    captcha_local::click(req).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn captcha_local_template_create(
+    req: captcha_local::TemplateCreateRequest,
+) -> Result<serde_json::Value, String> {
+    captcha_local::create_template(req).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn captcha_local_templates() -> Result<Vec<serde_json::Value>, String> {
+    captcha_local::list_templates().map_err(|e| e.to_string())
+}
+
 // ---- Automation scripts (自动化脚本引擎) ----
 
 #[tauri::command]
@@ -5411,6 +5436,9 @@ pub fn run() {
             captcha_prefs_set,
             captcha_solve,
             captcha_test,
+            captcha_local_click,
+            captcha_local_template_create,
+            captcha_local_templates,
     sms_delete,
             log::frontend_error,
             log::export_diagnostics,

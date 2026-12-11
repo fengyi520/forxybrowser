@@ -194,11 +194,14 @@ async fn launch_profile_synced_inner(
     let mut chain_applied = false;
     let mut chain_port: Option<u16> = None;
     if let Some(p) = bound_proxy.as_ref() {
+        // SS is relayed natively by `ss.rs` (single hop); chaining an upstream in
+        // front of it is not supported yet, so skip the chain path entirely.
+        let skip_chain = p.kind == proxy::ProxyKind::Ss;
         // Chain when the entry asks for a prepend OR this profile pins its own
         // network environment — the profile-level choice wins over the per-entry
         // toggle, so an API/UI window configured with "system proxy" always goes
         // through the OS proxy (chained before the bound proxy when one exists).
-        let upstream = if p.use_upstream || profile_network.is_some() {
+        let upstream = if !skip_chain && (p.use_upstream || profile_network.is_some()) {
             match settings::load() {
                 Ok(st) => match profile_network.as_deref().unwrap_or(st.network_mode.as_str()) {
                     "custom" => stored
@@ -254,6 +257,34 @@ async fn launch_profile_synced_inner(
     // Settings are read once and reused for chain/network decisions and the
     // first screen, so repeated file loads never stack up on launch.
     let s = settings::load()?;
+
+    // ---- native Shadowsocks relay -------------------------------------------
+    // Chromium cannot speak SS, so a bound `ss` proxy is bridged through a
+    // loopback SOCKS5 relay served by `ss.rs`. When the relay is up, the browser
+    // is pointed at 127.0.0.1:<port> exactly like a chain hop. There is no SS
+    // UDP relay yet, so QUIC stays off for these launches.
+    let mut ss_port: Option<u16> = None;
+    if let Some(p) = bound_proxy.as_ref() {
+        if p.kind == proxy::ProxyKind::Ss {
+            match proxy::ss_server_from_entry(p) {
+                Ok(srv) => match crate::ss::start_or_reuse(&srv).await {
+                    Ok(port) => {
+                        eprintln!(
+                            "[launcher] ss relay up: browser -> socks5 127.0.0.1:{port} -> ss {}:{} ({})",
+                            p.host, p.port, p.cipher
+                        );
+                        ss_port = Some(port);
+                    }
+                    Err(e) => {
+                        eprintln!("[launcher] ss relay failed ({e}); launch will have no proxy");
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[launcher] ss proxy unusable ({e}); launch will have no proxy");
+                }
+            }
+        }
+    }
 
     // ---- parallel network probes --------------------------------------------
     // Live UDP capability and the single exit-IP geo run side by side. The geo
@@ -428,7 +459,15 @@ async fn launch_profile_synced_inner(
     //   hop to the bound proxy.
     // - Otherwise: `--proxy-server` is the bound proxy alone.
     if let Some(p) = bound_proxy.as_ref() {
-        if chain_applied {
+        if p.kind == proxy::ProxyKind::Ss {
+            // SS is bridged through the loopback relay; point Chromium there.
+            if let Some(port) = ss_port {
+                cmd.arg(format!("--proxy-server=socks5://127.0.0.1:{port}"));
+                cmd.arg("--disable-quic");
+            } else {
+                eprintln!("[launcher] ss relay unavailable; launching without proxy");
+            }
+        } else if chain_applied {
             if let Some(port) = chain_port {
                 cmd.arg(format!("--proxy-server=socks5://127.0.0.1:{port}"));
                 // Chained launch has no UDP relay (CONNECT only): force QUIC off.
@@ -1315,6 +1354,7 @@ async fn resolve_exit_geo(
         password: String::new(),
         country: String::new(),
         notes: String::new(),
+        cipher: String::new(),
         use_upstream: false,
         source_id: String::new(),
     });
@@ -1333,6 +1373,7 @@ async fn resolve_exit_geo(
             password: u.password.clone(),
             country: String::new(),
             notes: String::new(),
+            cipher: String::new(),
             use_upstream: false,
             source_id: String::new(),
         })

@@ -275,7 +275,7 @@ fn refresh_leaves_manual_entries_alone() {
                 password: String::new(),
                 country: "PL".into(),
                 notes: "keep me".into(),
-                use_upstream: false,
+                cipher: String::new(),                use_upstream: false,
                 source_id: String::new(),
             })
             .unwrap();
@@ -328,7 +328,7 @@ fn deleting_a_source_retires_its_nodes_only() {
                 password: String::new(),
                 country: String::new(),
                 notes: String::new(),
-                use_upstream: false,
+                cipher: String::new(),                use_upstream: false,
                 source_id: String::new(),
             })
             .unwrap();
@@ -440,7 +440,7 @@ fn pool_skips_parked_nodes_and_reports_why() {
             password: String::new(),
             country: "US".into(),
             notes: String::new(),
-            use_upstream: false,
+            cipher: String::new(),            use_upstream: false,
             source_id: String::new(),
         })
         .unwrap();
@@ -454,7 +454,7 @@ fn pool_skips_parked_nodes_and_reports_why() {
             password: String::new(),
             country: "US".into(),
             notes: String::new(),
-            use_upstream: false,
+            cipher: String::new(),            use_upstream: false,
             source_id: String::new(),
         })
         .unwrap();
@@ -520,7 +520,7 @@ fn deleted_proxy_is_flagged_then_prunable() {
             password: String::new(),
             country: String::new(),
             notes: String::new(),
-            use_upstream: false,
+            cipher: String::new(),            use_upstream: false,
             source_id: String::new(),
         })
         .unwrap();
@@ -534,7 +534,7 @@ fn deleted_proxy_is_flagged_then_prunable() {
             password: String::new(),
             country: String::new(),
             notes: String::new(),
-            use_upstream: false,
+            cipher: String::new(),            use_upstream: false,
             source_id: String::new(),
         })
         .unwrap();
@@ -578,7 +578,7 @@ fn fastest_strategy_prefers_the_lowest_probed_latency() {
             password: String::new(),
             country: String::new(),
             notes: String::new(),
-            use_upstream: false,
+            cipher: String::new(),            use_upstream: false,
             source_id: String::new(),
         })
         .unwrap();
@@ -592,7 +592,7 @@ fn fastest_strategy_prefers_the_lowest_probed_latency() {
             password: String::new(),
             country: String::new(),
             notes: String::new(),
-            use_upstream: false,
+            cipher: String::new(),            use_upstream: false,
             source_id: String::new(),
         })
         .unwrap();
@@ -606,7 +606,7 @@ fn fastest_strategy_prefers_the_lowest_probed_latency() {
             password: String::new(),
             country: String::new(),
             notes: String::new(),
-            use_upstream: false,
+            cipher: String::new(),            use_upstream: false,
             source_id: String::new(),
         })
         .unwrap();
@@ -659,7 +659,7 @@ fn pool_export_import_round_trips_without_passwords() {
             password: "hunter2".into(),
             country: "US".into(),
             notes: String::new(),
-            use_upstream: false,
+            cipher: String::new(),            use_upstream: false,
             source_id: String::new(),
         })
         .unwrap();
@@ -705,7 +705,7 @@ fn pool_assign_binds_one_exit_per_profile() {
             password: String::new(),
             country: String::new(),
             notes: String::new(),
-            use_upstream: false,
+            cipher: String::new(),            use_upstream: false,
             source_id: String::new(),
         })
         .unwrap();
@@ -719,7 +719,7 @@ fn pool_assign_binds_one_exit_per_profile() {
             password: String::new(),
             country: String::new(),
             notes: String::new(),
-            use_upstream: false,
+            cipher: String::new(),            use_upstream: false,
             source_id: String::new(),
         })
         .unwrap();

@@ -56,6 +56,9 @@ impl Hop {
                 crate::proxy::ProxyKind::Socks5 => HopKind::Socks5,
                 crate::proxy::ProxyKind::Http => HopKind::Http,
                 crate::proxy::ProxyKind::Https => HopKind::Https,
+                // SS is relayed locally by `ss.rs` before the chain sees it; if
+                // it ever reaches here it is treated as a plain socks5 hop.
+                crate::proxy::ProxyKind::Ss => HopKind::Socks5,
             },
             host: e.host.clone(),
             port: e.port,
@@ -301,6 +304,7 @@ pub async fn start_or_reuse(up: &UpstreamProxy, bound: &ProxyEntry) -> Result<u1
         crate::proxy::ProxyKind::Socks5 => "socks5",
         crate::proxy::ProxyKind::Http => "http",
         crate::proxy::ProxyKind::Https => "https",
+        crate::proxy::ProxyKind::Ss => "ss",
     };
     let key = format!("{}@{}:{}|{}|{}:{}|{}", up.kind, up.host, up.port,
                       bound_kind, bound.host, bound.port, bound.username);
@@ -418,6 +422,7 @@ async fn probe_chain(up: &UpstreamProxy, bound: &ProxyEntry) -> ChainProbe {
         password: String::new(),
         country: String::new(),
         notes: String::new(),
+        cipher: String::new(),
         use_upstream: false,
         source_id: String::new(),
     };
@@ -550,6 +555,7 @@ mod tests {
             host: "127.0.0.1".into(), port,
             username: String::new(), password: String::new(),
             country: String::new(), notes: String::new(),
+            cipher: String::new(),
             use_upstream: false,
             source_id: String::new(),
         }

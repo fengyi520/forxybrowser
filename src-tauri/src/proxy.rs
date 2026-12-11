@@ -15,6 +15,10 @@ pub enum ProxyKind {
     Socks5,
     Http,
     Https,
+    /// Native Shadowsocks (AEAD, TCP). The browser never sees this kind
+    /// directly: the launcher starts a loopback SOCKS5 relay (see `ss.rs`) and
+    /// points Chromium at that, so `ss` behaves like a socks5 hop externally.
+    Ss,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +36,10 @@ pub struct ProxyEntry {
     /// "PL", "US", …
     #[serde(default)]
     pub country: String,
+    /// Shadowsocks cipher/method (`aes-256-gcm`, `chacha20-ietf-poly1305`, …).
+    /// Only meaningful when `kind == Ss`; empty otherwise.
+    #[serde(default)]
+    pub cipher: String,
     /// Free-form note.
     #[serde(default)]
     pub notes: String,
@@ -67,17 +75,24 @@ impl std::fmt::Display for ProxyKind {
             ProxyKind::Socks5 => "socks5",
             ProxyKind::Http => "http",
             ProxyKind::Https => "https",
+            ProxyKind::Ss => "ss",
         })
     }
 }
 
 impl ProxyEntry {
     /// Build `--proxy-server=<scheme>://[user:pass@]host:port` for ShardX.
+    ///
+    /// `Ss` is never handed to Chromium as such — the launcher spins up a
+    /// loopback SOCKS5 relay and points the browser there (see `ss.rs`). This
+    /// fallback only exists so a stray call cannot panic; it renders as socks5
+    /// to the local relay host, which is what actually gets used.
     pub fn to_proxy_server_arg(&self) -> String {
         let scheme = match self.kind {
             ProxyKind::Socks5 => "socks5",
             ProxyKind::Http => "http",
             ProxyKind::Https => "https",
+            ProxyKind::Ss => "socks5",
         };
         let host_port = format!("{}:{}", self.host, self.port);
         if self.username.is_empty() && self.password.is_empty() {
@@ -173,6 +188,16 @@ pub async fn probe(entry: &ProxyEntry) -> Result<u128> {
     use tokio::time::{timeout, Duration, Instant};
 
     let started = Instant::now();
+    if entry.kind == ProxyKind::Ss {
+        // Connect to the SS server and complete the AEAD handshake toward a
+        // well-known destination; success means the node speaks SS with our
+        // cipher/password. `ss::probe` owns the socket.
+        let server = ss_server_from_entry(entry)?;
+        crate::ss::probe(&server, "example.com", 443)
+            .await
+            .context("ss handshake probe failed")?;
+        return Ok(started.elapsed().as_millis());
+    }
     let addr = format!("{}:{}", entry.host, entry.port);
     let mut stream = timeout(Duration::from_secs(8), TcpStream::connect(&addr))
         .await
@@ -246,6 +271,7 @@ pub async fn probe(entry: &ProxyEntry) -> Result<u128> {
                 anyhow::bail!("CONNECT failed: {first_line}");
             }
         }
+        ProxyKind::Ss => unreachable!("ss handled before the connect"),
     }
     Ok(started.elapsed().as_millis())
 }
@@ -353,6 +379,7 @@ fn parse_one(line: &str, default_kind: &ProxyKind) -> Option<ProxyEntry> {
         password: pass,
         country,
         notes,
+        cipher: String::new(),
         use_upstream: false,
         source_id: String::new(),
     })
@@ -403,6 +430,25 @@ pub fn from_system(raw: &str) -> Option<ProxyEntry> {
     best.map(|(e, _)| e)
 }
 
+/// Build the `ss::SsServer` descriptor from a stored `Ss` entry. Fails clearly
+/// when the cipher is unsupported or missing, instead of failing deep in a
+/// handshake with an opaque error.
+pub fn ss_server_from_entry(entry: &ProxyEntry) -> Result<crate::ss::SsServer> {
+    let cipher = crate::ss::Cipher::from_method(&entry.cipher).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unsupported or missing Shadowsocks cipher `{}` on proxy {} (supported: aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305)",
+            entry.cipher,
+            entry.name
+        )
+    })?;
+    Ok(crate::ss::SsServer {
+        host: entry.host.clone(),
+        port: entry.port,
+        cipher,
+        password: entry.password.clone(),
+    })
+}
+
 /// The proxy as a URL a reqwest client can dial. SOCKS is spelled `socks5h`
 /// so the proxy resolves the names; credentials are percent-encoded.
 pub fn proxy_url(entry: &ProxyEntry) -> String {
@@ -410,6 +456,9 @@ pub fn proxy_url(entry: &ProxyEntry) -> String {
         ProxyKind::Socks5 => "socks5h",
         ProxyKind::Http => "http",
         ProxyKind::Https => "https",
+        // SS has no reqwest-dialable scheme; callers that need a working URL for
+        // an SS entry must go through the loopback relay (see geo_check_via).
+        ProxyKind::Ss => "socks5h",
     };
     if entry.username.is_empty() && entry.password.is_empty() {
         format!("{scheme}://{}:{}", entry.host, entry.port)
@@ -475,16 +524,17 @@ You extract browser proxies from free-form user text and return strict JSON.
 Output ONLY a JSON array. No prose, no explanations, no markdown fences.
 
 One object per proxy, with exactly these fields:
-- \"kind\": \"socks5\", \"http\" or \"https\" — infer from the scheme if present (socks5://, http://, https://), otherwise \"socks5\".
+- \"kind\": \"socks5\", \"http\", \"https\" or \"ss\" — infer from the scheme if present (socks5://, http://, https://, ss://), otherwise \"socks5\".
 - \"host\": hostname or IP.
 - \"port\": port as a number.
 - \"username\": string or \"\" when none.
 - \"password\": string or \"\" when none.
+- \"cipher\": for \"ss\" only, the Shadowsocks method (aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305); \"\" otherwise.
 - \"country\": ISO 3166-1 alpha-2 country code (US, PL, DE, HK... ) only when the text states one, otherwise \"\".
 - \"name\": a short label when the text names this proxy, otherwise \"\".
 
 Recognise any layout: user:pass@host:port, host:port:user:pass, host:port@user:pass,
-socks5://..., http://..., https://..., JSON objects, or loose lines such as
+socks5://..., http://..., https://..., ss://..., JSON objects, or loose lines such as
 \"1.2.3.4:8080 country=US user pass\". Skip anything that has no usable host:port.";
 
 fn cap_ai(s: String) -> String {
@@ -569,6 +619,14 @@ fn ai_parse_result(content: &str) -> Result<Vec<ProxyEntry>, String> {
         let kind = match get("kind").to_ascii_lowercase().as_str() {
             "http" => ProxyKind::Http,
             "https" => ProxyKind::Https,
+            "ss" => {
+                let cipher = get("cipher");
+                if crate::ss::Cipher::from_method(&cipher).is_none() {
+                    // Unsupported/absent cipher: skip rather than mis-import.
+                    continue;
+                }
+                ProxyKind::Ss
+            }
             _ => ProxyKind::Socks5,
         };
         let username = get("username");
@@ -585,6 +643,7 @@ fn ai_parse_result(content: &str) -> Result<Vec<ProxyEntry>, String> {
             password,
             country,
             notes: String::new(),
+            cipher: get("cipher"),
             use_upstream: false,
             source_id: String::new(),
         });
@@ -652,6 +711,7 @@ fn proxy_kind_str(e: &ProxyEntry) -> &'static str {
         ProxyKind::Socks5 => "socks5",
         ProxyKind::Http => "http",
         ProxyKind::Https => "https",
+        ProxyKind::Ss => "ss",
     }
 }
 
@@ -900,6 +960,31 @@ pub async fn geo_check(entry: &ProxyEntry, provider_override: Option<String>) ->
 
 /// Probe geo through `entry` if Some, else direct; provider default ip-api.com.
 pub async fn geo_check_via(entry: Option<&ProxyEntry>, provider_override: Option<String>) -> Result<GeoInfo> {
+    // SS cannot be dialled by reqwest directly; stand up the loopback relay and
+    // probe through that socks5 hop (the exit IP is the SS server's egress).
+    // The relay-backed entry is owned here so the rest of the fn borrows a local.
+    let relayed: Option<ProxyEntry> = match entry {
+        Some(e) if e.kind == ProxyKind::Ss => {
+            let server = ss_server_from_entry(e)?;
+            let port = crate::ss::start_or_reuse(&server).await?;
+            Some(ProxyEntry {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                kind: ProxyKind::Socks5,
+                host: "127.0.0.1".into(),
+                port,
+                username: String::new(),
+                password: String::new(),
+                country: String::new(),
+                notes: String::new(),
+                cipher: String::new(),
+                use_upstream: false,
+                source_id: String::new(),
+            })
+        }
+        _ => None,
+    };
+    let entry = relayed.as_ref().or(entry);
     let provider = provider_override
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| settings::load().ok().and_then(|s| s.geo_checker).unwrap_or_else(|| "ip-api.com".into()));
@@ -1421,6 +1506,7 @@ pub async fn full_test_chain(
         password: String::new(),
         country: entry.country.clone(),
         notes: entry.notes.clone(),
+        cipher: String::new(),
         use_upstream: false,
         source_id: String::new(),
     };

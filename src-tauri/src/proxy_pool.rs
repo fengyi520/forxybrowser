@@ -546,6 +546,7 @@ pub fn import(data: PoolExport) -> Result<(ProxyPoolEntry, usize)> {
             password: String::new(),
             country: m.country,
             notes: String::new(),
+            cipher: String::new(),
             use_upstream: false,
             source_id: String::new(),
         };

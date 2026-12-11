@@ -12,11 +12,14 @@
 //   clash     a Clash / mihomo config; the `proxies:` list is read
 //   share     vmess:// vless:// trojan:// ss:// hysteria2:// anytls:// links
 //
-// Only http / https / socks5 nodes become usable proxies. The launcher hands
-// Chromium a single `--proxy-server` value, so the encrypted protocols would
-// need a local relay (xray / sing-box) that this build does not ship. Those
-// nodes are counted and reported per-protocol instead of being silently
-// dropped, so "0 usable" on a subscription is explained rather than mysterious.
+// Only http / https / socks5 nodes, and Shadowsocks (`ss`) nodes with a
+// supported AEAD cipher, become usable proxies. The launcher hands Chromium a
+// single `--proxy-server` value; SS is bridged through a loopback SOCKS5 relay
+// (`ss.rs`) so Chromium never sees the encrypted protocol directly. Other
+// encrypted protocols (vmess / trojan / hysteria / …) would need a local relay
+// this build does not ship, so those nodes are counted and reported
+// per-protocol instead of being silently dropped, so "0 usable" on a
+// subscription is explained rather than mysterious.
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
@@ -366,8 +369,105 @@ pub fn decode_base64(s: &str) -> Option<String> {
     None
 }
 
-/// Decide how to read a body. Clash is checked first because a Clash config is
-/// itself valid-looking text; base64 before plain because a base64 blob is
+/// Parse a `ss://` Shadowsocks share link into a usable `Ss` entry.
+///
+/// Two on-the-wire shapes exist:
+///  - SIP002: `ss://<base64url(method:password)>@host:port#name`, or the same
+///    with the userinfo written plainly (`method:password`) and percent-encoded.
+///  - legacy: `ss://<base64(method:password@host:port)>#name`.
+///
+/// Returns `Ok(None)` when the node is well-formed but uses a cipher this build
+/// does not implement (so the caller reports it as unsupported, not dropped).
+/// Returns `Err(reason)` when the shape itself is malformed.
+fn parse_ss_link(line: &str) -> Result<Option<ProxyEntry>, String> {
+    let body = line
+        .split_once("://")
+        .map(|(_, r)| r)
+        .ok_or_else(|| "missing scheme".to_string())?;
+    // Drop the `#name` fragment before parsing.
+    let (body, name_part) = match body.split_once('#') {
+        Some((b, n)) => (b, percent_decode(n.trim())),
+        None => (body, String::new()),
+    };
+    // Strip any trailing `/?plugin=` (plugins are unsupported; we keep the core).
+    let body = body.split("/?").next().unwrap_or(body).trim();
+    let body = body.split("?").next().unwrap_or(body).trim();
+
+    // Try SIP002 first: `userinfo@host:port`.
+    let (method, password, host, port) = if let Some((userinfo, hostport)) = body.rsplit_once('@') {
+        // userinfo is either base64(method:password) or plain method:password.
+        let decoded = decode_base64(userinfo).unwrap_or_else(|| percent_decode(userinfo));
+        let (m, p) = decoded
+            .split_once(':')
+            .ok_or_else(|| "userinfo is not method:password".to_string())?;
+        let (h, po) = split_host_port(hostport)?;
+        (m.to_string(), p.to_string(), h, po)
+    } else {
+        // Legacy whole-blob base64: method:password@host:port
+        let decoded =
+            decode_base64(body).ok_or_else(|| "not base64 and no userinfo".to_string())?;
+        let (userinfo, hostport) = decoded
+            .rsplit_once('@')
+            .ok_or_else(|| "decoded payload has no @".to_string())?;
+        let (m, p) = userinfo
+            .split_once(':')
+            .ok_or_else(|| "decoded userinfo is not method:password".to_string())?;
+        let (h, po) = split_host_port(hostport)?;
+        (m.to_string(), p.to_string(), h, po)
+    };
+
+    // Only AEAD ciphers this build implements become usable entries.
+    if crate::ss::Cipher::from_method(&method).is_none() {
+        return Ok(None);
+    }
+    let name = if name_part.is_empty() {
+        format!("{host}:{port}")
+    } else {
+        name_part
+    };
+    Ok(Some(ProxyEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        kind: ProxyKind::Ss,
+        host,
+        port,
+        username: String::new(),
+        password,
+        country: String::new(),
+        notes: String::new(),
+        cipher: method,
+        use_upstream: false,
+        source_id: String::new(),
+    }))
+}
+
+/// Split `host:port` handling `[ipv6]:port`. Returns (host, port).
+fn split_host_port(s: &str) -> Result<(String, u16), String> {
+    let s = s.trim();
+    let (host, port_s) = if let Some(rest) = s.strip_prefix('[') {
+        let (h, after) = rest
+            .split_once(']')
+            .ok_or_else(|| "unterminated ipv6".to_string())?;
+        let port = after
+            .strip_prefix(':')
+            .ok_or_else(|| "ipv6 missing port".to_string())?;
+        (h.to_string(), port.to_string())
+    } else {
+        let (h, p) = s
+            .rsplit_once(':')
+            .ok_or_else(|| "missing port".to_string())?;
+        (h.to_string(), p.to_string())
+    };
+    let port = port_s
+        .parse::<u16>()
+        .map_err(|_| format!("port `{port_s}` is not a number"))?;
+    if host.trim().is_empty() {
+        return Err("empty host".to_string());
+    }
+    Ok((host, port))
+}
+
+/// Decide how to read a body. Clash is checked first because a Clash config is/// itself valid-looking text; base64 before plain because a base64 blob is
 /// also "plain text with no scheme".
 pub fn detect_format(body: &str) -> SubFormat {
     let trimmed = body.trim_start();
@@ -526,7 +626,18 @@ fn parse_share_line(line: &str, out: &mut ParsedSub) {
                     .push(SkippedNode::malformed(&scheme, &name, "host/port did not parse"));
             }
         }
-        "vmess" | "vless" | "trojan" | "ss" | "ssr" | "hysteria" | "hysteria2" | "hy2"
+        "ss" => {
+            // Native Shadowsocks. Parse the node fully; if the cipher is
+            // unsupported the line is reported (unsupported), not dropped.
+            match parse_ss_link(line) {
+                Ok(Some(e)) => out.entries.push(e),
+                Ok(None) => out.skipped.push(SkippedNode::unsupported("ss", &name)),
+                Err(what) => out
+                    .skipped
+                    .push(SkippedNode::malformed("ss", &name, &what)),
+            }
+        }
+        "vmess" | "vless" | "trojan" | "ssr" | "hysteria" | "hysteria2" | "hy2"
         | "anytls" => {
             // Shape is validated only far enough to tell "a real node of this
             // protocol" from "a stray line"; either way it is unusable here.
@@ -577,7 +688,19 @@ fn parse_clash(body: &str) -> ParsedSub {
             "http" => Some(ProxyKind::Http),
             "https" => Some(ProxyKind::Https),
             "socks5" | "socks5h" => Some(ProxyKind::Socks5),
-            "vmess" | "vless" | "trojan" | "ss" | "ssr" | "hysteria" | "hysteria2" | "anytls"
+            "ss" => {
+                // Native Shadowsocks: usable only when the cipher is supported.
+                let cipher = take(item, "cipher");
+                if crate::ss::Cipher::from_method(&cipher).is_some() {
+                    Some(ProxyKind::Ss)
+                } else {
+                    // Well-formed node, unsupported cipher → report, don't drop.
+                    out.skipped
+                        .push(SkippedNode::unsupported("ss", &name));
+                    None
+                }
+            }
+            "vmess" | "vless" | "trojan" | "ssr" | "hysteria" | "hysteria2" | "anytls"
             | "direct" | "reject" => {
                 if ty != "direct" && ty != "reject" {
                     out.skipped.push(SkippedNode::unsupported(&ty, &name));
@@ -634,6 +757,7 @@ fn parse_clash(body: &str) -> ParsedSub {
                 if cc.is_empty() { take(item, "country-code") } else { cc }
             },
             notes: String::new(),
+            cipher: take(item, "cipher"),
             use_upstream: false,
             source_id: String::new(),
         });
@@ -822,6 +946,15 @@ fn flow_item_to_entry(item: &[(String, String)], out: &mut ParsedSub) {
         "http" => Some(ProxyKind::Http),
         "https" => Some(ProxyKind::Https),
         "socks5" | "socks5h" => Some(ProxyKind::Socks5),
+        "ss" => {
+            let cipher = take("cipher");
+            if crate::ss::Cipher::from_method(&cipher).is_some() {
+                Some(ProxyKind::Ss)
+            } else {
+                out.skipped.push(SkippedNode::unsupported("ss", &name));
+                None
+            }
+        }
         "direct" | "reject" | "" => None,
         other => {
             out.skipped.push(SkippedNode::unsupported(other, &name));
@@ -856,6 +989,7 @@ fn flow_item_to_entry(item: &[(String, String)], out: &mut ParsedSub) {
             if cc.is_empty() { take("country-code") } else { cc }
         },
         notes: String::new(),
+        cipher: take("cipher"),
         use_upstream: false,
         source_id: String::new(),
     });

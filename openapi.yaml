@@ -2111,7 +2111,10 @@ components:
         proxy:
           type: string
           description: "`scheme://user:pass@host:port` or `host:port:user:pass`."
-        kind: { type: string, enum: [socks5, http, https] }
+        kind: { type: string, enum: [socks5, http, https, ss] }
+        cipher:
+          type: string
+          description: "Shadowsocks cipher/method; required when kind is `ss` (aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305)."
         host: { type: string }
         port: { type: integer }
         username: { type: string }
@@ -2126,7 +2129,7 @@ components:
       properties:
         id: { type: string }
         name: { type: string }
-        kind: { type: string, enum: [socks5, http, https] }
+        kind: { type: string, enum: [socks5, http, https, ss] }
         host: { type: string }
         port: { type: integer }
         country: { type: string, description: Informational tag (e.g. "US"). }
@@ -2162,12 +2165,13 @@ components:
       properties:
         id: { type: string }
         name: { type: string }
-        kind: { type: string, enum: [socks5, http, https] }
+        kind: { type: string, enum: [socks5, http, https, ss] }
         host: { type: string }
         port: { type: integer }
         username: { type: string }
         password: { type: string }
         country: { type: string }
+        cipher: { type: string, description: Shadowsocks cipher/method; only set for kind=ss. }
         notes: { type: string }
 
 
